@@ -47,12 +47,7 @@ impl AgentRuntime {
             )));
         }
 
-        self.session_history
-            .host
-            .close()
-            .await
-            .map_err(RuntimeError::SessionStore)?;
-        Ok(())
+        self.session_history.shutdown().await
     }
 
     pub async fn new(

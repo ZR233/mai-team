@@ -228,7 +228,7 @@ impl AgentRuntime {
     async fn tool_history_reader(
         &self,
         agent_id: AgentId,
-    ) -> Result<Option<pl_studio_runtime::history::HistoryReader>> {
+    ) -> Result<Option<crate::session_history::HistoryReadLease>> {
         let agent = self.agent(agent_id).await?;
         {
             let summary = agent.summary.read().await;
@@ -240,7 +240,6 @@ impl AgentRuntime {
                 .flush_history()
                 .await
                 .map_err(RuntimeError::SessionStore)?;
-            return Ok(Some(resident.session.history()));
         }
         match self.session_history.reader(agent_id).await {
             Ok(reader) => Ok(Some(reader)),

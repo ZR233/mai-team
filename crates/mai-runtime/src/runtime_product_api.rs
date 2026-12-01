@@ -265,7 +265,7 @@ impl AgentRuntime {
             };
         let mut page = projects::review::billing::page(
             host,
-            reader.as_ref(),
+            reader.as_deref(),
             projects::review::billing::ReviewBillingQuery {
                 agent_id,
                 turn_id: &history.turn.id,
