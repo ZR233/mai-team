@@ -6,21 +6,16 @@ use mai_docker::ContainerHandle;
 use mai_protocol::{AgentId, AgentResourceState, McpStartupStatus, now};
 
 use crate::mcp::ContainerMcpSettings;
-use crate::projects::review::context::ProjectRepositoryView;
-use crate::projects::workspace::{ProjectRepositoryReviewTarget, ProjectRepositoryRevision};
+use crate::projects::review::context::{ProjectRepositoryView, ProjectReviewContext};
 use crate::state::AgentRecord;
 use crate::{Result, RuntimeError};
-use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ContainerSource {
     FreshImage,
     ProjectReviewWorkspace {
-        /// 创建该 Review Thread 的 Review Run；随创建写入 `AgentSummary::review_run_id`。
-        run_id: Uuid,
-        target: ProjectRepositoryReviewTarget,
-        revision: ProjectRepositoryRevision,
-        repository_view: ProjectRepositoryView,
+        /// Review 身份、目标、卷视图与技能共用同一个冻结上下文，不能拆开初始化。
+        context: Arc<ProjectReviewContext>,
     },
     ProjectWorkspace {
         workspace_volume: String,
@@ -35,10 +30,10 @@ pub(crate) enum ContainerSource {
 }
 
 impl ContainerSource {
-    /// 内部 Review Thread 身份；只有 `ProjectReviewWorkspace` 来源会携带 Review Run。
-    pub(crate) fn review_run_id(&self) -> Option<Uuid> {
+    /// 新建 Review 的上下文在产品记录发布前就已确定，供容器与 Thread 装配共同使用。
+    pub(crate) fn review_context(&self) -> Option<Arc<ProjectReviewContext>> {
         match self {
-            Self::ProjectReviewWorkspace { run_id, .. } => Some(*run_id),
+            Self::ProjectReviewWorkspace { context } => Some(Arc::clone(context)),
             Self::FreshImage | Self::ProjectWorkspace { .. } | Self::CloneFrom { .. } => None,
         }
     }
