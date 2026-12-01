@@ -193,7 +193,7 @@ pub(crate) async fn decode_github_response<T: DeserializeOwned>(
         if media_type != "application/json" && !media_type.ends_with("+json") {
             return Err(RuntimeError::InvalidInput(format!(
                 "GitHub {action} returned unsupported non-JSON content type `{content_type}`; \
-                 github_api_request GET supports JSON responses only and cannot download binary endpoints"
+                 this endpoint requires JSON; Actions log endpoints are handled separately"
             )));
         }
         return Ok(response.json::<T>().await?);
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_non_json_response_explains_the_json_only_contract() {
+    async fn json_api_decoder_keeps_rejecting_unexpected_binary_payloads() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock GitHub API");
@@ -327,7 +327,7 @@ mod tests {
                 .expect_err("binary response is outside the JSON tool contract");
 
         assert_eq!(
-            "invalid input: GitHub read project GitHub API returned unsupported non-JSON content type `application/zip`; github_api_request GET supports JSON responses only and cannot download binary endpoints",
+            "invalid input: GitHub read project GitHub API returned unsupported non-JSON content type `application/zip`; this endpoint requires JSON; Actions log endpoints are handled separately",
             error.to_string()
         );
         server.await.expect("mock server joins");

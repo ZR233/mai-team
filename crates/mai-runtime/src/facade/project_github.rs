@@ -13,11 +13,10 @@ use uuid::Uuid;
 
 use crate::github::GitAccountToken;
 use crate::state::AgentRecord;
-use crate::turn::product_tools::GithubApiExecution;
+use crate::turn::product_tools::{GithubApiExecution, GithubOutputKind};
 use crate::{AgentRuntime, Result, RuntimeError, github, projects, redact_secret, turn};
 
 const INVALID_INLINE_POSITION_CODE: &str = "invalid_inline_position";
-const GITHUB_MODEL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 
 fn github_receipt_execution(
     receipt: &ProjectReviewSubmissionReceipt,
@@ -27,25 +26,7 @@ fn github_receipt_execution(
             "failed to serialize GitHub review receipt: {error}"
         ))
     })?;
-    Ok(GithubApiExecution {
-        model_output: model_visible_github_output(&full_output),
-        full_output,
-    })
-}
-
-fn model_visible_github_output(output: &str) -> String {
-    if output.len() <= GITHUB_MODEL_OUTPUT_MAX_BYTES {
-        return output.to_owned();
-    }
-    let boundary = output
-        .char_indices()
-        .take_while(|(index, _)| *index < GITHUB_MODEL_OUTPUT_MAX_BYTES)
-        .last()
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    format!(
-        "{}\n[响应已截断；完整内容已保存为工具输出附件]",
-        &output[..boundary]
-    )
+    Ok(GithubApiExecution::new(full_output, GithubOutputKind::Json))
 }
 
 impl AgentRuntime {
@@ -248,21 +229,14 @@ impl AgentRuntime {
             );
         }
         if method == "GET" {
-            let value = self
-                .github_get_cache
-                .get(
-                    &self.deps.github_http,
-                    &self.github_api_base_url,
-                    &token,
-                    &path,
-                )
-                .await?;
-            let full_output = serde_json::to_string(&select_github_fields(value, &request.fields))
-                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-            return Ok(GithubApiExecution {
-                model_output: model_visible_github_output(&full_output),
-                full_output,
-            });
+            return super::github_read::execute(
+                &self.github_get_cache,
+                &self.deps.github_http,
+                &self.github_api_base_url,
+                &token,
+                request,
+            )
+            .await;
         }
         let command = if let Some(body) = &body {
             let body = serde_json::to_string(body).map_err(|err| {
@@ -335,10 +309,10 @@ impl AgentRuntime {
                 .record_project_review_submission_receipt(intent.job_id, receipt)
                 .await?;
         }
-        Ok(GithubApiExecution {
-            model_output: model_visible_github_output(&output.stdout),
-            full_output: output.stdout,
-        })
+        Ok(GithubApiExecution::new(
+            output.stdout,
+            GithubOutputKind::Json,
+        ))
     }
 
     pub(crate) async fn reconcile_project_review_submission(
@@ -608,7 +582,7 @@ fn review_submission_receipt_from_value(
     })
 }
 
-fn select_github_fields(value: Value, requested: &[String]) -> Value {
+pub(super) fn select_github_fields(value: Value, requested: &[String]) -> Value {
     if requested.is_empty() {
         return value;
     }
