@@ -1,81 +1,25 @@
-# Provider 与模型目录维护
+# 模型账号与目录
 
-## 单一来源
+本文描述适配 Anywork 主线后的目标契约。账号决定实例身份、端点和认证，模型目录描述能力、传输与
+计价，路由把账号、模型和推理参数组合在一起。Mai 的 planner、explorer、executor、reviewer
+是产品角色，由产品配置选择路由。
 
-mai 不维护内置 provider preset 或模型元数据。canonical 数据位于 PL：
+## 配置与调用
 
-- `pl-model`：`ModelInfo`、能力、参数 wire、token 限制、价格和模型目录。
-- `pl-core::ProviderCatalogRegistry`：preset ID、endpoint、凭证描述、协议、连接策略和 catalog 绑定。
-- `pl-protocol::ProviderCatalogSnapshot`：Web 与 Flutter 共用的无 secret、版本化 wire 快照。
+- `pl-model` 的 `AccountConfig`、`AgentModelConfig` 和账号模板目录拥有账号、模型及路由语义。
+  新账号从 PL 模板实例化，目录、模型能力和传输由 PL 解析。自定义账号按 PL 的账号定义保存。
+- 使用 `resolve_route` 解析角色路由，资格和错误归类来自 PL 的路由可用性。认证由账号声明的方式
+  决定，更新端点、传输或推理选项后重新通过同一条解析路径。
+- Mai 配置保存账号实例和角色选择。运行中的会话持有已冻结的路由快照，配置变化在之后的明确选择
+  或装配时生效。
 
-`MaiConfig.models` 直接持有 PL `AgentModelConfig`。Preset provider 每次写入都从 PL registry
-重新实例化，mai 只保留实例 ID、名称、endpoint override、凭证与 headers；catalog、transport、
-capabilities、reasoning、token 限制和 tool wire policy 不允许由 mai 覆盖。Custom provider 直接保存
-完整 PL `ProviderConfig`，mai 不解析或补齐其中的模型语义。
+## Web 消费与诊断
 
-## 传输边界
+账号管理和模型选择消费 PL 模板、模型目录与可用性。Mai HTTP 提供脱敏实例信息，密钥和 header
+值仅从写请求进入。省略凭据时按当前账号身份保留，设置或清除使用明确请求。目录错误可见且可重试。
 
-transport 完全由选中模型的 PL `ModelTransportProfile` 决定。即使 preset 实例覆盖 endpoint，mai
-也不得改变协议、连接模式或持久化运行时 fallback。若 Linux、WebSocket、HTTP、rmcp 或进程集成
-存在缺陷，必须在 PL 增加确定性测试并修复。
+Web Search 通过 PL 的搜索规划选择 provider hosted 或 standalone 路径。Mai 保存项目需要的设置，
+Web 展示实际路径和不可用原因。模型请求格式、输出 token 字段和 fallback 语义由 PL 决定。
 
-同一 preset 可创建多个 provider 实例，唯一性只约束 `ProviderId`。每个实例独立保存 secret、
-endpoint 与 routes；运行中的 Agent 保留创建时解析出的不可变 `ResolvedModelRoute`。
-
-## 产品消费
-
-- `GET /provider-catalog` 返回 canonical snapshot，并以确定性 `revision` 作为 ETag。
-- `GET /providers` 返回脱敏 PL `ProviderConfig`、effective `ModelInfo` 和 secret 存在标记。
-- Web 新建表单、模型选择和 reasoning 候选完全读取上述接口，不保留本地 preset/model fallback。
-- `PUT /providers` 只接受两种来源：`preset` 提交实例覆盖，`custom` 提交完整 PL
-  `ProviderConfig`。Provider 更新不改写角色 routes。
-- 凭证省略表示保留、非空值表示设置、空字符串表示清除。
-- `PUT /providers` 的 `http_headers` 是 write-only 可选字段：省略时，仅在 provider ID、preset、
-  endpoint 均未改变的情况下保留现有 headers；显式对象替换 headers，显式空对象
-  清空 headers。`GET /providers` 不返回 header 值，避免把可能敏感的供应商配置暴露给 Web。
-
-目录加载失败时 UI 显示错误与重试，不能退回陈旧常量。未知 preset、model、mode 或 icon 必须由
-通用组件展示。
-
-## Web Search 能力规划
-
-Web Search 默认配置为 `Cached`。`pl-core::plan_web_search` 按如下顺序确定路径：
-
-1. 校验配置是否启用。
-2. 根据当前已解析 provider、协议和模型能力形成 hosted candidate。
-3. 按当前 provider、角色路由、provider 配置顺序确定 standalone candidate。
-4. 当前模型可调用 function tool 时优先 additive standalone；否则使用 exclusive hosted。
-5. 无路径时明确区分缺凭证、provider 不支持和模型不支持。
-
-`GET/PUT /settings/web-search` 返回配置及 planner、explorer、executor、reviewer 四个角色的公共
-resolution。Web 只展示 configured/effective mode、实际路径和不可用原因，不复刻上述算法。
-
-OpenAI preset 当前声明 Responses hosted 与 OpenAI Search API standalone 能力。任何未来 preset
-只要使用已支持 dialect 并在 PL catalog 声明能力，Studio 和 Mai 都会自动获得相同行为。
-
-## MiMo 资料
-
-MiMo 的两个 preset（API 与 Token Plan）在 PL 中共享 `mimo` catalog，并复用 Chat Completions
-HTTP transport，不增加专用 provider enum/runtime。
-
-- 文档索引：<https://platform.xiaomimimo.com/llms.txt>
-- 定价、限流和上下文：<https://platform.xiaomimimo.com/static/docs/pricing.md>
-- 模型更新：<https://platform.xiaomimimo.com/static/docs/updates/model.md>
-- OpenAI-compatible Chat API：<https://platform.xiaomimimo.com/static/docs/api/chat/openai-api.md>
-- Token Plan：<https://platform.xiaomimimo.com/token-plan>
-
-## 更新清单
-
-1. 只在 PL canonical catalog 修改 preset/model 元数据和 wire policy。
-2. 验证 registry 唯一性、catalog 引用、effective model 冲突和 revision 稳定性。
-3. 使用 future provider/model fixture 验证 Web 与 Flutter 无 ID 分支。
-4. 重新编译部署 mai；确认 `/provider-catalog` ETag 变化且 `/providers` 自动获得新模型。
-5. 对受影响 transport 执行真实 smoke turn，并检查日志不泄漏凭证、不发生静默 fallback。
-
-Responses-compatible 网关需要额外 header 时，把它保存在 provider 实例的 `http_headers`，由同一
-`ProviderInfo` 路径同时注入 HTTP 和 WebSocket。不得按 endpoint 或供应商 ID 在 transport 中增加
-条件分支。
-
-模型输出 token 字段使用类型化策略 `omit | max_output_tokens | max_completion_tokens | max_tokens`。
-产品投影必须同时携带 provider wire protocol：Responses 的 `omit` 不得回退成 Chat Completions 的
-`max_tokens`。这类策略属于模型 wire 元数据，不由 Web 根据模型或 provider ID 推断。
+新增供应商模型时在 PL 更新目录、wire 策略及传输，使用真实协议夹具覆盖受影响路径。Mai 验证模型
+选择和用量呈现能消费同一份事实，并保持凭据仅在预期请求中使用。

@@ -124,6 +124,8 @@ npm run test:projects
 
 ## 部署提示
 
+当前主线重构的会话与升级目标见 [Mai 与 PL 的宿主边界](docs/agent-framework-boundary.md)。以下命令适用于旧版 schema 11→12 发布。
+
 仓库提供 Ubuntu 22.04 / 24.04 x86_64 的安装和更新脚本，可将 `mai-server` 与 `mai-relay` 注册为 systemd 服务。详见：
 
 - [scripts/README.md](scripts/README.md)
