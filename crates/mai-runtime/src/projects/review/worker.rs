@@ -712,7 +712,6 @@ fn project_reviewer_agent_is_active(agent: &AgentSummary) -> bool {
             mai_protocol::ThreadStatus::Idle
                 | mai_protocol::ThreadStatus::Queued
                 | mai_protocol::ThreadStatus::Running
-                | mai_protocol::ThreadStatus::WaitingTool
                 | mai_protocol::ThreadStatus::WaitingInteraction
                 | mai_protocol::ThreadStatus::Cancelling
         )
@@ -770,7 +769,7 @@ mod tests {
         ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewRunSummary, ProjectReviewStatus,
         ProjectStatus, ProjectSummary, RuntimeUsageSnapshot, TurnId, now,
     };
-    use pl_protocol::{ThreadSnapshot, ThreadStatus, Turn};
+    use mai_protocol::{ThreadSnapshot, ThreadStatus, Turn};
     use pretty_assertions::assert_eq;
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
@@ -2723,7 +2722,6 @@ mod tests {
         let mut runtime = ThreadSnapshot::empty(thread_id.clone());
         match test_state {
             TestReviewerState::WaitingTool => {
-                runtime.thread.status = ThreadStatus::WaitingTool;
                 runtime.active_turn = Some(Turn::queued(turn_id.clone(), thread_id.clone(), 1));
             }
             TestReviewerState::Deleting => {

@@ -12,13 +12,13 @@ use crate::{Result, RuntimeError};
 
 /// 从 reviewer 唯一拥有的 canonical Thread 读取 Run 终态快照。
 ///
-/// 历史来自 typed SessionHistory 的已提交 effect；用量来自同一 Thread 的 canonical 累计
-/// [`pl_core::thread::UsageSummary`]，不从旧 timeline CAS 或仍驻留的 attempts 重新聚合。
+/// 历史来自 PL 的已提交轮次和输入事实，用量来自已结算的调用账本。
 pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
     fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
         turn_id: Option<&str>,
+        final_status: ProjectReviewRunStatus,
     ) -> impl Future<Output = Result<ReviewRunSnapshot>> + Send;
 }
 
@@ -26,54 +26,9 @@ pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
 pub(crate) struct ReviewRunSnapshot {
     pub(crate) usage: RuntimeUsageSnapshot,
     pub(crate) history: Option<ThreadTurnHistory>,
+    pub(crate) repair_history: Option<ThreadTurnHistory>,
+    pub(crate) input_accepted: bool,
     pub(crate) history_status: mai_protocol::ProjectReviewHistoryStatus,
-}
-
-/// 把 PL core 的 canonical 累计用量投影成 review Run 摘要使用的产品用量快照。
-///
-/// 每个字段都是 Thread 累计摘要的绝对总量；review 不按 Turn 或 timeline 事件重新累加。
-/// 这里的映射与 `runtime_agent_api::canonical_usage` 相同；两处应合并为一个共享投影，避免核对
-/// 口径时出现漂移。
-pub(crate) fn runtime_usage_snapshot(
-    usage: &pl_core::thread::UsageSummary,
-    updated_at: i64,
-) -> RuntimeUsageSnapshot {
-    RuntimeUsageSnapshot {
-        has_incomplete_usage: usage.has_incomplete_usage,
-        model: usage.model.clone(),
-        context_window: usage.context_window,
-        latest_context_tokens: usage.latest_context_tokens,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
-        cached_prompt_tokens: usage.cached_prompt_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        // 缓存未命中是有效缓存样本里未被命中的输入 token。
-        cache_miss_tokens: usage
-            .cache_input_tokens
-            .saturating_sub(usage.cache_read_tokens),
-        reasoning_tokens: usage.reasoning_tokens,
-        inference_count: usage.inference_count,
-        total_tokens: usage.total_tokens,
-        estimated_costs: usage
-            .estimated_costs
-            .iter()
-            .map(runtime_cost_amount)
-            .collect(),
-        estimated_cache_savings: usage
-            .estimated_cache_savings
-            .iter()
-            .map(runtime_cost_amount)
-            .collect(),
-        has_unpriced_usage: usage.has_unpriced_usage,
-        updated_at,
-    }
-}
-
-fn runtime_cost_amount(cost: &pl_core::thread::UsageCost) -> pl_protocol::RuntimeCostAmount {
-    pl_protocol::RuntimeCostAmount {
-        currency: cost.currency.clone(),
-        amount: cost.amount,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +151,11 @@ pub(crate) async fn save_project_review_run_status(
     history: Option<ThreadTurnHistory>,
 ) -> Result<()> {
     store
-        .save_project_review_run(&ProjectReviewRunDetail { summary, history })
+        .save_project_review_run(&ProjectReviewRunDetail {
+            summary,
+            history,
+            repair_history: None,
+        })
         .await?;
     Ok(())
 }
@@ -269,7 +228,11 @@ async fn finish_project_review_run_at(
     let turn_id = request.turn_id.or(existing.summary.turn_id);
     let snapshot = if let Some(reviewer_agent_id) = reviewer_agent_id {
         snapshot_source
-            .snapshot(reviewer_agent_id, turn_id.as_deref())
+            .snapshot(
+                reviewer_agent_id,
+                turn_id.as_deref(),
+                request.status.clone(),
+            )
             .await?
     } else {
         ReviewRunSnapshot::default()
@@ -308,6 +271,7 @@ async fn finish_project_review_run_at(
             history_archived_at: existing.summary.history_archived_at,
         },
         history: snapshot.history,
+        repair_history: snapshot.repair_history,
     };
     match mode {
         ReviewRunFinalizationMode::ActiveAttempt => {
@@ -479,7 +443,7 @@ mod tests {
         ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ThreadContextDisposition,
         Turn, TurnState,
     };
-    use pl_protocol::{CompletedTurnState, TurnCompletion};
+    use pl_studio_runtime::{CompletedTurnState, TurnCompletion};
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
@@ -496,6 +460,7 @@ mod tests {
             &self,
             _reviewer_agent_id: AgentId,
             _turn_id: Option<&str>,
+            _final_status: ProjectReviewRunStatus,
         ) -> Result<ReviewRunSnapshot> {
             Ok(self.snapshot.clone())
         }
@@ -621,6 +586,12 @@ mod tests {
         assert_eq!(ProjectReviewJobStatus::Succeeded, job.status);
         assert_eq!(Some(run.id), job.active_run_id);
         assert!(job.lease_owner.is_some());
+        let mut repair = history.clone();
+        repair.turn.id = "repair-turn".to_owned();
+        repair.turn.input_id = run
+            .turn_id
+            .as_deref()
+            .map(super::super::history::repair_input_id);
         let source = FixedSnapshotSource {
             snapshot: ReviewRunSnapshot {
                 usage: RuntimeUsageSnapshot {
@@ -633,6 +604,7 @@ mod tests {
                     ..RuntimeUsageSnapshot::default()
                 },
                 history: Some(history.clone()),
+                repair_history: Some(repair.clone()),
                 ..Default::default()
             },
         };
@@ -652,6 +624,7 @@ mod tests {
             .expect("load archived run")
             .expect("archived run");
         assert_eq!(Some(history.clone()), archived.history);
+        assert_eq!(Some(repair), archived.repair_history);
         assert_eq!(ProjectReviewRunStatus::Succeeded, archived.summary.status);
         assert_eq!(
             Some(ProjectReviewOutcome::ReviewSubmitted),
@@ -1013,26 +986,47 @@ mod tests {
 
     #[test]
     fn runtime_usage_projects_canonical_thread_totals() {
+        use pl_core::{model::ModelUsageBinding, thread::UsagePricingSummary, usage::*};
+
         let usage = pl_core::thread::UsageSummary {
-            has_incomplete_usage: true,
-            model: "test-model".to_string(),
-            context_window: Some(200_000),
-            inference_count: 3,
-            prompt_tokens: 101,
-            completion_tokens: 31,
-            cached_prompt_tokens: 23,
-            cache_write_tokens: 7,
-            reasoning_tokens: 11,
-            total_tokens: 150,
-            cache_input_tokens: 100,
-            cache_read_tokens: 20,
-            latest_context_tokens: 88,
-            has_unpriced_usage: true,
-            estimated_costs: vec![pl_core::thread::UsageCost {
-                currency: "USD".to_string(),
-                amount: 1.5,
-            }],
-            ..pl_core::thread::UsageSummary::default()
+            binding: Some(ModelUsageBinding {
+                model: "test-model".into(),
+                context_window: Some(200_000),
+                route_identity: None,
+                max_context_window: None,
+                auto_compact_limit: None,
+            }),
+            totals: UsageTotals {
+                inference_count: 3,
+                prompt_tokens: 101,
+                completion_tokens: 31,
+                cached_prompt_tokens: 23,
+                cache_write_tokens: 7,
+                reasoning_tokens: 11,
+                total_tokens: 150,
+            },
+            cache: UsageCacheSummary {
+                input_tokens: 100,
+                read_tokens: 20,
+                ..Default::default()
+            },
+            context: UsageContextSummary {
+                tokens: 88,
+                ..Default::default()
+            },
+            diagnostics: UsageDiagnostics {
+                legacy_incomplete: true,
+                ..Default::default()
+            },
+            pricing: UsagePricingSummary {
+                incomplete: true,
+                estimated_costs: vec![pl_core::thread::UsageCost {
+                    currency: "USD".to_string(),
+                    amount: 1.5,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
         };
 
         assert_eq!(
@@ -1049,7 +1043,7 @@ mod tests {
                 reasoning_tokens: 11,
                 inference_count: 3,
                 total_tokens: 150,
-                estimated_costs: vec![pl_protocol::RuntimeCostAmount {
+                estimated_costs: vec![mai_protocol::RuntimeCostAmount {
                     currency: "USD".to_string(),
                     amount: 1.5,
                 }],
@@ -1057,7 +1051,7 @@ mod tests {
                 has_unpriced_usage: true,
                 updated_at: 42,
             },
-            runtime_usage_snapshot(&usage, 42)
+            crate::runtime_agent_api::canonical_usage(&usage, 42)
         );
     }
 }

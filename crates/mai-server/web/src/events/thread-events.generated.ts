@@ -1,4 +1,4 @@
-// @generated from pl-protocol Thread JSON contract. Do not edit by hand.
+// Mai Thread API 契约；领域内容承接当前 PL，展示容器与订阅身份由 Mai 拥有。
 
 export type ThreadId = string
 
@@ -63,6 +63,7 @@ export type TurnCancellationCause =
   | { kind: "agentClosed" }
   | { kind: "interrupted" }
   | { kind: "recovery" }
+  | { kind: "coalesced"; data: { targetTurnId: string } }
   | { kind: "coalesced"; data: { targetTurnId: string } }
 
 export type TurnRolloverOutcome =
@@ -129,7 +130,7 @@ export interface ThreadToolFailure {
 export type ThreadToolState =
   | { kind: "queued"; data: null }
   | { kind: "cancelling"; data: { streamedOutput: string } }
-  | { kind: "interrupted"; data: { interruptedAt: number; reason: string } }
+  | { kind: "interrupted"; data: { interruptedAt: number; reason: string; output?: ThreadToolOutput } }
   | { kind: "started"; data: null }
   | { kind: "streaming"; data: null }
   | { kind: "awaitingApproval"; data: null }
@@ -138,7 +139,7 @@ export type ThreadToolState =
   | { kind: "succeeded"; data: { completedAt: number; output: ThreadToolOutput } }
   | { kind: "failed"; data: { failedAt: number; failure: ThreadToolFailure; output?: ThreadToolOutput } }
   | { kind: "denied"; data: { deniedAt: number; reason: string } }
-  | { kind: "cancelled"; data: { cancelledAt: number; reason: string } }
+  | { kind: "cancelled"; data: { cancelledAt: number; reason: string; output?: ThreadToolOutput } }
 
 export type ThreadAgentState =
   | { kind: "queued"; data: null }
@@ -453,27 +454,21 @@ export interface UserQuestion {
   options?: { label: string; description: string }[]
 }
 
+/** 每个原生 batch 的允许展示的产品投影；原始上下文不会进入订阅。 */
 export type ThreadNotification =
-  | { type: "turnStarted"; turn: Turn }
-  | { type: "turnUpdated"; turn: Turn }
-  | { type: "turnCompleted"; turn: Turn }
-  | { type: "interactionChanged"; interaction: InteractionRequest }
-  | { type: "threadRuntimeUpdated"; runtime: ThreadRuntimeSnapshot }
-  | { type: "activityChanged"; activity: ThreadActivity | null }
-  | { type: "storageChanged"; storage: ThreadStorageState | null }
+  | { type: "snapshotUpdated"; snapshot: ThreadSnapshot; historyChanged: boolean; liveTurn?: ThreadTurnHistory | null }
   | { type: "lagged"; dropped: number }
 
 export interface ThreadNotificationEnvelope {
   threadId: ThreadId
-  epoch: number
-  baseRevision: number
-  revision: number
-  emittedAt: number
+  epoch: string
+  baseEventSeq: number
+  eventSeq: number
   notification: ThreadNotification
 }
 
 export type ThreadSubscriptionUpdate =
-  | { type: "snapshot"; snapshot: ThreadSnapshot }
+  | { type: "snapshot"; snapshot: ThreadSnapshot; epoch: string; lastEventSeq: number; liveTurn?: ThreadTurnHistory | null }
   | { type: "notification"; notification: ThreadNotificationEnvelope }
 
 export type ThreadContextDisposition = "active" | "rolledBack"

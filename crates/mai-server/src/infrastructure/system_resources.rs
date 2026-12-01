@@ -2,15 +2,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 
-use rust_embed::RustEmbed;
-
-#[derive(RustEmbed)]
-#[folder = "$OUT_DIR/system-skills"]
-struct EmbeddedSystemSkills;
-
-#[derive(RustEmbed)]
-#[folder = "$OUT_DIR/system-agents"]
-struct EmbeddedSystemAgents;
+const EMBEDDED_SYSTEM_SKILLS: &[(&str, &[u8])] =
+    include!(concat!(env!("OUT_DIR"), "/system-skills.rs"));
+const EMBEDDED_SYSTEM_AGENTS: &[(&str, &[u8])] =
+    include!(concat!(env!("OUT_DIR"), "/system-agents.rs"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmbeddedResourceRoot {
@@ -30,7 +25,11 @@ impl EmbeddedResourceRoot {
 static EMBEDDED_RESOURCE_RELEASE_LOCK: StdMutex<()> = StdMutex::new(());
 
 pub(crate) fn release_embedded_system_skills(target_dir: &Path) -> io::Result<()> {
-    release_embedded_resources::<EmbeddedSystemSkills>(target_dir, EmbeddedResourceRoot::Skills)?;
+    release_embedded_resources(
+        target_dir,
+        EmbeddedResourceRoot::Skills,
+        EMBEDDED_SYSTEM_SKILLS,
+    )?;
     if let Some(source_dir) = development_system_resource_source(EmbeddedResourceRoot::Skills) {
         overlay_system_resource_directory(&source_dir, target_dir)?;
     }
@@ -38,7 +37,11 @@ pub(crate) fn release_embedded_system_skills(target_dir: &Path) -> io::Result<()
 }
 
 pub(crate) fn release_embedded_system_agents(target_dir: &Path) -> io::Result<()> {
-    release_embedded_resources::<EmbeddedSystemAgents>(target_dir, EmbeddedResourceRoot::Agents)?;
+    release_embedded_resources(
+        target_dir,
+        EmbeddedResourceRoot::Agents,
+        EMBEDDED_SYSTEM_AGENTS,
+    )?;
     if let Some(source_dir) = development_system_resource_source(EmbeddedResourceRoot::Agents) {
         overlay_system_resource_directory(&source_dir, target_dir)?;
     }
@@ -54,13 +57,11 @@ fn development_system_resource_source(resource_root: EmbeddedResourceRoot) -> Op
     }
 }
 
-fn release_embedded_resources<E>(
+fn release_embedded_resources(
     target_dir: &Path,
     resource_root: EmbeddedResourceRoot,
-) -> io::Result<()>
-where
-    E: RustEmbed,
-{
+    assets: &[(&str, &[u8])],
+) -> io::Result<()> {
     let _guard = EMBEDDED_RESOURCE_RELEASE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -71,8 +72,7 @@ where
         ));
     }
     reset_system_resource_target(target_dir)?;
-    for path in E::iter() {
-        let path = path.as_ref();
+    for (path, data) in assets {
         let Some(relative) = embedded_system_resource_relative_path(path, resource_root) else {
             continue;
         };
@@ -80,9 +80,7 @@ where
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if let Some(asset) = E::get(path) {
-            std::fs::write(target, asset.data.as_ref())?;
-        }
+        std::fs::write(target, data)?;
     }
     Ok(())
 }

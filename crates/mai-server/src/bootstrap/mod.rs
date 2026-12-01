@@ -39,6 +39,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
 
     fs::create_dir_all(&paths.data_dir)?;
     let _data_directory_lease = crate::maintenance::DataDirectoryLease::acquire(&paths.data_dir)?;
+    crate::maintenance::require_native_sessions(&paths.data_dir)?;
 
     let docker = DockerClient::new(config.images.agent_base_image.clone());
     let docker_version = docker.check_available().await?;
@@ -50,11 +51,11 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     fs::create_dir_all(&paths.artifact_index_root)?;
 
     let store = Arc::new(mai_store::MaiStore::open_in_data_dir(&paths.data_dir).await?);
-    mai_runtime::seed_default_provider_from_env(
+    mai_runtime::seed_default_account_from_env(
         store.as_ref(),
-        config.provider_seed.api_key,
-        config.provider_seed.base_url,
-        config.provider_seed.model,
+        config.account_seed.api_key,
+        config.account_seed.base_url,
+        config.account_seed.model,
     )
     .await?;
 
@@ -278,6 +279,9 @@ async fn ensure_startup_chat_environment(
 }
 
 #[cfg(test)]
+mod test_executor;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mai_docker::DockerClient;
@@ -338,11 +342,11 @@ mod tests {
                 .await
                 .expect("store"),
         );
-        mai_runtime::seed_default_provider_from_env(
+        mai_runtime::seed_default_account_from_env(
             &store,
             Some("isolated-fixture".into()),
             "http://127.0.0.1:1/v1".into(),
-            "gpt-5.5".into(),
+            None,
         )
         .await
         .expect("确定性配置");
@@ -447,8 +451,14 @@ mod tests {
         dir: &tempfile::TempDir,
         store: Arc<mai_store::MaiStore>,
     ) -> Arc<mai_runtime::AgentRuntime> {
+        let socket = test_executor::listen().await;
+        let system_agents_root = dir.path().join("system-agents");
+        crate::infrastructure::system_resources::release_embedded_system_agents(
+            &system_agents_root,
+        )
+        .expect("释放测试实例的内置 Agent 配置");
         mai_runtime::AgentRuntime::new(
-            DockerClient::new_with_binary("ubuntu:latest", fake_docker_path(dir)),
+            DockerClient::new_with_binary("ubuntu:latest", fake_docker_path(dir, socket)),
             store,
             RuntimeConfig {
                 reference_application_observer: None,
@@ -461,7 +471,7 @@ mod tests {
                 github_api_base_url: None,
                 git_binary: None,
                 system_skills_root: None,
-                system_agents_root: None,
+                system_agents_root: Some(system_agents_root),
                 references_policy_path: None,
             },
         )
@@ -469,9 +479,10 @@ mod tests {
         .expect("test runtime")
     }
 
-    fn fake_docker_path(dir: &tempfile::TempDir) -> String {
+    fn fake_docker_path(dir: &tempfile::TempDir, port: u16) -> String {
         let path = dir.path().join("fake-docker.sh");
-        std::fs::write(&path, include_str!("test_docker.py")).expect("write fake docker");
+        let script = include_str!("test_docker.py").replace("EXECUTOR_PORT", &port.to_string());
+        std::fs::write(&path, script).expect("write fake docker");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

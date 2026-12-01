@@ -1,3 +1,4 @@
+pub(crate) mod accounts;
 pub(crate) mod artifacts;
 pub(crate) mod events;
 pub(crate) mod github;

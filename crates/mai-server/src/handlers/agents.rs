@@ -135,6 +135,21 @@ pub(crate) async fn get_tool_trace(
     Ok(Json(state.runtime.tool_trace(id, call_id).await?))
 }
 
+pub(crate) async fn download_tool_artifact(
+    State(state): State<Arc<AppState>>,
+    Path((id, call_id, artifact_id)): Path<(AgentId, String, String)>,
+) -> std::result::Result<Response, ApiError> {
+    let (artifact, bytes) = state
+        .runtime
+        .tool_output_artifact(id, call_id, artifact_id)
+        .await?;
+    Ok(crate::services::artifacts::DownloadFile {
+        bytes: axum::body::Bytes::from_owner(bytes),
+        filename: artifact.name,
+    }
+    .into_response())
+}
+
 pub(crate) async fn upload_file(
     State(state): State<Arc<AppState>>,
     Path(id): Path<AgentId>,

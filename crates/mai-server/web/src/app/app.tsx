@@ -6,7 +6,7 @@ import { AppShell } from "@/app/app-shell"
 
 const ChatPage = lazy(() => import("@/features/chat/chat-page"))
 const ProjectsPage = lazy(() => import("@/features/projects/projects-page"))
-const ProvidersPage = lazy(() => import("@/features/providers/providers-page"))
+const AccountsPage = lazy(() => import("@/features/accounts/accounts-page"))
 const SettingsPage = lazy(() => import("@/features/settings/settings-page"))
 const TasksPage = lazy(() => import("@/features/tasks/tasks-page"))
 
@@ -19,7 +19,7 @@ export function App() {
           <Route path="chat/:environmentId?" element={<ChatPage />} />
           <Route path="tasks/:taskId?" element={<TasksPage />} />
           <Route path="projects/:projectId?" element={<ProjectsPage />} />
-          <Route path="providers" element={<ProvidersPage />} />
+          <Route path="accounts" element={<AccountsPage />} />
           <Route path="settings/:section?" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/chat" replace />} />

@@ -34,41 +34,11 @@ impl AgentRuntime {
         &self,
         role: AgentRole,
     ) -> Result<ResolvedAgentModel> {
-        self.resolve_agent_model_preference(role, None).await
-    }
-
-    pub(super) async fn resolve_effective_agent_model(
-        &self,
-        role: AgentRole,
-        preference: Option<&AgentModelPreference>,
-        validation_errors: &mut Vec<String>,
-    ) -> Option<ResolvedAgentModelPreference> {
-        match self.resolve_agent_model_preference(role, preference).await {
-            Ok(resolved) => Some(resolved.effective),
-            Err(err) => {
-                validation_errors.push(err.to_string());
-                None
-            }
-        }
-    }
-
-    pub(super) async fn resolve_agent_model_preference(
-        &self,
-        role: AgentRole,
-        preference: Option<&AgentModelPreference>,
-    ) -> Result<ResolvedAgentModel> {
-        let mut models = self.mai_config.read().await.models.clone();
+        let config = self.mai_config.read().await;
+        let models = &config.models;
         let role_id = pl_model::config::AgentRoleId::new(agent_role_label(role))?;
-        if let Some(preference) = preference {
-            models.routes.insert(role_id.clone(), preference.clone());
-        }
-        let selection = models.resolve(&role_id).map_err(RuntimeError::Model)?;
-        let reasoning_effort = agents::normalize_reasoning_effort(
-            &selection.model,
-            selection.effort.as_ref().map(|effort| effort.as_str()),
-            true,
-        )?;
-        Ok(resolved_agent_model(selection, reasoning_effort))
+        let selection = config::resolve_role(models, role_id)?;
+        Ok(agents::resolved_agent_model(selection))
     }
 
     pub(super) async fn agent(&self, agent_id: AgentId) -> Result<Arc<AgentRecord>> {

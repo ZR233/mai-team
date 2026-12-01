@@ -1,7 +1,7 @@
 //! 仅识别和检查 PL 会话文件；schema 转换始终交给 pl-core。
 
 use anyhow::{Context, Result, ensure};
-use pl_core::persistence::SESSION_SCHEMA_VERSION;
+use pl_core_legacy::persistence::SESSION_SCHEMA_VERSION;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,24 +62,31 @@ pub(super) fn discover(data_root: &Path) -> Result<Vec<PathBuf>> {
             "会话库必须是真实常规文件：{}",
             path.display()
         );
-        let id = entry.file_name();
-        let id = id.to_str().context("会话目录不是 UTF-8 Agent 身份")?;
-        ensure!(
-            Uuid::parse_str(id)?.to_string() == id,
-            "会话目录必须使用规范 Agent UUID：{id}"
-        );
+        owner(&path)?;
         paths.push(path);
     }
     paths.sort();
     Ok(paths)
 }
 
-pub(super) fn inspect(path: &Path) -> Result<SessionInspection> {
+pub(super) fn owner(path: &Path) -> Result<&str> {
     let owner = path
         .parent()
         .and_then(Path::file_name)
         .and_then(|id| id.to_str())
         .context("会话库缺少 Agent 目录")?;
+    ensure!(
+        Uuid::parse_str(owner)?.to_string() == owner,
+        "会话目录必须使用规范 Agent UUID：{owner}"
+    );
+    Ok(owner)
+}
+
+pub(super) fn inspect(path: &Path) -> Result<SessionInspection> {
+    inspect_for_owner(path, owner(path)?)
+}
+
+pub(super) fn inspect_for_owner(path: &Path, owner: &str) -> Result<SessionInspection> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     ensure!(integrity == "ok", "会话库完整性检查失败：{integrity}");
@@ -158,10 +165,12 @@ pub(super) fn inspect(path: &Path) -> Result<SessionInspection> {
         if schema == 11 {
             return Ok(None);
         }
-        let count: i64 =
-            connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })?;
+        let (count, owned): (i64, i64) = connection.query_row(
+            &format!("SELECT COUNT(*), COUNT(CASE WHEN thread_id=? THEN 1 END) FROM {table}"),
+            [owner],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(count == owned, "会话索引不属于目录 Agent {owner}：{table}");
         Ok(Some(u64::try_from(count)?))
     };
     Ok(SessionInspection {
@@ -170,6 +179,21 @@ pub(super) fn inspect(path: &Path) -> Result<SessionInspection> {
         indexed_tasks: indexed("thread_tool_tasks")?,
         indexed_resources: indexed("thread_tool_task_resources")?,
     })
+}
+
+/// 检查旧 PL 的现有写锁。没有锁文件的离线副本由 Mai 数据目录锁保护。
+pub(super) fn try_source_lease(path: &Path) -> Result<Option<fs::File>> {
+    let lock = path.with_extension("sqlite.lock");
+    let metadata = match lock.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_file(), "旧 PL 会话锁必须是常规文件");
+    let file = fs::File::open(&lock)?;
+    file.try_lock()
+        .with_context(|| format!("旧 PL 会话仍在使用：{}", path.display()))?;
+    Ok(Some(file))
 }
 
 pub(super) fn backup(source: &Path, destination: &Path) -> Result<()> {

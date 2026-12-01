@@ -1,3 +1,5 @@
+#[path = "build/embedded.rs"]
+mod embedded;
 #[path = "build/frontend.rs"]
 mod frontend;
 
@@ -37,6 +39,10 @@ fn main() {
     prepare_system_agents_dir(&system_agents_dir, &embedded_system_agents_dir);
 
     frontend::build(&web_dir, &frontend_build_dir, &static_dir, &npm_cache_dir);
+    for directory in ["static", "system-skills", "system-agents"] {
+        embedded::write_manifest(&out_dir, directory)
+            .unwrap_or_else(|error| panic!("生成 {directory} 的嵌入清单失败：{error}"));
+    }
 }
 
 fn prepare_system_skills_dir(source_dir: &Path, target_dir: &Path, anthropic_repo_dir: &Path) {

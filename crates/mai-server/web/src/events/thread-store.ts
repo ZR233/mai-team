@@ -1,7 +1,7 @@
 import { createStore, type StoreApi } from "zustand/vanilla"
 
-import type { ThreadNotificationEnvelope, ThreadSnapshot } from "@/events/thread-events.generated"
-import { applyThreadNotification, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
+import type { ThreadNotificationEnvelope, ThreadSnapshot, ThreadTurnHistory } from "@/events/thread-events.generated"
+import { applyThreadNotification, ThreadProjectionError, validateEventSeq, validateLiveTurn, validateThreadSnapshot } from "@/events/thread-reducer"
 
 export type ThreadConnectionState = "idle" | "connecting" | "live" | "resyncing" | "error" | "closed"
 
@@ -12,10 +12,14 @@ export interface ThreadStoreState {
   connectionMessage: string | null
   /** 权威首帧；历史 Turn/items 不在这里，由 `/threads/{id}/turns` 单独读取。 */
   snapshot: ThreadSnapshot | null
-  /** 当前广播生命周期水位；首帧后、收到第一条通知前为 null（未知）。 */
-  epoch: number | null
+  /** 首帧即确定原生 epoch 与事件水位。 */
+  liveTurn: ThreadTurnHistory | null
+  epoch: string | null
+  lastEventSeq: number | null
+  /** 历史发生变化或收到权威首帧时递增，用于回读 History。 */
+  historyVersion: number
   begin(): number
-  replace(generation: number, snapshot: ThreadSnapshot): void
+  replace(generation: number, snapshot: ThreadSnapshot, epoch: string, lastEventSeq: number, liveTurn?: ThreadTurnHistory | null): void
   apply(generation: number, notification: ThreadNotificationEnvelope): void
   setConnection(generation: number, connection: ThreadConnectionState, message?: string): void
   invalidate(generation: number, message: string): number
@@ -52,25 +56,32 @@ function createThreadStore(threadId: string): ThreadStore {
     connection: "idle",
     connectionMessage: null,
     snapshot: null,
+    liveTurn: null,
     epoch: null,
+    lastEventSeq: null,
+    historyVersion: 0,
     begin() {
       const generation = get().generation + 1
-      set({ generation, connection: "connecting", connectionMessage: null, epoch: null })
+      set({ generation, connection: "connecting", connectionMessage: null, snapshot: null, liveTurn: null, epoch: null, lastEventSeq: null })
       return generation
     },
-    replace(generation, snapshot) {
+    replace(generation, snapshot, epoch, lastEventSeq, liveTurn) {
       if (generation !== get().generation) return
-      set({ snapshot: validateThreadSnapshot(threadId, snapshot), epoch: null, connection: "live", connectionMessage: null })
+      if (get().epoch !== null) throw new ThreadProjectionError("Duplicate authoritative Thread snapshot")
+      if (typeof epoch !== "string" || !epoch) throw new ThreadProjectionError("Thread epoch is missing")
+      validateEventSeq(lastEventSeq)
+      set({ snapshot: validateThreadSnapshot(threadId, snapshot), liveTurn: validateLiveTurn(snapshot, liveTurn), epoch, lastEventSeq,
+        historyVersion: get().historyVersion + 1, connection: "live", connectionMessage: null })
     },
     apply(generation, notification) {
       if (generation !== get().generation) return
-      const snapshot = get().snapshot
-      if (!snapshot) throw new ThreadProjectionError("Thread notification arrived before authoritative snapshot")
-      const epoch = get().epoch
-      if (epoch !== null && epoch !== notification.epoch) {
-        throw new ThreadProjectionError(`Thread broadcast epoch changed from ${epoch} to ${notification.epoch}`)
+      const { snapshot, epoch, lastEventSeq, historyVersion } = get()
+      if (!snapshot || epoch === null || lastEventSeq === null) {
+        throw new ThreadProjectionError("Thread notification arrived before authoritative snapshot")
       }
-      set({ snapshot: applyThreadNotification(snapshot, notification), epoch: notification.epoch })
+      const next = applyThreadNotification(snapshot, epoch, lastEventSeq, notification)
+      set({ snapshot: next, liveTurn: validateLiveTurn(next, notification.notification.type === "snapshotUpdated" ? notification.notification.liveTurn : null), lastEventSeq: notification.eventSeq,
+        historyVersion: historyVersion + (notification.notification.type === "snapshotUpdated" && notification.notification.historyChanged ? 1 : 0) })
     },
     setConnection(generation, connection, message) {
       if (generation !== get().generation) return
@@ -79,7 +90,7 @@ function createThreadStore(threadId: string): ThreadStore {
     invalidate(generation, message) {
       if (generation !== get().generation) return get().generation
       const next = generation + 1
-      set({ generation: next, connection: "resyncing", connectionMessage: message, snapshot: null, epoch: null })
+      set({ generation: next, connection: "resyncing", connectionMessage: message, snapshot: null, liveTurn: null, epoch: null, lastEventSeq: null })
       return next
     },
   }))

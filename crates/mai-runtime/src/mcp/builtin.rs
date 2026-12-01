@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use pl_model::config::{AgentModelConfig, ProviderConfig};
+use pl_model::config::{AccountConfig, AgentModelConfig};
 use pl_protocol::{PureError, Result};
 use pl_tool::approval::ToolEffect;
 use pl_tool::mcp::config::{
@@ -32,7 +32,7 @@ struct BuiltinMcpServerDefinition {
 }
 
 /// 优先按 preset id 识别 Zhipu Coding Plan 凭据。
-const ZHIPU_PRESET_IDS: &[&str] = &["zhipu-coding-plan", "zhipu"];
+const ZHIPU_TEMPLATE_IDS: &[&str] = &["zhipu-coding-plan", "zhipu"];
 
 /// 兜底按 base_url 端点主机识别 Zhipu 凭据。
 const ZHIPU_ENDPOINT_HOSTS: &[&str] = &["open.bigmodel.cn"];
@@ -145,6 +145,7 @@ pub(super) fn effective_servers(
                 mutation_policy: McpServerMutationPolicy::UserEditable,
                 bearer_token: None,
                 tool_effect: None,
+                execution_context: Default::default(),
             },
         );
     }
@@ -174,6 +175,7 @@ pub(super) fn effective_servers(
                 mutation_policy: McpServerMutationPolicy::LockedIdentity,
                 bearer_token: token.clone(),
                 tool_effect: definition.tool_effect,
+                execution_context: Default::default(),
             },
         );
     }
@@ -183,10 +185,10 @@ pub(super) fn effective_servers(
 fn status_message(status_kind: McpServerStatusKind) -> Option<String> {
     match status_kind {
         McpServerStatusKind::Enabled => {
-            Some("Using the configured Zhipu Coding Plan or Zhipu provider token".to_string())
+            Some("Using the configured Zhipu Coding Plan or Zhipu account token".to_string())
         }
         McpServerStatusKind::MissingCredential => Some(
-            "Configure a Zhipu Coding Plan or Zhipu provider token to enable this server"
+            "Configure a Zhipu Coding Plan or Zhipu account token to enable this server"
                 .to_string(),
         ),
         McpServerStatusKind::Disabled => None,
@@ -196,16 +198,16 @@ fn status_message(status_kind: McpServerStatusKind) -> Option<String> {
 /// 按 preset 优先、端点兜底的顺序选择唯一的 Zhipu 凭据。
 fn resolve_zhipu_token(models: &AgentModelConfig) -> Option<String> {
     models
-        .providers
+        .accounts
         .values()
         .filter(|provider| {
             provider
-                .preset_id()
-                .is_some_and(|preset| ZHIPU_PRESET_IDS.contains(&preset.as_str()))
+                .template_id()
+                .is_some_and(|preset| ZHIPU_TEMPLATE_IDS.contains(&preset.as_str()))
         })
-        .find_map(ProviderConfig::resolved_bearer_token)
+        .find_map(AccountConfig::resolved_bearer_token)
         .or_else(|| {
-            models.providers.values().find_map(|provider| {
+            models.accounts.values().find_map(|provider| {
                 let matches_endpoint = reqwest::Url::parse(&provider.base_url)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_string))
@@ -229,6 +231,8 @@ impl BuiltinMcpServerDefinition {
         }
         McpServerConfig {
             enabled: token.is_some(),
+            required: false,
+            startup_mode: Default::default(),
             transport: self.transport,
             command: self.command.map(ToOwned::to_owned),
             args: self.args.iter().map(|arg| (*arg).to_string()).collect(),

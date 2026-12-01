@@ -53,6 +53,7 @@ pub(super) async fn save_alias_bindings(
     let saved = probe
         .applications
         .replace(
+            probe.host.as_ref(),
             project,
             ReplaceProjectReferencesRequest {
                 expected_revision: current.revision,
@@ -68,6 +69,7 @@ pub(super) async fn save_alias_bindings(
         probe
             .applications
             .replace(
+                probe.host.as_ref(),
                 ProjectKind::B.id(),
                 ReplaceProjectReferencesRequest {
                     expected_revision: project_b.revision,
@@ -111,6 +113,7 @@ pub(super) async fn save_targets(
             probe
                 .applications
                 .replace(
+                    probe.host.as_ref(),
                     project,
                     ReplaceProjectReferencesRequest {
                         expected_revision: current.revision,

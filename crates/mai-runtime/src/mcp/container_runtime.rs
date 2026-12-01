@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use mai_docker::DockerClient;
+use mai_docker::{DockerClient, DockerExecutor};
 use mai_protocol::{McpServerConfig, McpStartupStatus};
 use pl_model::config::AgentModelConfig;
-use pl_tool::mcp::config::{EffectiveMcpServerConfig, McpServerTransport};
+use pl_tool::command::ExecutorCommandBackend;
+use pl_tool::environment::{ExecutionEnvironment, ExecutionOs, ShellDialect};
+use pl_tool::mcp::config::{EffectiveMcpServerConfig, McpExecutionContext, McpServerTransport};
 use pl_tool::mcp::{
     McpAvailabilityKind, McpConnector, McpResetScope, McpRuntime, McpRuntimeHandle,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use super::McpServerStatus;
 use super::builtin;
@@ -23,13 +26,13 @@ pub(crate) struct ContainerMcpSettings {
 
 /// 单个 agent 容器对应的 PL MCP runtime 产品包装。
 ///
-/// PL 的 `McpConnector` 负责在宿主侧 spawn 进程与 rmcp 握手；stdio server 通过
-/// 改写为 `docker exec -i` 在 agent 专属 sidecar 内执行。每次模型调用前由
-/// `McpTurnLease` 冻结本 generation 的工具集合。
+/// PL `McpConnector` 通过 sidecar 执行 stdio，HTTP 保持宿主直连。
 pub(crate) struct ContainerMcpRuntime {
     docker: DockerClient,
     sidecar_container_id: String,
     handle: McpRuntimeHandle,
+    sidecar_commands: ExecutorCommandBackend,
+    connection: Mutex<Option<DockerExecutor>>,
     required_servers: RwLock<BTreeSet<String>>,
 }
 
@@ -38,13 +41,42 @@ impl ContainerMcpRuntime {
         docker: DockerClient,
         plan: mai_docker::AgentMcpSidecarPlan,
         settings: ContainerMcpSettings,
+        cancellation: CancellationToken,
     ) -> Result<Self> {
         let sidecar = docker.ensure_agent_mcp_sidecar_environment(&plan).await?;
+        let endpoint = async {
+            let connection = docker
+                .open_executor(&sidecar.id, "/workspace", cancellation)
+                .await?;
+            let commands = ExecutorCommandBackend::new(
+                connection.executor().clone(),
+                "/workspace",
+                ExecutionEnvironment::for_ssh(ExecutionOs::Linux, ShellDialect::Sh, "/bin/sh"),
+            )
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()));
+            match commands {
+                Ok(commands) => Ok((connection, commands)),
+                Err(error) => {
+                    connection.close().await?;
+                    Err(error)
+                }
+            }
+        }
+        .await;
+        let (connection, sidecar_commands) = match endpoint {
+            Ok(value) => value,
+            Err(error) => {
+                docker.delete_container(&sidecar.id).await?;
+                return Err(error);
+            }
+        };
         let handle = McpRuntime::new(McpConnector::default()).handle();
         let runtime = Self {
             docker,
             sidecar_container_id: sidecar.id,
             handle,
+            sidecar_commands,
+            connection: Mutex::new(Some(connection)),
             required_servers: RwLock::new(BTreeSet::new()),
         };
         if let Err(error) = runtime
@@ -130,7 +162,7 @@ impl ContainerMcpRuntime {
         } else {
             BTreeMap::new()
         };
-        rewrite_sidecar_stdio(&self.docker, &self.sidecar_container_id, &mut servers);
+        bind_execution_context(&self.sidecar_commands, &mut servers);
         Ok(servers)
     }
 
@@ -172,6 +204,12 @@ impl ContainerMcpRuntime {
 
     pub(crate) async fn shutdown(&self) {
         let _ = self.handle.shutdown().await;
+        if let Some(connection) = self.connection.lock().await.take()
+            && let Err(error) = connection.close().await
+        {
+            tracing::warn!(container_id = %self.sidecar_container_id, %error,
+                "agent MCP sidecar executor failed to close");
+        }
         if let Err(error) = self
             .docker
             .delete_container(&self.sidecar_container_id)
@@ -185,40 +223,18 @@ impl ContainerMcpRuntime {
     }
 }
 
-/// 把 sidecar 内执行的 stdio server 改写为宿主侧 `docker exec -i` 命令。
-///
-/// PL 在宿主 spawn 改写后的命令并注入 `config.env`；argv 里的 `-e KEY` 负责把
-/// 宿主环境中的值透传进容器，`-w` 承载容器内工作目录，因此改写后 `cwd` 清空。
-/// StreamableHttp server 保持宿主直连。
-fn rewrite_sidecar_stdio(
-    docker: &DockerClient,
-    sidecar_container_id: &str,
+/// stdio 使用同一 sidecar 执行器，HTTP 使用宿主网络与凭据；保留原始 command/env/cwd。
+fn bind_execution_context(
+    commands: &ExecutorCommandBackend,
     servers: &mut BTreeMap<String, EffectiveMcpServerConfig>,
 ) {
     for server in servers.values_mut() {
-        if server.config.transport != McpServerTransport::Stdio {
-            continue;
-        }
-        let Some(command) = server.config.command.clone() else {
-            continue;
+        server.execution_context = match server.config.transport {
+            McpServerTransport::Stdio => McpExecutionContext::Remote {
+                commands: commands.clone(),
+            },
+            McpServerTransport::StreamableHttp => McpExecutionContext::Host,
         };
-        let env = server
-            .config
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        let argv = docker.exec_argv(
-            sidecar_container_id,
-            &command,
-            &server.config.args,
-            server.config.cwd.as_deref(),
-            &env,
-        );
-        let (binary, args) = argv.split_first().expect("exec argv is non-empty");
-        server.config.command = Some(binary.clone());
-        server.config.args = args.to_vec();
-        server.config.cwd = None;
     }
 }
 
@@ -253,6 +269,8 @@ pub(crate) fn effective_servers(
 fn core_config(config: &McpServerConfig) -> pl_tool::mcp::config::McpServerConfig {
     pl_tool::mcp::config::McpServerConfig {
         enabled: config.enabled,
+        required: config.required,
+        startup_mode: Default::default(),
         transport: match config.transport {
             mai_protocol::McpServerTransport::Stdio => McpServerTransport::Stdio,
             mai_protocol::McpServerTransport::StreamableHttp => McpServerTransport::StreamableHttp,
@@ -287,10 +305,6 @@ mod tests {
 
     use super::*;
 
-    fn docker() -> DockerClient {
-        DockerClient::new("mai-team/test:latest")
-    }
-
     fn effective(
         id: &str,
         config: pl_tool::mcp::config::McpServerConfig,
@@ -306,6 +320,7 @@ mod tests {
             mutation_policy: pl_tool::mcp::config::McpServerMutationPolicy::UserEditable,
             bearer_token: None,
             tool_effect: None,
+            execution_context: McpExecutionContext::Host,
         }
     }
 
@@ -322,63 +337,32 @@ mod tests {
     }
 
     #[test]
-    fn stdio_servers_are_rewritten_to_sidecar_docker_exec() {
-        let mut servers = BTreeMap::from([(
-            "local".to_string(),
-            effective(
-                "local",
-                pl_tool::mcp::config::McpServerConfig {
-                    transport: McpServerTransport::Stdio,
-                    command: Some("npx".to_string()),
-                    args: vec!["-y".to_string(), "server".to_string()],
-                    env: BTreeMap::from([("TOKEN".to_string(), "secret".to_string())]),
-                    cwd: Some("/work".to_string()),
-                    ..Default::default()
-                },
-            ),
-        )]);
-        rewrite_sidecar_stdio(&docker(), "sidecar-1", &mut servers);
-
-        let config = &servers["local"].config;
-        assert_eq!(config.command.as_deref(), Some("docker"));
+    fn execution_context_preserves_stdio_configuration_and_host_http() {
+        let commands = ExecutorCommandBackend::local("/tmp").expect("本地测试后端");
+        let stdio = pl_tool::mcp::config::McpServerConfig {
+            command: Some("npx".to_string()),
+            args: vec!["server".to_string()],
+            env: BTreeMap::from([("TOKEN".to_string(), "secret".to_string())]),
+            cwd: Some("/work".to_string()),
+            ..Default::default()
+        };
+        let http = pl_tool::mcp::config::McpServerConfig {
+            transport: McpServerTransport::StreamableHttp,
+            url: Some("https://mcp.example/stream".to_string()),
+            ..Default::default()
+        };
+        let mut servers = BTreeMap::from([
+            ("stdio".to_string(), effective("stdio", stdio.clone())),
+            ("http".to_string(), effective("http", http.clone())),
+        ]);
+        bind_execution_context(&commands, &mut servers);
+        assert_eq!(servers["stdio"].config, stdio);
+        assert_eq!(servers["http"].config, http);
         assert_eq!(
-            config.args,
-            vec![
-                "exec".to_string(),
-                "-i".to_string(),
-                "-w".to_string(),
-                "/work".to_string(),
-                "-e".to_string(),
-                "TOKEN".to_string(),
-                "sidecar-1".to_string(),
-                "npx".to_string(),
-                "-y".to_string(),
-                "server".to_string(),
-            ]
+            servers["stdio"].execution_context,
+            McpExecutionContext::Remote { commands }
         );
-        assert_eq!(config.cwd, None);
-        // env 保留：PL 注入宿主进程环境后由 -e TOKEN 透传进容器。
-        assert_eq!(config.env.get("TOKEN").map(String::as_str), Some("secret"));
-    }
-
-    #[test]
-    fn http_servers_keep_host_direct_connection() {
-        let mut servers = BTreeMap::from([(
-            "remote".to_string(),
-            effective(
-                "remote",
-                pl_tool::mcp::config::McpServerConfig {
-                    transport: McpServerTransport::StreamableHttp,
-                    url: Some("https://mcp.example/stream".to_string()),
-                    ..Default::default()
-                },
-            ),
-        )]);
-        rewrite_sidecar_stdio(&docker(), "sidecar-1", &mut servers);
-
-        let config = &servers["remote"].config;
-        assert_eq!(config.command, None);
-        assert_eq!(config.url.as_deref(), Some("https://mcp.example/stream"));
+        assert_eq!(servers["http"].execution_context, McpExecutionContext::Host);
     }
 
     #[test]
@@ -394,10 +378,7 @@ mod tests {
             disabled_tools: vec!["write".to_string()],
             ..Default::default()
         };
-        let models = AgentModelConfig {
-            providers: BTreeMap::new(),
-            routes: BTreeMap::new(),
-        };
+        let models = AgentModelConfig::default();
 
         let effective = effective_servers(
             &BTreeMap::from([("future".to_string(), source)]),
@@ -418,19 +399,19 @@ mod tests {
     }
 
     #[test]
-    fn zhipu_provider_enables_all_builtin_servers_from_one_token() {
-        let registry = pl_model::config::builtin_provider_catalog().unwrap();
-        let mut provider = registry
-            .presets
+    fn zhipu_account_enables_all_builtin_servers_from_one_token() {
+        let registry = pl_model::config::builtin_account_catalog().unwrap();
+        let mut account = registry
+            .templates
             .into_iter()
-            .find(|preset| preset.id.as_str() == "zhipu-coding-plan")
+            .find(|template| template.id.as_str() == "zhipu-coding-plan")
             .unwrap()
-            .provider;
-        provider.bearer_token = Some("coding-plan-token".to_string());
+            .account;
+        account.bearer_token = Some("coding-plan-token".to_string());
         let models = AgentModelConfig {
-            providers: BTreeMap::from([(
-                pl_model::config::ProviderId::new("zhipu").unwrap(),
-                provider,
+            accounts: BTreeMap::from([(
+                pl_model::config::AccountId::new("zhipu").unwrap(),
+                account,
             )]),
             routes: BTreeMap::new(),
         };

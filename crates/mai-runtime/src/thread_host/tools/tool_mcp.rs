@@ -50,6 +50,13 @@ pub(super) async fn registrations(
     });
     let mut registrations = Vec::with_capacity(lease.tools().len());
     for descriptor in lease.tools() {
+        let definition = descriptor.definition().map_err(|error| {
+            invalid(format!(
+                "invalid MCP tool `{}`: {error}",
+                descriptor.exposed_name
+            ))
+        })?;
+        let prepared = crate::turn::tool_sets::prepare(&definition)?;
         let tool = ThreadMcpTool::new(lease.clone(), &descriptor.exposed_name, media.clone())
             .map_err(|error| {
                 invalid(format!(
@@ -57,36 +64,14 @@ pub(super) async fn registrations(
                     descriptor.exposed_name
                 ))
             })?;
-        let declaration =
-            pl_model::runtime::thread_tool_declaration(&tool.declaration()).map_err(|error| {
-                invalid(format!(
-                    "failed to encode MCP tool `{}` declaration: {error}",
-                    descriptor.exposed_name
-                ))
-            })?;
-        registrations.push(tool.registration(declaration).map_err(|error| {
-            invalid(format!(
-                "failed to register MCP tool `{}`: {error}",
-                descriptor.exposed_name
-            ))
-        })?);
+        registrations.push(tool.registration(prepared));
     }
     if lease.has_resources() {
         for kind in McpResourceToolKind::all() {
-            let tool = ThreadMcpResourceTool::new(lease.clone(), *kind, media.clone());
-            let declaration = pl_model::runtime::thread_tool_declaration(&tool.declaration())
-                .map_err(|error| {
-                    invalid(format!(
-                        "failed to encode MCP resource tool `{}` declaration: {error}",
-                        kind.name()
-                    ))
-                })?;
-            registrations.push(tool.registration(declaration).map_err(|error| {
-                invalid(format!(
-                    "failed to register MCP resource tool `{}`: {error}",
-                    kind.name()
-                ))
-            })?);
+            let definition = kind.definition();
+            let prepared = crate::turn::tool_sets::prepare(&definition)?;
+            let tool = ThreadMcpResourceTool::new(lease.clone(), *kind, media.clone(), definition);
+            registrations.push(tool.registration(prepared));
         }
     }
     Ok(McpThreadTools {
@@ -137,7 +122,7 @@ impl ToolMediaHost for MaiToolMediaHost {
                 vec![
                     pl_model::runtime::attachment_content(
                         projected,
-                        pl_protocol::AttachmentModality::Image,
+                        pl_model::completion::AttachmentModality::Image,
                     )
                     .map_err(ToolError::new)?,
                 ]
@@ -264,16 +249,19 @@ mod tests {
             .reference
             .verify(&original)
             .expect("returned reference binds the original bytes");
-        let ContextContent::Opaque { payload } = &retained.context[0] else {
+        let ContextContent::Media { payload } = &retained.context[0] else {
             panic!(
-                "model projection must be an opaque attachment, got {:?}",
+                "model projection must be a media attachment, got {:?}",
                 retained.context
             );
         };
         let attachment = pl_model::runtime::decode_attachment(payload)
             .expect("attachment projection decodes")
             .expect("mai emits the PL attachment projection");
-        assert_eq!(attachment.modality, pl_protocol::AttachmentModality::Image);
+        assert_eq!(
+            attachment.modality,
+            pl_model::completion::AttachmentModality::Image
+        );
         assert_eq!(attachment.reference.media_type(), "image/png");
         attachment
             .reference
@@ -304,9 +292,9 @@ mod tests {
             .await
             .expect("unchanged projection retained");
 
-        let ContextContent::Opaque { payload } = &retained.context[0] else {
+        let ContextContent::Media { payload } = &retained.context[0] else {
             panic!(
-                "model projection must be an opaque attachment, got {:?}",
+                "model projection must be a media attachment, got {:?}",
                 retained.context
             );
         };

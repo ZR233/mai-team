@@ -1,38 +1,29 @@
-use pl_model::model::{
-    MissingCandidatePolicy, ModelInfo, ModelParameterCandidateError, ModelParameterCandidateRequest,
-};
+use mai_protocol::ResolvedAgentModelPreference;
+use pl_model::config::{ModelRouteConfig, ResolvedModelRoute};
 
-use crate::{Result, RuntimeError};
+use crate::ResolvedAgentModel;
 
-pub(crate) fn normalize_reasoning_effort(
-    model: &ModelInfo,
-    effort: Option<&str>,
-    default_when_missing: bool,
-) -> Result<Option<String>> {
-    let Some(parameter) = model.effort_parameter() else {
-        return Ok(None);
+pub(crate) fn resolved_agent_model(selection: ResolvedModelRoute) -> ResolvedAgentModel {
+    let effective = ResolvedAgentModelPreference {
+        account_id: selection.account_id.to_string(),
+        account_name: selection.endpoint.name,
+        transport: selection.model.extra.binding.transport,
+        model: selection.model.base.slug.clone(),
+        model_name: selection.model.base.display_name,
+        reasoning_effort: selection
+            .effort
+            .as_ref()
+            .map(|effort| effort.as_str().to_owned()),
+        context_tokens: selection.context.context_window,
+        max_context_tokens: selection.model.base.max_context_window,
+        output_tokens: selection.model.extra.max_output_tokens,
     };
-    parameter
-        .resolve_candidate(ModelParameterCandidateRequest {
-            requested: effort,
-            default_candidate: None,
-            missing: if default_when_missing {
-                MissingCandidatePolicy::UseDefault
-            } else {
-                MissingCandidatePolicy::Omit
-            },
-            disabled_values: &["none"],
-        })
-        .map_err(|error| reasoning_effort_error(model, error))
-}
-
-fn reasoning_effort_error(model: &ModelInfo, error: ModelParameterCandidateError) -> RuntimeError {
-    match error {
-        ModelParameterCandidateError::UnsupportedCandidate { candidate, .. } => {
-            RuntimeError::InvalidInput(format!(
-                "reasoning effort `{candidate}` is not supported by model `{}`",
-                model.slug
-            ))
-        }
+    ResolvedAgentModel {
+        preference: ModelRouteConfig {
+            account_id: selection.account_id,
+            model_id: selection.model.base.slug,
+            effort: selection.effort,
+        },
+        effective,
     }
 }

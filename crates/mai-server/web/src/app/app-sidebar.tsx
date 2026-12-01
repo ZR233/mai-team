@@ -22,7 +22,7 @@ const navigation = [
   { to: "/chat", label: "Chat", icon: MessageCircle },
   { to: "/tasks", label: "Tasks", icon: ListTodo },
   { to: "/projects", label: "Projects", icon: FolderKanban },
-  { to: "/providers", label: "Providers", icon: SlidersHorizontal },
+  { to: "/accounts", label: "Accounts", icon: SlidersHorizontal },
   { to: "/settings", label: "Settings", icon: Settings },
 ] as const
 

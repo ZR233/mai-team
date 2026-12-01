@@ -18,6 +18,4 @@ pub(crate) use agents::MaiThreadCollaboration;
 pub(crate) use fatal::wait_for_fatal;
 pub(crate) use instructions::{ThreadSeed, thread_seed};
 pub(crate) use route::{ProductRoute, resolve_agent_route};
-pub(crate) use tools::{
-    ThreadToolAssembly, ThreadToolRequest, assemble_thread_tools, child_workspace_assignment,
-};
+pub(crate) use tools::{ThreadToolAssembly, child_workspace_assignment};

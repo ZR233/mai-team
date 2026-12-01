@@ -528,16 +528,44 @@ impl ProjectReviewRunRecord {
     }
 
     pub(crate) fn into_detail(self) -> Result<ProjectReviewRunDetail> {
-        let history = self
+        let archive = self
             .history_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<ArchivedReviewHistory<mai_protocol::ThreadTurnHistory>>)
             .transpose()?;
+        let (history, repair_history) = match archive {
+            Some(archive) => (Some(archive.primary), archive.repair_history),
+            None => (None, None),
+        };
         Ok(ProjectReviewRunDetail {
             summary: self.into_summary()?,
             history,
+            repair_history,
         })
     }
+}
+
+/// 主轮次沿用既有归档形状；额外的修复轮次随同一事务归档。
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
+struct ArchivedReviewHistory<T> {
+    #[serde(flatten)]
+    primary: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair_history: Option<T>,
+}
+
+pub(crate) fn review_run_history_json(run: &ProjectReviewRunDetail) -> Result<Option<String>> {
+    run.history
+        .as_ref()
+        .map(|primary| {
+            serde_json::to_string(&ArchivedReviewHistory {
+                primary,
+                repair_history: run.repair_history.as_ref(),
+            })
+        })
+        .transpose()
+        .map_err(Into::into)
 }
 
 impl ProjectReviewRunSummaryRecord {

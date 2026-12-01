@@ -342,7 +342,6 @@ fn project_reviewer_agent_can_continue(reviewer: &AgentSummary) -> bool {
             mai_protocol::ThreadStatus::Idle
                 | mai_protocol::ThreadStatus::Queued
                 | mai_protocol::ThreadStatus::Running
-                | mai_protocol::ThreadStatus::WaitingTool
                 | mai_protocol::ThreadStatus::WaitingInteraction
                 | mai_protocol::ThreadStatus::Cancelling
         )

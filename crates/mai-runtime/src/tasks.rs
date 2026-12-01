@@ -449,7 +449,14 @@ fn environment_summary_from_root(
                 root_agent
                     .last_turn
                     .as_ref()
-                    .and_then(|turn| turn.failure())
+                    .and_then(|turn| match &turn.state {
+                        mai_protocol::TurnState::Failed(state) => Some(state.failure()),
+                        mai_protocol::TurnState::Queued(_)
+                        | mai_protocol::TurnState::Running(_)
+                        | mai_protocol::TurnState::Completed(_)
+                        | mai_protocol::TurnState::Cancelled(_)
+                        | mai_protocol::TurnState::BudgetLimited(_) => None,
+                    })
                     .map(|failure| failure.message.clone())
             }),
     }

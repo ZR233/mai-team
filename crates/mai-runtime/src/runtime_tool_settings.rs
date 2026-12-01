@@ -4,13 +4,17 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use mai_protocol::{
     BuiltinMcpServersRequest, McpServerAggregate, McpServerConfig, McpServerDescriptor,
     McpServerPublicConfig, McpServerScope, McpServerSecretClearRequest, McpServersConfigRequest,
-    McpServersResponse, WebSearchLocationSettings, WebSearchSettings, WebSearchSettingsResponse,
+    McpServersResponse, WebSearchLocationSettings, WebSearchResolutionDescriptor,
+    WebSearchSettings, WebSearchSettingsResponse,
 };
+use pl_model::completion::WebSearchContextSize;
 use pl_model::config::AgentRoleId;
 use pl_model::config::ResolvedModelRoute;
-use pl_protocol::WebSearchContextSize;
-use pl_protocol::search::{WebSearchConfig, WebSearchLocation, WebSearchMode};
 use pl_tool::mcp::config::{McpServerSourceKind, McpServerStatusKind};
+use pl_tool::search::{
+    WebSearchAvailability, WebSearchConfig, WebSearchDeepSeekOptions, WebSearchLocation,
+    WebSearchMode, WebSearchPath,
+};
 
 use crate::{AgentRuntime, Result, RuntimeError, config, mcp};
 
@@ -26,14 +30,43 @@ impl AgentRuntime {
         let mut roles = BTreeMap::new();
         for role in ["planner", "explorer", "executor", "reviewer"] {
             let role_id = AgentRoleId::new(role)?;
-            let route = config.models.resolve(&role_id)?;
-            let plans = product_web_search_plans(&config, &route)?;
-            let resolution = if plans.openai.resolution.path.is_some() {
-                &plans.openai.resolution
-            } else {
-                &plans.deepseek.resolution
+            let resolution = match config::resolve_role(&config.models, role_id.clone()) {
+                Ok(route) => {
+                    let resolution = product_web_search_plans(&config, &route)?.openai.resolution;
+                    let availability = match resolution.availability {
+                        WebSearchAvailability::Available => "available",
+                        WebSearchAvailability::Disabled => "disabled",
+                        WebSearchAvailability::MissingCredential => "missing_credential",
+                        WebSearchAvailability::AccountUnsupported => "account_unsupported",
+                        WebSearchAvailability::ModelUnsupported => "model_unsupported",
+                    };
+                    WebSearchResolutionDescriptor {
+                        configured_mode: mode_name(resolution.configured_mode).into(),
+                        effective_mode: mode_name(resolution.effective_mode).into(),
+                        availability: availability.into(),
+                        path: resolution.path.map(|path| match path {
+                            WebSearchPath::Standalone => "standalone".into(),
+                            WebSearchPath::Hosted => "hosted".into(),
+                        }),
+                        account_id: resolution.account_id.map(|id| id.to_string()),
+                        model_id: resolution.model_id,
+                        reason: None,
+                    }
+                }
+                Err(error) => {
+                    let route = config.models.routes.get(&role_id);
+                    WebSearchResolutionDescriptor {
+                        configured_mode: mode_name(config.web_search.mode).into(),
+                        effective_mode: "disabled".into(),
+                        availability: "route_unavailable".into(),
+                        path: None,
+                        account_id: route.map(|route| route.account_id.to_string()),
+                        model_id: route.map(|route| route.model_id.clone()),
+                        reason: Some(error.to_string()),
+                    }
+                }
             };
-            roles.insert(role.to_string(), resolution.descriptor());
+            roles.insert(role.to_string(), resolution);
         }
         Ok(WebSearchSettingsResponse {
             config: web_search_to_api(&config.web_search),
@@ -259,7 +292,10 @@ pub(crate) fn product_web_search_plans(
         &config.models,
         route,
         &config.web_search,
-        /* deepseek_enabled */ false,
+        &WebSearchDeepSeekOptions {
+            enabled: false,
+            fetch_enabled: false,
+        },
     )
     .map_err(RuntimeError::Model)
 }
@@ -453,7 +489,7 @@ fn context_size_name(size: WebSearchContextSize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use pl_model::config::{ProviderId, builtin_provider_catalog};
+    use pl_model::config::{AccountId, builtin_account_catalog};
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -463,20 +499,20 @@ mod tests {
         let mut config = config::MaiConfig::default();
         config
             .models
-            .providers
-            .get_mut(&ProviderId::new("deepseek").unwrap())
+            .accounts
+            .get_mut(&AccountId::new("deepseek").unwrap())
             .unwrap()
             .bearer_token = Some("deepseek-secret".to_string());
-        let openai = builtin_provider_catalog()
+        let openai = builtin_account_catalog()
             .unwrap()
-            .presets
+            .templates
             .into_iter()
             .find(|preset| preset.id.as_str() == "openai")
             .unwrap();
-        let mut provider = openai.provider;
-        provider.bearer_token = Some("openai-secret".to_string());
-        let openai_id = ProviderId::new("openai").unwrap();
-        config.models.providers.insert(openai_id.clone(), provider);
+        let mut account = openai.account;
+        account.bearer_token = Some("openai-secret".to_string());
+        let openai_id = AccountId::new("openai").unwrap();
+        config.models.accounts.insert(openai_id.clone(), account);
         let route = config
             .models
             .resolve(&AgentRoleId::new("reviewer").unwrap())
@@ -488,7 +524,7 @@ mod tests {
             plans.openai.resolution.path,
             Some(pl_tool::search::WebSearchPath::Standalone)
         );
-        assert_eq!(plans.openai.resolution.provider_id, Some(openai_id));
+        assert_eq!(plans.openai.resolution.account_id, Some(openai_id));
         assert_eq!(
             plans.deepseek.resolution.availability,
             pl_tool::search::WebSearchAvailability::Disabled

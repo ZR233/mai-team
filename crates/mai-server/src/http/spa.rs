@@ -37,7 +37,7 @@ fn accepts_html(request: &Request) -> bool {
 }
 
 fn matches_spa_route(path: &str) -> bool {
-    ["/chat", "/tasks", "/projects", "/providers", "/settings"]
+    ["/chat", "/tasks", "/projects", "/accounts", "/settings"]
         .into_iter()
         .any(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
 }

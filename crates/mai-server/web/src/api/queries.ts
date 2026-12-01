@@ -23,8 +23,8 @@ import type {
   ReviewRunDetail,
   ReviewRunsResponse,
   ProjectSummary,
-  ProviderCatalog,
-  ProvidersResponse,
+  AccountCatalog,
+  AccountsResponse,
   TaskSummary,
 } from "@/api/product-types"
 
@@ -47,8 +47,8 @@ export const queryKeys = {
   projectPullRequestReviewHistoryPage: (id: string, pr: number, page: number, pageSize: number) => ["projects", id, "pull-request-reviews", pr, "history", page, pageSize] as const,
   projectReviewJob: (id: string, jobId: string) => ["projects", id, "review-jobs", jobId] as const,
   tasks: ["tasks"] as const,
-  providers: ["providers"] as const,
-  providerCatalog: ["provider-catalog"] as const,
+  accounts: ["accounts"] as const,
+  accountCatalog: ["account-catalog"] as const,
   agentConfig: ["agent-config"] as const,
   skills: ["skills"] as const,
   gitAccounts: ["git-accounts"] as const,
@@ -148,9 +148,9 @@ export const projectReviewRunQuery = (projectId: string, runId?: string | null) 
 
 export const projectReviewRunBillingQuery = (projectId: string, runId: string | null, enabled = true, active = false) => infiniteQueryOptions({
   queryKey: queryKeys.projectReviewRunBilling(projectId, runId || "none"),
-  queryFn: ({ pageParam }) => api<ReviewInferenceBillingPage>(`/projects/${projectId}/review-runs/${runId}/billing${query({ before_sequence: pageParam ? String(pageParam) : undefined, limit: "100" })}`),
-  initialPageParam: undefined as number | undefined,
-  getNextPageParam: (lastPage) => lastPage.nextBeforeSequence ?? undefined,
+  queryFn: ({ pageParam }) => api<ReviewInferenceBillingPage>(`/projects/${projectId}/review-runs/${runId}/billing${query({ cursor: pageParam, limit: "100" })}`),
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   enabled: Boolean(projectId && runId && enabled),
   refetchInterval: active ? 5_000 : false,
 })
@@ -180,14 +180,14 @@ export const tasksQuery = () => queryOptions({
   queryFn: () => api<TaskSummary[]>("/tasks"),
 })
 
-export const providersQuery = () => queryOptions({
-  queryKey: queryKeys.providers,
-  queryFn: () => api<ProvidersResponse>("/providers"),
+export const accountsQuery = () => queryOptions({
+  queryKey: queryKeys.accounts,
+  queryFn: () => api<AccountsResponse>("/accounts"),
 })
 
-export const providerCatalogQuery = () => queryOptions({
-  queryKey: queryKeys.providerCatalog,
-  queryFn: () => api<ProviderCatalog>("/provider-catalog"),
+export const accountCatalogQuery = () => queryOptions({
+  queryKey: queryKeys.accountCatalog,
+  queryFn: () => api<AccountCatalog>("/account-catalog"),
   staleTime: Number.POSITIVE_INFINITY,
 })
 

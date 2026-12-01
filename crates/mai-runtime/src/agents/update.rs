@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use mai_protocol::{AgentId, AgentRole, AgentSummary, UpdateAgentRequest, now};
 
-use super::normalize_reasoning_effort;
 use crate::state::AgentRecord;
 use crate::{Result, RuntimeError};
 
@@ -11,11 +10,12 @@ use crate::{Result, RuntimeError};
 pub(crate) trait AgentUpdateOps: Send + Sync {
     fn agent(&self, agent_id: AgentId) -> impl Future<Output = Result<Arc<AgentRecord>>> + Send;
 
-    fn resolve_provider(
+    fn resolve_account(
         &self,
         role: AgentRole,
-        provider_id: Option<&str>,
+        account_id: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> impl Future<Output = Result<pl_model::config::ResolvedModelRoute>> + Send;
 
     fn persist_agent(&self, agent: Arc<AgentRecord>) -> impl Future<Output = Result<()>> + Send;
@@ -36,36 +36,33 @@ pub(crate) async fn update_agent(
         }
         summary.clone()
     };
-    let provider_id = request
+    let account_id = request
         .provider_id
         .as_deref()
         .or(Some(&current.provider_id));
     let model = request.model.as_deref().or(Some(&current.model));
-    let provider_selection = ops
-        .resolve_provider(current.role.unwrap_or_default(), provider_id, model)
+    let effort = request.reasoning_effort.as_deref().or_else(|| {
+        if request.provider_id.is_none() && request.model.is_none() {
+            current.reasoning_effort.as_deref()
+        } else {
+            None
+        }
+    });
+    let selection = ops
+        .resolve_account(current.role.unwrap_or_default(), account_id, model, effort)
         .await?;
-    let requested_reasoning_effort = if request.reasoning_effort.is_some()
-        || provider_selection.model.slug != current.model
-        || provider_selection.provider_id.as_str() != current.provider_id
-    {
-        request.reasoning_effort
-    } else {
-        current.reasoning_effort
-    };
-    let reasoning_effort = normalize_reasoning_effort(
-        &provider_selection.model,
-        requested_reasoning_effort.as_deref(),
-        true,
-    )?;
     let updated = {
         let mut summary = agent.summary.write().await;
         if !summary.can_reconfigure() {
             return Err(RuntimeError::AgentBusy(agent_id));
         }
-        summary.provider_id = provider_selection.provider_id.to_string();
-        summary.provider_name = provider_selection.endpoint.name.clone();
-        summary.model = provider_selection.model.slug.clone();
-        summary.reasoning_effort = reasoning_effort;
+        summary.provider_id = selection.account_id.to_string();
+        summary.provider_name = selection.endpoint.name;
+        summary.model = selection.model.base.slug;
+        summary.reasoning_effort = selection
+            .effort
+            .as_ref()
+            .map(|effort| effort.as_str().to_owned());
         summary.updated_at = now();
         summary.clone()
     };

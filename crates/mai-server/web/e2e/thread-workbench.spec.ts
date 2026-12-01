@@ -112,7 +112,10 @@ async function installApiFixture(page: Page) {
     if (path === "/environments/env-a") return json(route, environment("env-a", "Environment A", "thread-a"))
     if (path === "/environments/env-b") return json(route, environment("env-b", "Environment B", "thread-b"))
     if (path === "/environments/env-c") return json(route, environment("env-c", "Environment C", "thread-c"))
-    if (path === "/providers") return json(route, providerFixture())
+    if (path === "/accounts") return json(route, modelAccountsFixture())
+    if (path === "/agent-config") {
+      return json(route, { executor: { account_id: "future-provider", model_id: "future-model" } })
+    }
     if (path === "/skills") return json(route, {
       skills: [{ name: "project-review", description: "Review project changes", path: "/skills/project-review/SKILL.md", scope: "project", enabled: true }],
       roots: ["/skills"],
@@ -126,25 +129,27 @@ async function installApiFixture(page: Page) {
   })
 }
 
-function providerFixture() {
+function modelAccountsFixture() {
   return {
-    providers: [{
+    accounts: [{
       id: "future-provider",
       config: {
-        preset: "future-provider",
+        template: "future-provider",
         name: "Future Cloud",
         base_url: "https://future.invalid/v1",
         capabilities: {},
         catalog: {},
       },
       models: [{
-        slug: "future-model",
-        display_name: "Future Model",
-        parameters: [{ name: "effort", candidates: ["balanced", "max"] }],
+        modelId: "future-model",
+        displayName: "Future Model",
+        enabled: true,
+        typeSupport: [{ modelType: "text", exclusions: [] }],
+        reasoning: { parameter: "effort", label: "Reasoning effort", default: "balanced", candidates: ["balanced", "max"] },
         transport: {
           protocol: "responses",
-          supported_connection_modes: ["http"],
-          default_connection_mode: "http",
+          connectionModes: [{ id: "http", displayName: "HTTP" }],
+          defaultConnectionMode: "http",
         },
       }],
       has_api_key: true,

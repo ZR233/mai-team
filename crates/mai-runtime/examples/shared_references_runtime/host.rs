@@ -1,10 +1,10 @@
-//! Runtime 装配与 fixture provider 配置。
+//! Runtime 装配与夹具账号配置。
 //!
 //! 装配顺序与产品服务一致：打开前一领域驱动 seed 的产品库 → 用部署策略文件创建
-//! `AgentRuntime`（恢复准入、恢复收据、启动参考 worker）→ 写入 fixture provider 与
+//! `AgentRuntime`（恢复准入、恢复收据、启动参考 worker）→ 写入夹具账号与
 //! 四个角色路由 → 逐个场景驱动真实 turn。
 //!
-//! 驱动**只改两处持久化状态**：provider/角色模型（本文件）与 `lifecycle` 在启动前给
+//! 驱动**只改两处持久化状态**：账号和角色模型（本文件）与 `lifecycle` 在启动前给
 //! 父 Agent 冻结的被授权 Profile。其余夹具记录、源码与容器只读复用。
 
 use std::collections::BTreeMap;
@@ -13,15 +13,15 @@ use std::sync::Arc;
 
 use mai_docker::{ContainerEnvironmentFacts, DockerClient};
 use mai_protocol::{
-    AgentConfigRequest, AgentConfigResponse, AgentDetail, AgentId, AgentSummary,
-    ProjectReferenceStatus, ProviderConfig, ProviderConfigSource, ProvidersConfigRequest,
-    ReferenceSource, ReferenceStatusQuery,
+    AccountCredentialChanges, AccountRequest, AccountSource, AccountsConfigRequest,
+    AgentConfigRequest, AgentConfigResponse, AgentDetail, AgentId, AgentSummary, CredentialChange,
+    ProjectReferenceStatus, ReferenceSource, ReferenceStatusQuery,
 };
 use mai_runtime::{AgentRuntime, RuntimeConfig};
 use mai_store::MaiStore;
-use pl_model::config::{ModelRouteConfig, ProviderConfig as PlProviderConfig, ProviderId};
-use pl_model::model::{ModelInfo, ModelTransportProfile};
-use pl_model::provider::{ProviderConnectionMode, ProviderEndpoint, ProviderWireProtocol};
+use pl_model::config::{AccountConfig, AccountId, ModelRouteConfig};
+use pl_model::model::{ModelDefinition, ModelTransportProfile};
+use pl_model::protocol::{ConnectionMode, WireApi, providers::openai};
 use serde_json::{Value, json};
 
 use crate::error::{Result, error};
@@ -55,7 +55,7 @@ pub async fn open_store(config: &DriverConfig) -> Result<Arc<MaiStore>> {
     Ok(store)
 }
 
-/// 装配真实 `AgentRuntime`；不写 provider 配置（由 [`RuntimeHost::configure_models`] 显式做）。
+/// 装配真实 `AgentRuntime`，账号配置由 [`RuntimeHost::configure_models`] 写入。
 pub async fn start(config: &DriverConfig, store: Arc<MaiStore>) -> Result<RuntimeHost> {
     for (role, dir) in [
         ("项目目录", &config.projects_root),
@@ -105,50 +105,41 @@ pub async fn start(config: &DriverConfig, store: Arc<MaiStore>) -> Result<Runtim
 }
 
 impl RuntimeHost {
-    /// 写入 fixture provider 与四个角色路由，并核对生效路由的 transport 是 Responses HTTP。
+    /// 写入夹具账号与四个角色路由，并核对生效路由使用 Responses HTTP。
     pub async fn configure_models(&self) -> Result<Value> {
-        // 先加入 fixture provider，再切角色路由，避免替换 catalog 时留下悬空路由。
-        let current = self.runtime.providers_response().await.map_err(|cause| {
-            error(
-                "provider_read_failed",
-                format!("读取 provider 失败：{cause}"),
-            )
-        })?;
-        let mut entries = current
-            .providers
-            .into_iter()
-            .filter(|provider| provider.id != PROVIDER_ID)
-            .map(|provider| {
-                let source = match provider.config.preset_id() {
-                    Some(preset) => ProviderConfigSource::Preset {
-                        preset_id: preset.to_string(),
-                        name: provider.config.name.clone(),
-                        base_url: provider.config.base_url.clone(),
-                        bearer_token: None,
-                        bearer_token_env: provider.config.bearer_token_env.clone(),
-                        http_headers: None,
-                    },
-                    None => ProviderConfigSource::Custom {
-                        config: provider.config,
-                    },
-                };
-                ProviderConfig {
-                    id: provider.id,
-                    source,
-                }
-            })
-            .collect::<Vec<_>>();
-        entries.push(acceptance_provider(&self.config)?);
-        let providers = self
+        // 先加入夹具账号，再切换角色路由。既有账号从脱敏投影回填，凭据由运行时按作用域保留。
+        let current = self
             .runtime
-            .update_providers(ProvidersConfigRequest { providers: entries })
+            .accounts_response()
             .await
-            .map_err(|cause| {
-                error(
-                    "provider_update_failed",
-                    format!("写入 provider 失败：{cause}"),
-                )
-            })?;
+            .map_err(|cause| error("provider_read_failed", format!("读取账号失败：{cause}")))?;
+        let mut entries = current
+            .accounts
+            .into_iter()
+            .filter(|account| account.id != PROVIDER_ID)
+            .map(|account| {
+                let config = serde_json::to_value(account.config)
+                    .and_then(serde_json::from_value::<AccountConfig>)
+                    .map_err(|cause| {
+                        error(
+                            "provider_read_failed",
+                            format!("无法回填账号 `{}` 的脱敏配置：{cause}", account.id),
+                        )
+                    })?;
+                Ok(AccountRequest {
+                    id: account.id,
+                    source: AccountSource::Custom { config },
+                    credentials: AccountCredentialChanges::default(),
+                    connection_modes: BTreeMap::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.push(acceptance_account(&self.config));
+        let accounts = self
+            .runtime
+            .update_accounts(AccountsConfigRequest { accounts: entries })
+            .await
+            .map_err(|cause| error("provider_update_failed", format!("写入账号失败：{cause}")))?;
         let agent_config = self
             .runtime
             .update_agent_config(acceptance_routes()?)
@@ -166,15 +157,15 @@ impl RuntimeHost {
             .map(|effective| transport_label(effective.transport.clone()));
         Ok(json!({
             "provider_id": PROVIDER_ID,
-            "provider_count": providers.providers.len(),
+            "provider_count": accounts.accounts.len(),
             "base_url": &self.config.provider_base_url,
             "model": MODEL_SLUG,
             "effective_executor_transport": transport,
             "roles": {
-                "planner": agent_config.effective_planner.as_ref().map(|effective| effective.provider_id.clone()),
-                "explorer": agent_config.effective_explorer.as_ref().map(|effective| effective.provider_id.clone()),
-                "executor": agent_config.effective_executor.as_ref().map(|effective| effective.provider_id.clone()),
-                "reviewer": agent_config.effective_reviewer.as_ref().map(|effective| effective.provider_id.clone()),
+                "planner": agent_config.effective_planner.as_ref().map(|effective| effective.account_id.clone()),
+                "explorer": agent_config.effective_explorer.as_ref().map(|effective| effective.account_id.clone()),
+                "executor": agent_config.effective_executor.as_ref().map(|effective| effective.account_id.clone()),
+                "reviewer": agent_config.effective_reviewer.as_ref().map(|effective| effective.account_id.clone()),
             },
             "validation_error": agent_config.validation_error,
         }))
@@ -285,7 +276,7 @@ pub fn reference_targets_of(facts: &ContainerEnvironmentFacts) -> Vec<String> {
         .collect()
 }
 
-/// `config` 命令：只做 provider/角色模型配置与核对。
+/// `config` 命令只做账号和角色模型配置与核对。
 pub async fn configure_only(config: &DriverConfig, evidence: &mut Evidence) -> Result<()> {
     let store = open_store(config).await?;
     let host = start(config, store).await?;
@@ -294,7 +285,7 @@ pub async fn configure_only(config: &DriverConfig, evidence: &mut Evidence) -> R
     evidence.pass(
         "provider.configured",
         format!(
-            "provider `{PROVIDER_ID}`（{}）与四个角色路由已写入并核对，模型 `{MODEL_SLUG}` 使用 Responses HTTP",
+            "账号 `{PROVIDER_ID}`（{}）与四个角色路由已写入并核对，模型 `{MODEL_SLUG}` 使用 Responses HTTP",
             config.provider_base_url
         ),
     );
@@ -302,30 +293,37 @@ pub async fn configure_only(config: &DriverConfig, evidence: &mut Evidence) -> R
     Ok(())
 }
 
-fn acceptance_provider(config: &DriverConfig) -> Result<ProviderConfig> {
-    let endpoint = ProviderEndpoint::compatible(PROVIDER_NAME, config.provider_base_url.clone());
-    let mut model = ModelInfo::compatible(MODEL_SLUG);
-    // 多轮验收共用历史；本地确定性 provider 不使用真实供应商的上下文配额。
-    model.context_window = Some(1_000_000);
-    model.max_context_window = Some(1_000_000);
-    // 默认连接方式是 WebSocket；HTTP SSE fixture 必须显式声明 responses_http。
+fn acceptance_account(config: &DriverConfig) -> AccountRequest {
+    let endpoint = openai::compatible_endpoint(PROVIDER_NAME, config.provider_base_url.clone());
+    let mut model = ModelDefinition::compatible(MODEL_SLUG);
+    // 多轮验收共用历史，本地夹具使用明确的上下文预算。
+    model.base.context_window = Some(1_000_000);
+    model.base.max_context_window = Some(1_000_000);
     model
+        .extra
         .binding
         .set_transport(ModelTransportProfile::responses_http());
-    let mut provider = PlProviderConfig::from_explicit_models(endpoint, vec![model]);
-    provider.bearer_token = Some(PROVIDER_TOKEN.to_string());
-    Ok(ProviderConfig {
+    AccountRequest {
         id: PROVIDER_ID.to_string(),
-        source: ProviderConfigSource::Custom { config: provider },
-    })
+        source: AccountSource::Custom {
+            config: AccountConfig::from_explicit_models(endpoint, vec![model]),
+        },
+        credentials: AccountCredentialChanges {
+            bearer_token: Some(CredentialChange::Set {
+                value: PROVIDER_TOKEN.to_string(),
+            }),
+            ..AccountCredentialChanges::default()
+        },
+        connection_modes: BTreeMap::new(),
+    }
 }
 
 fn acceptance_routes() -> Result<AgentConfigRequest> {
-    let provider = ProviderId::new(PROVIDER_ID)
-        .map_err(|cause| error("provider_id_invalid", format!("provider id 非法：{cause}")))?;
+    let account_id = AccountId::new(PROVIDER_ID)
+        .map_err(|cause| error("provider_id_invalid", format!("账号 ID 非法：{cause}")))?;
     let route = ModelRouteConfig {
-        provider,
-        model: MODEL_SLUG.to_string(),
+        account_id,
+        model_id: MODEL_SLUG.to_string(),
         effort: None,
     };
     Ok(AgentConfigRequest {
@@ -349,12 +347,12 @@ fn ensure_responses_http(config: &AgentConfigResponse) -> Result<()> {
                 format!("角色 `{role}` 没有生效模型路由"),
             ));
         };
-        if effective.provider_id != PROVIDER_ID {
+        if effective.account_id != PROVIDER_ID {
             return Err(error(
                 "agent_route_provider_mismatch",
                 format!(
-                    "角色 `{role}` 生效 provider 是 {}，期望 {PROVIDER_ID}",
-                    effective.provider_id
+                    "角色 `{role}` 生效账号是 {}，期望 {PROVIDER_ID}",
+                    effective.account_id
                 ),
             ));
         }
@@ -367,8 +365,8 @@ fn ensure_responses_http(config: &AgentConfigResponse) -> Result<()> {
                 ),
             ));
         }
-        if effective.transport.protocol != ProviderWireProtocol::Responses
-            || effective.transport.default_connection_mode != ProviderConnectionMode::Http
+        if effective.transport.protocol != WireApi::Responses
+            || effective.transport.default_connection_mode != ConnectionMode::Http
         {
             return Err(error(
                 "agent_route_transport_not_http",

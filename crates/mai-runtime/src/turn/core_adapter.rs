@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use mai_protocol::AgentId;
 use pl_core::tool::opaque::Registration;
-use pl_tool::skill::FrozenSkillCatalog;
+use pl_tool::skill::SkillDiscoverySources;
 
 use crate::state::AgentRecord;
 use crate::tools::git::NativeGitToolRuntime;
@@ -37,7 +37,7 @@ pub(crate) struct MaiThreadToolContext {
     pub(crate) agent_id: AgentId,
     pub(crate) workspace: Arc<dyn ThreadWorkspaceTools>,
     pub(crate) git: Option<NativeGitToolRuntime>,
-    pub(crate) skill_catalog: Option<Arc<FrozenSkillCatalog>>,
+    pub(crate) skill_sources: Option<SkillDiscoverySources>,
     pub(crate) mcp: Vec<Registration>,
     pub(crate) collaboration: CollaborationAvailability,
     pub(crate) search: MaiSearchBinding,
@@ -52,7 +52,7 @@ pub(crate) async fn assemble_thread_tools(ctx: MaiThreadToolContext) -> Result<T
         agent_id,
         workspace,
         git,
-        skill_catalog,
+        skill_sources,
         mcp,
         collaboration,
         search,
@@ -71,8 +71,8 @@ pub(crate) async fn assemble_thread_tools(ctx: MaiThreadToolContext) -> Result<T
     if let Some(git) = git {
         catalog.extend(git.registrations(workspace.tool_workspace().authorization())?);
     }
-    if let Some(skill_catalog) = skill_catalog {
-        catalog.extend(skill_registrations(&skill_catalog)?);
+    if let Some(skill_sources) = skill_sources {
+        catalog.extend(skill_registrations(&skill_sources)?);
     }
     catalog.extend(mcp);
     let summary = agent.summary.read().await.clone();

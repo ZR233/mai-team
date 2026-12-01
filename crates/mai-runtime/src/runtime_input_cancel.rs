@@ -1,32 +1,51 @@
 //! 产品取消身份映射：已执行的 Turn 与尚未执行的受理输入有不同的 PL 生命周期。
 
 use crate::Result;
-use pl_core::thread::{ThreadHandle, TurnState};
+use pl_core::thread::{ThreadError, ThreadHandle, TurnState, input::InputState};
 
 pub(crate) async fn cancel(handle: &ThreadHandle, target: &str) -> Result<()> {
-    let state = handle.snapshot();
-    let active = state.turns.iter().rev().find(|turn| {
-        turn.state == TurnState::Running
-            && (turn.turn_id == target || turn.input_id.as_deref() == Some(target))
-    });
-    let input = match active {
-        Some(active) => {
-            match handle.interrupt_turn(Some(active.turn_id.clone())).await {
-                Ok(_) | Err(pl_core::thread::ThreadError::InvalidIdentity) => {}
+    let mut updates = handle.subscribe();
+    let mut input = target.to_owned();
+    let mut stopped_turn = None;
+    while let Some(state) = updates.next().await {
+        let active = state.turns.iter().rev().find(|turn| {
+            turn.state == TurnState::Running
+                && (turn.turn_id == target || turn.input_id.as_deref() == Some(target))
+        });
+        if let Some(active) = active {
+            if let Some(input_id) = &active.input_id {
+                input.clone_from(input_id);
+            }
+            if stopped_turn.as_deref() != Some(active.turn_id.as_str()) {
+                match handle.interrupt_turn(Some(active.turn_id.clone())).await {
+                    Ok(_) => stopped_turn = Some(active.turn_id.clone()),
+                    Err(ThreadError::InvalidIdentity) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if state
+            .inputs
+            .iter()
+            .any(|record| record.input.id == input && record.state == InputState::Pending)
+        {
+            // 输入可能刚被原生驱动取走。等待新的快照，再只中断与目标关联的轮次。
+            match handle.discard_input(input.clone()).await {
+                Ok(_) if active.is_none() => return Ok(()),
+                Ok(_) => continue,
+                Err(
+                    ThreadError::InputInUse
+                    | ThreadError::InputConsumed
+                    | ThreadError::InvalidIdentity,
+                ) => continue,
                 Err(error) => return Err(error.into()),
             }
-            active.input_id.as_deref().unwrap_or(target)
         }
-        None => target,
-    };
-    // 中断尚未消费的输入不能让它在下一次 continuation 中再次被选中；
-    // 从未执行的排队输入则直接走 PL 的 discard，不取消无关的活动 Turn。
-    if handle.snapshot().inputs.iter().any(|record| {
-        record.input.id == input && record.state == pl_core::thread::input::InputState::Pending
-    }) {
-        handle.discard_input(input.to_owned()).await?;
+        if active.is_none() {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(ThreadError::Closed.into())
 }
 
 #[cfg(test)]
@@ -34,27 +53,35 @@ mod tests {
     use super::*;
     use pl_core::{
         context::OpaquePayload,
-        thread::input::{InputState, ThreadInput},
+        thread::input::{InputPurpose, InputState, ThreadInput},
     };
     use pretty_assertions::assert_eq;
 
     #[tokio::test]
     async fn cancellation_of_an_accepted_input_without_a_turn_discards_that_input() {
-        let owner = ThreadHandle::resume_without_model("cancel-input".into(), None).unwrap();
+        let owner = ThreadHandle::start_current("cancel-input".into(), None).unwrap();
         owner
-            .submit_input(ThreadInput {
-                id: "queued".into(),
-                payload: OpaquePayload::text("queued"),
-                context: vec![],
-            })
+            .submit_input(
+                ThreadInput {
+                    id: "queued".into(),
+                    purpose: InputPurpose::Message,
+                    payload: OpaquePayload::text("queued"),
+                    context: vec![],
+                },
+                None,
+            )
             .await
             .unwrap();
         owner
-            .submit_input(ThreadInput {
-                id: "keep".into(),
-                payload: OpaquePayload::text("keep"),
-                context: vec![],
-            })
+            .submit_input(
+                ThreadInput {
+                    id: "keep".into(),
+                    purpose: InputPurpose::Message,
+                    payload: OpaquePayload::text("keep"),
+                    context: vec![],
+                },
+                None,
+            )
             .await
             .unwrap();
         cancel(&owner, "queued").await.unwrap();

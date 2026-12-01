@@ -1,5 +1,5 @@
-use std::io::{BufRead, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::io::BufRead;
+use std::sync::Arc;
 
 use base64::Engine;
 use mai_protocol::{AgentId, ToolOutputArtifactInfo};
@@ -18,12 +18,12 @@ pub(super) async fn read(
     input: ReadToolArtifactInput,
 ) -> Result<serde_json::Value> {
     validate_range(&input)?;
-    let (artifact, path) = runtime
+    let (artifact, bytes) = runtime
         .tool_output_artifact(agent_id, input.call_id.clone(), input.artifact_id.clone())
         .await?;
     match input.range {
-        ToolArtifactRange::Lines => read_lines(artifact, path, input).await,
-        ToolArtifactRange::Bytes => read_bytes(artifact, path, input).await,
+        ToolArtifactRange::Lines => read_lines(artifact, bytes, input).await,
+        ToolArtifactRange::Bytes => read_bytes(artifact, bytes, input).await,
     }
 }
 
@@ -60,7 +60,7 @@ fn validate_range(input: &ReadToolArtifactInput) -> Result<()> {
 
 async fn read_lines(
     artifact: ToolOutputArtifactInfo,
-    path: PathBuf,
+    bytes: Arc<[u8]>,
     input: ReadToolArtifactInput,
 ) -> Result<serde_json::Value> {
     tokio::task::spawn_blocking(move || {
@@ -68,8 +68,7 @@ async fn read_lines(
             RuntimeError::InvalidInput("read_tool_artifact line offset is too large".to_string())
         })?;
         let max_lines = input.limit.unwrap_or(DEFAULT_MAX_LINES);
-        let file = std::fs::File::open(&path)?;
-        let mut lines = std::io::BufReader::new(file).lines().skip(start_line - 1);
+        let mut lines = bytes.as_ref().lines().skip(start_line - 1);
         let mut selected = Vec::new();
         for line in lines.by_ref().take(max_lines) {
             selected.push(line?);
@@ -95,18 +94,17 @@ async fn read_lines(
 
 async fn read_bytes(
     artifact: ToolOutputArtifactInfo,
-    path: PathBuf,
+    bytes: Arc<[u8]>,
     input: ReadToolArtifactInput,
 ) -> Result<serde_json::Value> {
     tokio::task::spawn_blocking(move || {
         let start_byte = input.offset.unwrap_or(0);
         let max_bytes = input.limit.unwrap_or(DEFAULT_MAX_BYTES);
-        let mut file = std::fs::File::open(&path)?;
-        let total_bytes = file.metadata()?.len();
-        file.seek(SeekFrom::Start(start_byte))?;
-        let mut bytes = Vec::with_capacity(max_bytes);
-        file.take(max_bytes as u64).read_to_end(&mut bytes)?;
-        let end_byte = start_byte.saturating_add(bytes.len() as u64);
+        let total_bytes = bytes.len() as u64;
+        let start = start_byte.min(total_bytes) as usize;
+        let end = start.saturating_add(max_bytes).min(bytes.len());
+        let selected = &bytes[start..end];
+        let end_byte = start_byte.saturating_add(selected.len() as u64);
         Ok(serde_json::json!({
             "callId": artifact.call_id,
             "artifactId": artifact.id,
@@ -116,8 +114,8 @@ async fn read_bytes(
             "endByteExclusive": end_byte,
             "nextStartByte": (end_byte < total_bytes).then_some(end_byte),
             "totalBytes": total_bytes,
-            "contentHash": pl_core::context::content_hash(&bytes),
-            "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "contentHash": pl_core::context::content_hash(selected),
+            "base64": base64::engine::general_purpose::STANDARD.encode(selected),
         }))
     })
     .await
@@ -156,19 +154,14 @@ mod tests {
 
     #[tokio::test]
     async fn line_ranges_return_a_stable_continuation() {
-        let temp = tempfile::NamedTempFile::new().expect("artifact file");
-        std::fs::write(temp.path(), "one\ntwo\nthree\n").expect("write artifact");
+        let bytes: Arc<[u8]> = Arc::from(&b"one\ntwo\nthree\n"[..]);
         let mut request = input();
         request.offset = Some(2);
         request.limit = Some(1);
 
-        let value = read_lines(
-            artifact(temp.path().metadata().expect("metadata").len()),
-            temp.path().to_path_buf(),
-            request,
-        )
-        .await
-        .expect("read line range");
+        let value = read_lines(artifact(bytes.len() as u64), bytes, request)
+            .await
+            .expect("read line range");
 
         assert_eq!(value["text"], "two");
         assert_eq!(value["startLine"], 2);
@@ -178,20 +171,15 @@ mod tests {
 
     #[tokio::test]
     async fn byte_ranges_are_bounded_and_base64_encoded() {
-        let temp = tempfile::NamedTempFile::new().expect("artifact file");
-        std::fs::write(temp.path(), b"abcdef").expect("write artifact");
+        let bytes: Arc<[u8]> = Arc::from(&b"abcdef"[..]);
         let mut request = input();
         request.range = ToolArtifactRange::Bytes;
         request.offset = Some(1);
         request.limit = Some(2);
 
-        let value = read_bytes(
-            artifact(temp.path().metadata().expect("metadata").len()),
-            temp.path().to_path_buf(),
-            request,
-        )
-        .await
-        .expect("read byte range");
+        let value = read_bytes(artifact(bytes.len() as u64), bytes, request)
+            .await
+            .expect("read byte range");
 
         assert_eq!(value["base64"], "YmM=");
         assert_eq!(value["startByte"], 1);

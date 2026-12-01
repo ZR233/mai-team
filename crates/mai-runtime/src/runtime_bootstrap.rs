@@ -1,16 +1,13 @@
 use super::*;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{path::Path, sync::Arc};
 
 use pl_core::context::ResourceAccess;
-use pl_core::persistence::SqliteSessionStore;
-use pl_core::thread::{
-    ContextCapacity, ModelStepLimit, ThreadCheckpoint, cold::ColdStoreHandle,
-    input::InputDriverOptions,
-};
+use pl_core::thread::{ContextCapacity, ModelStepLimit, input::InputDriverOptions};
 
-use crate::thread_host::{self, ProductRoute, ThreadToolRequest};
+use crate::thread_host::{self, ProductRoute};
+use pl_studio_runtime::{NativeSessionOptions, NativeSessionStart};
 
 #[derive(Clone, Copy)]
 enum ThreadAssemblyMode {
@@ -50,18 +47,11 @@ impl AgentRuntime {
             )));
         }
 
-        let session_failures = self.session_history.shutdown().await;
-        if !session_failures.is_empty() {
-            let detail = session_failures
-                .iter()
-                .map(|(agent_id, error)| format!("{agent_id}: {error}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(RuntimeError::InvalidInput(format!(
-                "session store shutdown left {} writer(s) requiring retry: {detail}",
-                session_failures.len()
-            )));
-        }
+        self.session_history
+            .host
+            .close()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
         Ok(())
     }
 
@@ -99,7 +89,6 @@ impl AgentRuntime {
                 mcp: RwLock::new(None),
                 active_mcp_servers: RwLock::new(Vec::new()),
                 review_context: RwLock::new(None),
-                skill_catalog: RwLock::new(None),
                 system_prompt: persisted.system_prompt,
             });
             agents.insert(summary.id, agent);
@@ -180,6 +169,12 @@ impl AgentRuntime {
         ));
         let mai_config = Arc::new(RwLock::new(config::load_or_initialize(&store).await?));
         let sessions_root = config.sessions_root.clone();
+        let accounting = sessions_root
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("pl-accounting");
+        let session_history =
+            session_history::SessionHistory::open(sessions_root, &accounting).await?;
 
         let reference_policy = config
             .references_policy_path
@@ -218,7 +213,7 @@ impl AgentRuntime {
             ),
             mai_config: Arc::clone(&mai_config),
             thread_kernel: thread_kernel::ThreadKernel::default(),
-            session_history: session_history::SessionHistory::new(sessions_root),
+            session_history,
             child_report_progress: Mutex::new(HashMap::new()),
             review_discovery_scheduler:
                 projects::review::discovery::ProjectReviewDiscoveryScheduler::new(),
@@ -346,68 +341,24 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// 装配一个产品 Thread：恢复只消费 core 的 typed checkpoint，新 Thread 才写入初始指令。
-    ///
-    /// 该入口只发布完整驻留的 owner；装配失败时 core 会先关闭尚未发布的 owner，不会留下半成品。
+    /// 创建或恢复已有产品 Thread。原生宿主校验 Current 和 History 的身份。
     pub(crate) async fn assemble_thread(
         self: &Arc<Self>,
         product_agent_id: AgentId,
     ) -> Result<thread_kernel::ResidentThread> {
         let agent = self.agent(product_agent_id).await?;
-        let thread_id = product_agent_id.to_string();
-        let store = self.open_session_store(product_agent_id).await?;
-        let checkpoint = store
-            .read_thread_checkpoint(&thread_id)
+        self.assemble_thread_spec(agent, ThreadAssemblyMode::ReuseResident)
             .await
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        // 恢复路径复用 core 的 typed checkpoint，不允许再用当前配置覆盖旧指令。
-        let seed = if checkpoint.is_none() {
-            self.seed_for_agent(&agent).await
-        } else {
-            thread_host::ThreadSeed::default()
-        };
-        self.assemble_thread_spec(
-            agent,
-            thread_id,
-            checkpoint,
-            store,
-            seed,
-            ThreadAssemblyMode::ReuseResident,
-        )
-        .await
     }
 
-    /// 装配一个全新的 child Thread。
-    ///
-    /// child 只获得自己的 Profile 指令；任务正文由 canonical inbox 消息投递。只有没有
-    /// checkpoint 的新 Thread 才能走此入口。
+    /// 为刚分配的产品 child 建立独立的新 Thread。
     pub(crate) async fn assemble_child_thread(
         self: &Arc<Self>,
         product_agent_id: AgentId,
     ) -> Result<thread_kernel::ResidentThread> {
         let agent = self.agent(product_agent_id).await?;
-        let thread_id = product_agent_id.to_string();
-        let store = self.open_session_store(product_agent_id).await?;
-        let checkpoint = store
-            .read_thread_checkpoint(&thread_id)
+        self.assemble_thread_spec(agent, ThreadAssemblyMode::RequireNew)
             .await
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        if checkpoint.is_some() {
-            return Err(RuntimeError::InvalidInput(format!(
-                "child Thread `{thread_id}` already has a checkpoint; inherited context assembly is \
-                 only valid for a new Thread"
-            )));
-        }
-        let seed = self.seed_for_agent(&agent).await;
-        self.assemble_thread_spec(
-            agent,
-            thread_id,
-            None,
-            store,
-            seed,
-            ThreadAssemblyMode::RequireNew,
-        )
-        .await
     }
 
     /// 生成一个新 Thread 的静态初始指令。
@@ -418,71 +369,109 @@ impl AgentRuntime {
         thread_host::thread_seed(&summary, system_prompt.as_deref(), &config.instructions)
     }
 
-    /// 打开某个 Agent 独占的会话存储句柄。
-    async fn open_session_store(&self, product_agent_id: AgentId) -> Result<SqliteSessionStore> {
-        self.session_history
-            .open(product_agent_id)
-            .await
-            .map_err(RuntimeError::from)
-    }
-
-    /// 由已解析完成的产品事实构造并发布一个 canonical [`thread_kernel::ThreadSpec`]。
+    /// 由产品事实建立原生宿主的装配参数。
     async fn assemble_thread_spec(
         self: &Arc<Self>,
         agent: Arc<AgentRecord>,
-        thread_id: String,
-        checkpoint: Option<ThreadCheckpoint>,
-        store: SqliteSessionStore,
-        seed: thread_host::ThreadSeed,
         mode: ThreadAssemblyMode,
     ) -> Result<thread_kernel::ResidentThread> {
         let summary = agent.summary.read().await.clone();
+        let thread_id = summary.id.to_string();
+        let seed = self.seed_for_agent(&agent).await;
         let route = {
             let config = self.mai_config.read().await;
             thread_host::resolve_agent_route(&config.models, &summary)
         };
-        let route = match route {
-            ProductRoute::Available(route) => Some(*route),
-            ProductRoute::Unavailable {
-                provider_id,
-                model,
-                reason,
-            } => {
-                if checkpoint.is_none() {
-                    return Err(RuntimeError::InvalidInput(format!(
-                        "agent {} has no usable model route `{provider_id}/{model}`: {reason}",
-                        summary.id
-                    )));
-                }
-                tracing::warn!(agent_id = %summary.id, %provider_id, %model, %reason,
+        let (mut route, mut start) = match (route, mode) {
+            (ProductRoute::Available(route), ThreadAssemblyMode::RequireNew) => {
+                (Some(*route), NativeSessionStart::Fresh)
+            }
+            (ProductRoute::Available(route), ThreadAssemblyMode::ReuseResident) => {
+                (Some(*route), NativeSessionStart::CreateOrRestore)
+            }
+            (
+                ProductRoute::Unavailable {
+                    account_id,
+                    model,
+                    reason,
+                },
+                ThreadAssemblyMode::RequireNew,
+            ) => {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "agent {} has no usable model route `{account_id}/{model}`: {reason}",
+                    summary.id
+                )));
+            }
+            (
+                ProductRoute::Unavailable {
+                    account_id,
+                    model,
+                    reason,
+                },
+                ThreadAssemblyMode::ReuseResident,
+            ) => {
+                tracing::warn!(agent_id = %summary.id, %account_id, %model, %reason,
                     "restoring Thread history without an available model route");
-                None
+                (None, NativeSessionStart::Restore)
             }
         };
         // 初次创建环境在锁外完成；装配和发布 Thread 再与换代串行，避免
         // activation 看见「尚未驻留」后，旧 generation 的工具才发布。
-        if route.is_some() {
-            self.environment_lease(summary.id).await?;
-        }
         let admission = self.references.admissions.agent(summary.id);
-        let _lifecycle = admission.lifecycle.lock().await;
-        if route.is_some() {
-            self.references.leases.acquire(summary.id).await?;
+        if route.is_some()
+            && admission.pending_revision().is_none()
+            && let Err(error) = self.environment_lease(summary.id).await
+            && (!matches!(error, RuntimeError::Reference(ref cause)
+                if cause.is_code(ReferenceErrorCode::EnvironmentNotReady))
+                || admission.pending_revision().is_none())
+        {
+            return Err(error);
         }
-        let tools = if route.is_some() {
-            thread_host::assemble_thread_tools(ThreadToolRequest {
-                runtime: Arc::clone(self),
-                agent: Arc::clone(&agent),
-                thread_id: thread_id.clone(),
-            })
-            .await?
+        let _lifecycle = admission.lifecycle.lock().await;
+        if admission.pending_revision().is_some() {
+            if matches!(mode, ThreadAssemblyMode::RequireNew) {
+                return Err(mai_references::ReferenceError::new(
+                    ReferenceErrorCode::EnvironmentNotReady,
+                    "执行环境等待应用，暂不创建新 Thread",
+                )
+                .into());
+            }
+            route = None;
+            start = NativeSessionStart::Restore;
+        }
+        let (tools, binding, facts) = if route.is_some() {
+            let lease = self.references.leases.acquire(summary.id).await?;
+            let fact = crate::runtime_reference_context::reference_runtime_fact(lease.references());
+            let (tools, binding) = self
+                .reference_thread_tools(agent.clone(), thread_id.clone(), lease)
+                .await?;
+            (tools, binding, vec![fact])
         } else {
-            thread_host::ThreadToolAssembly::default()
+            (
+                thread_host::ThreadToolAssembly::default(),
+                pl_core::thread::RuntimeBinding::new(()),
+                Vec::new(),
+            )
         };
+        let mut root_id = summary.id;
+        let mut parent = summary.parent_id;
+        while let Some(parent_id) = parent {
+            root_id = parent_id;
+            parent = self.agent(parent_id).await?.summary.read().await.parent_id;
+        }
         let spec = thread_kernel::ThreadSpec {
-            admission: self.references.admissions.agent(summary.id).gate.clone(),
-            id: thread_id,
-            checkpoint,
+            host: self.session_history.host.clone(),
+            session: NativeSessionOptions {
+                thread_id,
+                root_thread_id: root_id.to_string(),
+                directory: self.session_history.directory(summary.id),
+                start,
+                resources: Some(ResourceAccess::new(
+                    thread_resources::MaiResourceStore::new(
+                        thread_resources::thread_resources_root(&self.artifact_files_root),
+                    ),
+                )),
+            },
             route,
             hosted_tools: tools.hosted_tools,
             context_preparation: Some(pl_core::thread::context_preparation::ContextPreparer::new(
@@ -493,12 +482,21 @@ impl AgentRuntime {
             )),
             initial_context: seed.context,
             initial_extensions: seed.extensions,
-            registrations: tools.registrations,
-            resources: ResourceAccess::new(thread_resources::MaiResourceStore::new(
-                thread_resources::thread_resources_root(&self.artifact_files_root),
-            )),
+            tools: pl_core::thread::RuntimeTools {
+                registrations: tools.registrations,
+                binding,
+                facts,
+            },
+            admission: admission.clone(),
+            reference_publication_lock: summary
+                .project_id
+                .map(|id| self.references.project_lock(id)),
             capacity: ContextCapacity::Unbounded,
-            cold_store: Some(ColdStoreHandle::new(store)),
+            cold_inputs: if summary.review_run_id.is_some() {
+                thread_kernel::ColdInputPolicy::AwaitReviewJob
+            } else {
+                thread_kernel::ColdInputPolicy::Resume
+            },
             input_driver: InputDriverOptions {
                 // 主会话与独立 Review reviewer 不限步数；协作 child 每个 Turn 单独限 256 步。
                 max_model_steps: if summary.parent_id.is_some()

@@ -16,12 +16,12 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
         .route("/", get(routes::assets::index))
         .route("/health", get(routes::health::health))
         .route(
-            "/providers",
-            get(handlers::providers::get_providers).put(handlers::providers::save_providers),
+            "/accounts",
+            get(handlers::accounts::get_accounts).put(handlers::accounts::save_accounts),
         )
         .route(
-            "/providers/{id}/test",
-            post(handlers::providers::test_provider),
+            "/accounts/{id}/test",
+            post(handlers::accounts::test_account),
         )
         .route(
             "/mcp-servers",
@@ -135,8 +135,8 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
             get(handlers::github_app::list_github_repository_packages),
         )
         .route(
-            "/provider-catalog",
-            get(handlers::config::get_provider_catalog),
+            "/account-catalog",
+            get(handlers::config::get_account_catalog),
         )
         .route("/skills", get(handlers::config::list_skills))
         .route(
@@ -332,6 +332,10 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/agents/{id}/tool-calls/{call_id}",
             get(handlers::agents::get_tool_trace),
+        )
+        .route(
+            "/agents/{id}/tool-calls/{call_id}/artifacts/{artifact_id}",
+            get(handlers::agents::download_tool_artifact),
         )
         .route(
             "/agents/{id}/turns/{turn_id}/cancel",

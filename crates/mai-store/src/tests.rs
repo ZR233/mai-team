@@ -9,9 +9,9 @@ use mai_protocol::{
     ThreadContextDisposition, ThreadItem, ThreadItemState, ThreadTextChannel, ThreadTurnHistory,
     Turn, TurnState,
 };
-use pl_protocol::{
-    AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode, CompletedTurnState,
-    ThreadContentLifecycle, ThreadTextItem, TurnCompletion,
+use pl_protocol::{AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode};
+use pl_studio_runtime::{
+    CompletedTurnState, ThreadContentLifecycle, ThreadTextItem, TurnCompletion,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -1230,6 +1230,7 @@ async fn project_review_runs_round_trip_and_prune() {
     let finished_at = started_at + chrono::TimeDelta::minutes(3);
     store
         .save_project_review_run(&ProjectReviewRunDetail {
+            repair_history: None,
             summary: ProjectReviewRunSummary {
                 id: run_id,
                 job_id: None,
@@ -1368,6 +1369,7 @@ async fn review_run_retention_removes_reference_to_missing_job() {
     let finished_at = Utc::now() - chrono::TimeDelta::days(8);
     store
         .save_project_review_run(&ProjectReviewRunDetail {
+            repair_history: None,
             summary: ProjectReviewRunSummary {
                 id: run_id,
                 job_id: Some(Uuid::new_v4()),
@@ -1698,6 +1700,7 @@ async fn delete_project_removes_review_runs() {
         .expect("save project");
     store
         .save_project_review_run(&ProjectReviewRunDetail {
+            repair_history: None,
             summary: ProjectReviewRunSummary {
                 id: Uuid::new_v4(),
                 job_id: None,
@@ -3146,6 +3149,7 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
 
     let turn_id = "turn-43".to_string();
     let finished = ProjectReviewRunDetail {
+        repair_history: None,
         summary: ProjectReviewRunSummary {
             id: run_id,
             job_id: Some(job_id),
@@ -3923,6 +3927,7 @@ async fn terminal_review_job_persists_idempotent_retryable_cleanup_tasks() {
         .await
         .expect("save terminal job");
     let mut run = ProjectReviewRunDetail {
+        repair_history: None,
         summary: ProjectReviewRunSummary {
             id: run_id,
             job_id: Some(job.id),
@@ -4108,6 +4113,7 @@ async fn review_job_retention_preserves_active_and_leased_jobs() {
     let removable_run_id = Uuid::new_v4();
     store
         .save_project_review_run(&ProjectReviewRunDetail {
+            repair_history: None,
             summary: ProjectReviewRunSummary {
                 id: removable_run_id,
                 job_id: Some(removable.id),
@@ -4321,6 +4327,7 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
     }
     store
         .save_project_review_run(&ProjectReviewRunDetail {
+            repair_history: None,
             summary: ProjectReviewRunSummary {
                 id: Uuid::new_v4(),
                 job_id: Some(cancelled.id),

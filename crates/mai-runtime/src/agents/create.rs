@@ -9,7 +9,6 @@ use pl_protocol::AgentWorkspaceAssignmentSnapshot;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use super::normalize_reasoning_effort;
 use crate::Result;
 use crate::state::AgentRecord;
 
@@ -37,11 +36,12 @@ pub(crate) struct CreatedAgentRecord {
 pub(crate) trait AgentCreateOps: Send + Sync {
     fn default_docker_image(&self) -> String;
 
-    fn resolve_provider(
+    fn resolve_account(
         &self,
         role: AgentRole,
-        provider_id: Option<&str>,
+        account_id: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> impl Future<Output = Result<pl_model::config::ResolvedModelRoute>> + Send;
 
     /// 创建新的产品 Agent 行；ID 已存在或仍在退休流程里时必须显式失败。
@@ -67,18 +67,14 @@ pub(crate) async fn create_agent_record(
     let name = request
         .name
         .unwrap_or_else(|| format!("agent-{}", super::short_id(id)));
-    let provider_selection = ops
-        .resolve_provider(
+    let selection = ops
+        .resolve_account(
             context.role.unwrap_or_default(),
             request.provider_id.as_deref(),
             request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
         )
         .await?;
-    let reasoning_effort = normalize_reasoning_effort(
-        &provider_selection.model,
-        request.reasoning_effort.as_deref(),
-        true,
-    )?;
     let default_docker_image = ops.default_docker_image();
     let docker_image = resolve_docker_image(&default_docker_image, request.docker_image.as_deref());
     let system_prompt = request.system_prompt;
@@ -97,10 +93,13 @@ pub(crate) async fn create_agent_record(
         last_turn: None,
         container_id: None,
         docker_image,
-        provider_id: provider_selection.provider_id.to_string(),
-        provider_name: provider_selection.endpoint.name.clone(),
-        model: provider_selection.model.slug.clone(),
-        reasoning_effort,
+        provider_id: selection.account_id.to_string(),
+        provider_name: selection.endpoint.name,
+        model: selection.model.base.slug,
+        reasoning_effort: selection
+            .effort
+            .as_ref()
+            .map(|effort| effort.as_str().to_owned()),
         created_at,
         updated_at: created_at,
         usage: RuntimeUsageSnapshot::default(),
@@ -115,7 +114,6 @@ pub(crate) async fn create_agent_record(
         mcp: RwLock::new(None),
         active_mcp_servers: RwLock::new(Vec::new()),
         review_context: RwLock::new(None),
-        skill_catalog: RwLock::new(None),
         system_prompt,
     });
 

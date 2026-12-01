@@ -14,6 +14,15 @@ use pl_core::{
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+pub(super) fn reference_runtime_fact(snapshot: &AppliedReferenceSnapshot) -> RuntimeFact {
+    RuntimeFact {
+        source_id: "mai.references".into(),
+        content: mai_references::render_model_manifest(snapshot)
+            .map(|text| vec![ContextContent::Text { text: text.into() }])
+            .unwrap_or_default(),
+    }
+}
+
 pub(super) struct ReferenceContextPreparer {
     agent_id: AgentId,
     applications: Arc<ReferenceApplications>,
@@ -52,6 +61,7 @@ impl ContextPreparationHook for ReferenceContextPreparer {
                     return ContextPreparation::Failed {
                         error: pl_core::model::ModelError {
                             kind: pl_core::model::ModelFailureKind::Unavailable,
+                            context_recovery: None,
                             details: None,
                             usage: Box::default(),
                             source: Some(Box::new(error)),
@@ -68,18 +78,18 @@ impl ContextPreparationHook for ReferenceContextPreparer {
             .filter(|fact| fact.source_id != "mai.references")
             .cloned()
             .collect::<Vec<_>>();
-        if let Some(text) = mai_references::render_model_manifest(snapshot) {
-            facts.push(RuntimeFact {
-                source_id: "mai.references".into(),
-                content: vec![ContextContent::Text { text: text.into() }],
-            });
+        let reference_fact = reference_runtime_fact(snapshot);
+        if !reference_fact.content.is_empty() {
+            facts.push(reference_fact);
         }
         ContextPreparation::Prepared {
-            expected_extension_sequence: request.extension_sequence,
+            inputs: Default::default(),
+            instruction_binding: None,
             rejected_mutations: Vec::new(),
             replacement: None,
             facts,
             mutations: Vec::new(),
+            excluded_tool_ids: Vec::new(),
         }
     }
 }

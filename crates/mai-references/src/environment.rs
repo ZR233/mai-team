@@ -4,7 +4,8 @@ use crate::{ReferenceError, Result};
 use mai_docker::{
     AgentEnvironmentPlan, ContainerCreateOptions, ContainerEnvironmentFacts, ContainerMount,
     ContainerMountType, ContainerNetworkMode, ContainerVolumeMount, ReadOnlyBindMount,
-    WorkspaceMountPlan,
+    WorkspaceMountPlan, agent_workspace_volume, project_agent_workspace_volume,
+    project_cache_volume,
 };
 use mai_protocol::{AgentId, AppliedReferenceSnapshot, ReferenceErrorCode};
 use uuid::Uuid;
@@ -30,7 +31,9 @@ pub fn plan_from_environment(
     snapshot: &AppliedReferenceSnapshot,
     facts: &ContainerEnvironmentFacts,
 ) -> Result<AgentEnvironmentPlan> {
-    if facts.agent_id.as_deref() != Some(agent_id.to_string().as_str())
+    let agent_id = agent_id.to_string();
+    let project_id = snapshot.project_id.to_string();
+    if facts.agent_id.as_deref() != Some(agent_id.as_str())
         || facts.sidecar
         || facts.host.privileged
         || !facts.host.cap_add.is_empty()
@@ -46,22 +49,29 @@ pub fn plan_from_environment(
             "既有容器缺少 workspace 卷身份",
         )
     })?;
-    if workspace.mount_type != ContainerMountType::Volume {
+    if workspace.mount_type != ContainerMountType::Volume || workspace.read_only {
         return Err(ReferenceError::new(
             ReferenceErrorCode::EnvironmentRecoveryUnavailable,
-            "workspace 必须是可恢复的 Docker 卷",
+            "workspace 必须是可恢复的可写 Docker 卷",
         ));
     }
-    let workspace = WorkspaceMountPlan::new(
-        workspace.volume_name.clone().ok_or_else(|| {
-            ReferenceError::new(
-                ReferenceErrorCode::EnvironmentRecoveryUnavailable,
-                "workspace 卷名称缺失",
-            )
-        })?,
-        workspace.volume_subpath.clone(),
-    )
-    .map_err(docker_error)?;
+    let workspace_volume = workspace.volume_name.as_deref().ok_or_else(|| {
+        ReferenceError::new(
+            ReferenceErrorCode::EnvironmentRecoveryUnavailable,
+            "workspace 卷名称缺失",
+        )
+    })?;
+    if workspace_volume != agent_workspace_volume(&agent_id)
+        && (snapshot.project_id.is_nil()
+            || workspace_volume != project_agent_workspace_volume(&project_id, &agent_id))
+    {
+        return Err(ReferenceError::new(
+            ReferenceErrorCode::EnvironmentRecoveryUnavailable,
+            "既有容器的 workspace 卷不属于当前 Agent",
+        ));
+    }
+    let workspace = WorkspaceMountPlan::new(workspace_volume, workspace.volume_subpath.clone())
+        .map_err(docker_error)?;
     let mut mounts = reference_mounts(snapshot)?;
     for mount in &facts.mounts {
         if mount.target == "/workspace" {
@@ -70,7 +80,9 @@ pub fn plan_from_environment(
         match mount.mount_type {
             ContainerMountType::Bind if mount.target.starts_with("/references/") => {}
             ContainerMountType::Volume
-                if mount.target != "/references" && !mount.target.starts_with("/references/") =>
+                if mount.target != "/references"
+                    && !mount.target.starts_with("/references/")
+                    && !mount.target.starts_with("/project/repo/") =>
             {
                 let name = mount.volume_name.clone().ok_or_else(|| {
                     ReferenceError::new(
@@ -78,6 +90,24 @@ pub fn plan_from_environment(
                         "数据卷缺少实际名称",
                     )
                 })?;
+                if mount.target == "/project/repo" {
+                    if snapshot.project_id.is_nil()
+                        || name != project_cache_volume(&project_id)
+                        || !mount.read_only
+                    {
+                        return Err(ReferenceError::new(
+                            ReferenceErrorCode::EnvironmentApplyFailed,
+                            "项目仓库挂载必须来自本项目的只读缓存卷",
+                        ));
+                    }
+                } else if name.starts_with("mai-team-workspace-")
+                    || name.starts_with("mai-team-project-")
+                {
+                    return Err(ReferenceError::new(
+                        ReferenceErrorCode::EnvironmentApplyFailed,
+                        format!("不能在 {} 继承 Mai 管理的工作区或项目缓存卷", mount.target),
+                    ));
+                }
                 let volume = match (&mount.volume_subpath, mount.read_only) {
                     (Some(path), true) => {
                         ContainerVolumeMount::read_only_subpath(name, &mount.target, path)
@@ -149,7 +179,7 @@ pub fn plan_from_environment(
             .any(|value| value == "no-new-privileges" || value == "no-new-privileges:true"),
     };
     let mut builder = AgentEnvironmentPlan::builder(
-        agent_id.to_string(),
+        agent_id,
         if image == facts.image_id {
             &facts.image_reference
         } else {
@@ -162,7 +192,7 @@ pub fn plan_from_environment(
     .options(options)
     .network(network);
     if !snapshot.project_id.is_nil() {
-        builder = builder.project_id(snapshot.project_id.to_string());
+        builder = builder.project_id(project_id);
     }
     if let Some(generation) = generation {
         builder = builder.generation(generation);
@@ -176,4 +206,81 @@ pub(crate) fn docker_error(error: mai_docker::DockerError) -> ReferenceError {
         error.to_string(),
     )
     .with_cause(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mai_docker::{ContainerHostFacts, ContainerMountFacts};
+    use pretty_assertions::assert_eq;
+
+    fn volume(target: &str, name: String) -> ContainerMountFacts {
+        ContainerMountFacts {
+            target: target.into(),
+            mount_type: ContainerMountType::Volume,
+            source: name.clone(),
+            read_only: false,
+            propagation: None,
+            recursive_read_only: None,
+            volume_name: Some(name),
+            volume_subpath: None,
+        }
+    }
+
+    #[test]
+    fn reconfiguration_preserves_data_volumes_without_inheriting_foreign_workspace_access() {
+        let agent = Uuid::new_v4();
+        let project = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let cache = project_cache_volume(&project.to_string());
+        let snapshot = AppliedReferenceSnapshot {
+            project_id: project,
+            configuration_revision: 2,
+            fingerprint: "fixture".into(),
+            references: Vec::new(),
+            observed_at: chrono::Utc::now(),
+        };
+        let mut facts = ContainerEnvironmentFacts {
+            id: "old".into(),
+            name: "agent".into(),
+            state: "exited".into(),
+            running: false,
+            image_reference: "agent:base".into(),
+            image_id: "old-image".into(),
+            agent_id: Some(agent.to_string()),
+            project_id: Some(project.to_string()),
+            generation: None,
+            sidecar: false,
+            sidecar_kind: None,
+            mounts: vec![
+                volume("/workspace", agent_workspace_volume(&agent.to_string())),
+                volume("/opt/data", "anonymous-data".into()),
+                ContainerMountFacts {
+                    read_only: true,
+                    ..volume("/project/repo", cache.clone())
+                },
+            ],
+            host: ContainerHostFacts {
+                network_mode: Some("bridge".into()),
+                ..Default::default()
+            },
+        };
+        let plan = plan_from_environment(agent, None, &facts.image_id, &snapshot, &facts).unwrap();
+        assert_eq!(plan.additional_mounts().len(), 2);
+
+        for foreign in [
+            volume("/opt/data", agent_workspace_volume(&other.to_string())),
+            volume(
+                "/opt/data",
+                project_agent_workspace_volume(&project.to_string(), &other.to_string()),
+            ),
+            volume("/opt/data", cache.clone()),
+            volume("/project/repo/nested", "anonymous-data".into()),
+        ] {
+            facts.mounts[1] = foreign;
+            let error =
+                plan_from_environment(agent, None, &facts.image_id, &snapshot, &facts).unwrap_err();
+            assert_eq!(error.code(), ReferenceErrorCode::EnvironmentApplyFailed);
+        }
+    }
 }

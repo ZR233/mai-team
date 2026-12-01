@@ -1,91 +1,60 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { describe, expect, it } from "vitest"
 
-import type { ThreadNotification, ThreadNotificationEnvelope, ThreadSnapshot } from "@/events/thread-events.generated"
 import { ThreadStoreRegistry } from "@/events/thread-store"
+import { envelope, snapshot, turn } from "@/events/thread-test-fixtures"
 
 describe("ThreadStoreRegistry", () => {
-  let registry: ThreadStoreRegistry
-
-  beforeEach(() => { registry = new ThreadStoreRegistry() })
-
   it("交错发布不会污染另一个 Thread", () => {
-    const a = registry.get("thread-a")
-    const b = registry.get("thread-b")
-    const generationA = a.getState().begin()
-    const generationB = b.getState().begin()
-    a.getState().replace(generationA, snapshot("thread-a"))
-    b.getState().replace(generationB, snapshot("thread-b"))
-
-    a.getState().apply(generationA, envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))
-    b.getState().apply(generationB, envelope("thread-b", { type: "turnStarted", turn: turn("thread-b") }))
-
-    expect(a.getState().snapshot?.activeTurn?.id).toBe("thread-a:turn")
-    expect(b.getState().snapshot?.activeTurn?.id).toBe("thread-b:turn")
+    const registry = new ThreadStoreRegistry()
+    const a = registry.get("thread-a"), b = registry.get("thread-b")
+    const ga = a.getState().begin(), gb = b.getState().begin()
+    a.getState().replace(ga, snapshot(), "epoch-a", 0)
+    b.getState().replace(gb, snapshot("thread-b"), "epoch-b", 0)
+    a.getState().apply(ga, envelope())
+    expect(b.getState().lastEventSeq).toBe(0)
+    expect(a.getState().lastEventSeq).toBe(1)
   })
 
   it("旧 generation 不能修改重新订阅后的状态", () => {
-    const store = registry.get("thread-a")
-    const oldGeneration = store.getState().begin()
-    const currentGeneration = store.getState().begin()
-    store.getState().replace(oldGeneration, snapshot("thread-a", "stale"))
-    store.getState().replace(currentGeneration, snapshot("thread-a", "current"))
-    expect(store.getState().snapshot?.thread.title).toBe("current")
+    const store = new ThreadStoreRegistry().get("thread-a")
+    const old = store.getState().begin(), current = store.getState().begin()
+    store.getState().replace(old, snapshot("thread-b"), "old", 1)
+    store.getState().replace(current, snapshot(), "new", 4)
+    store.getState().apply(old, envelope())
+    expect(store.getState().snapshot).toEqual(snapshot())
+    expect(store.getState().epoch).toBe("new")
+    expect(store.getState().lastEventSeq).toBe(4)
   })
 
-  it("广播 epoch 变化会拒绝迟到帧", () => {
-    const store = registry.get("thread-a")
+  it("首帧就固定 epoch，第一条 stale epoch 通知也必须拒绝", () => {
+    const store = new ThreadStoreRegistry().get("thread-a")
     const generation = store.getState().begin()
-    store.getState().replace(generation, snapshot("thread-a"))
-    store.getState().apply(generation, envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { epoch: 1 }))
-    expect(() => store.getState().apply(generation, envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { epoch: 2, baseRevision: 1, revision: 2 }))).toThrow(/epoch changed/)
+    store.getState().replace(generation, snapshot(), "new", 0)
+    expect(() => store.getState().apply(generation, envelope())).toThrow(/epoch changed/)
+    expect(store.getState().lastEventSeq).toBe(0)
   })
 
-  it("首帧到达前拒绝通知", () => {
-    const store = registry.get("thread-a")
+  it("两个短 Turn 已全部结束仍逐批标记 History 变化", () => {
+    const store = new ThreadStoreRegistry().get("thread-a")
     const generation = store.getState().begin()
-    expect(() => store.getState().apply(generation, envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))).toThrow(/before authoritative snapshot/)
+    store.getState().replace(generation, snapshot(), "epoch-a", 10)
+    for (const [baseEventSeq, id] of [[10, "one"], [12, "two"]] as const) {
+      store.getState().apply(generation, envelope({ baseEventSeq, eventSeq: baseEventSeq + 1,
+        notification: { type: "snapshotUpdated", snapshot: snapshot("thread-a", { activeTurn: turn("thread-a", id) }), historyChanged: true } }))
+      store.getState().apply(generation, envelope({ baseEventSeq: baseEventSeq + 1, eventSeq: baseEventSeq + 2 }))
+    }
+    expect(store.getState().snapshot?.activeTurn).toBeUndefined()
+    expect(store.getState().lastEventSeq).toBe(14)
+    expect(store.getState().historyVersion).toBe(5)
+  })
+
+  it("通知必须在本 generation 的首帧之后，重复首帧不能回退水位", () => {
+    const store = new ThreadStoreRegistry().get("thread-a")
+    const generation = store.getState().begin()
+    expect(() => store.getState().apply(generation, envelope())).toThrow(/before authoritative snapshot/)
+    store.getState().replace(generation, snapshot(), "epoch-a", 8)
+    expect(() => store.getState().replace(generation, snapshot(), "epoch-a", 0)).toThrow(/Duplicate/)
+    store.getState().begin()
+    expect(() => store.getState().apply(store.getState().generation, envelope())).toThrow(/before authoritative snapshot/)
   })
 })
-
-function snapshot(threadId: string, title = threadId): ThreadSnapshot {
-  return {
-    schemaVersion: 14,
-    revision: 0,
-    thread: {
-      id: threadId,
-      projectId: "",
-      title,
-      mode: "mode.simple",
-      workspaceMode: "local",
-      workspacePath: "",
-      rootThreadId: threadId,
-      role: "planner",
-      agentPath: "root",
-      status: "idle",
-      createdAt: 1,
-      updatedAt: 1,
-      archived: false,
-    },
-    interactions: [],
-  }
-}
-
-function turn(threadId: string) {
-  return { id: `${threadId}:turn`, threadId, revision: 0, state: { kind: "queued" as const, data: { queuedAt: 2 } }, updatedAt: 2 }
-}
-
-function envelope(
-  threadId: string,
-  notification: ThreadNotification,
-  overrides: { epoch?: number; baseRevision?: number; revision?: number } = {},
-): ThreadNotificationEnvelope {
-  const revision = overrides.revision ?? 1
-  return {
-    threadId,
-    epoch: overrides.epoch ?? 1,
-    baseRevision: overrides.baseRevision ?? 0,
-    revision,
-    emittedAt: revision,
-    notification,
-  }
-}

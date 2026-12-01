@@ -1,4 +1,14 @@
+FROM rust:1.100.0-bookworm AS executor-build
+
+# 与 Cargo workspace 的 PL revision 保持一致。
+ADD https://github.com/ZR233/anywork.git#0df075ca2ff43367d3f032184f2a425bc2be747b /src/anywork
+WORKDIR /src/anywork
+RUN apt-get update && apt-get install -y --no-install-recommends cmake \
+    && cargo +1.100.0 build --locked --release -p pl-remote-helper --bin pl-remote-helper
+
 FROM ubuntu:24.04
+
+COPY --from=executor-build --chmod=0755 /src/anywork/target/release/pl-remote-helper /usr/local/bin/pl-remote-helper
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_VERSION=24.14.1

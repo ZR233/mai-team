@@ -15,7 +15,7 @@ import { buildToolInputSections, buildToolResultSections, type ToolSection } fro
 export type ToolOutcome = "active" | "completed" | "failed" | "denied" | "timedOut" | "interrupted"
 
 export interface ToolArtifactView {
-  id?: string
+  downloadUrl?: string
   label: string
 }
 
@@ -74,7 +74,7 @@ export function buildToolActivity(item: ToolCallItem): ToolActivity {
     summary: toolSummary(name, argumentsRecord, resultRecord, parsedArguments.text, parsedResult.text),
     outcome: toolOutcome(item, resultRecord),
     sections,
-    artifacts: artifactViews(output?.outputArtifacts),
+    artifacts: artifactViews(item, output?.outputArtifacts),
     rawArguments: parsedArguments.structured ? tool.invocation.arguments ?? null : null,
     rawResult: parsedResult.structured ? resultText ?? null : null,
   }
@@ -120,17 +120,17 @@ function toolOutput(state: ToolCallItem["state"]["data"]["state"]): ThreadToolOu
     case "succeeded":
       return state.data.output
     case "failed":
+    case "interrupted":
+    case "cancelled":
       return state.data.output
     case "queued":
     case "cancelling":
-    case "interrupted":
     case "started":
     case "streaming":
     case "awaitingApproval":
     case "approved":
     case "running":
     case "denied":
-    case "cancelled":
       return undefined
   }
 }
@@ -155,14 +155,17 @@ function streamedOutput(state: ToolCallItem["state"]["data"]["state"]): string |
   }
 }
 
-function artifactViews(artifacts: unknown[] | undefined): ToolArtifactView[] {
+function artifactViews(item: ToolCallItem, artifacts: unknown[] | undefined): ToolArtifactView[] {
+  const agent = encodeURIComponent(item.threadId)
+  const call = encodeURIComponent(item.state.data.invocation.toolCallId)
+  const base = `/agents/${agent}/tool-calls/${call}/artifacts`
   if (!Array.isArray(artifacts)) return []
   return artifacts.flatMap((artifact, index) => {
     const record = asRecord(artifact)
     if (!record) return []
     const label = stringValue(record.filename) || stringValue(record.path) || stringValue(record.name) || stringValue(record.label) || `Artifact ${index + 1}`
     const id = stringValue(record.id) || undefined
-    return [{ id, label }]
+    return [{ downloadUrl: id ? `${base}/${encodeURIComponent(id)}` : undefined, label }]
   })
 }
 

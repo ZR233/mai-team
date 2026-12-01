@@ -229,37 +229,62 @@ export interface PullRequestReviewHistoryPage {
 
 export interface ReviewRunDetail extends ReviewRunSummary {
   history?: ThreadTurnHistory | null
+  repair_history?: ThreadTurnHistory | null
+}
+
+export interface ReviewBillingUsage {
+  inputTokens?: number | null
+  outputTokens?: number | null
+  cacheReadTokens?: number | null
+  cacheWriteTokens?: number | null
+  reasoningTokens?: number | null
+  totalTokens?: number | null
 }
 
 export interface ReviewInferenceBilling {
-  effectSequence: number
   committedAt: number
   turnId: string
   attemptId: string
-  status: "committed" | "rejected" | "cancelled" | "failed"
+  status: "committed" | "cancelled" | "failed" | "unknown"
   billing: {
     inferenceId: string
-    provider: string
-    model: string
+    accountId?: string
+    accountDisplayName?: string | null
+    modelId?: string | null
     promptGeneration?: number | null
     promptCachePolicy?: string | null
     prefixChangedReason?: string | null
     accounting: {
-      usage: {
-        inputTokens?: number | null
-        outputTokens?: number | null
-        cacheReadTokens?: number | null
-        cacheWriteTokens?: number | null
-        reasoningTokens?: number | null
-        totalTokens?: number | null
-      }
+      usage: ReviewBillingUsage
     }
   }
 }
 
+export interface ReviewLegacyAttemptAccounting {
+  outcome: "committed" | "rejected" | "cancelled" | "failed" | "interrupted"
+  billing: {
+    effectSequence: number
+    attemptId: string
+    turnId: string
+    accountId: string
+    model: string
+    committedAt: number
+    accounting: { usage: ReviewBillingUsage }
+  }
+}
+
+export interface ReviewLegacyAttemptCoverage {
+  withAccounting: number
+  withoutAccounting: number
+  nonterminal: number
+}
+
 export interface ReviewInferenceBillingPage {
   records: ReviewInferenceBilling[]
-  nextBeforeSequence?: number | null
+  legacyAttempts: ReviewLegacyAttemptAccounting[]
+  legacyCoverage?: ReviewLegacyAttemptCoverage | null
+  nextCursor?: string | null
+  incompleteCoverage: boolean
 }
 
 export interface ReviewRunsResponse {
@@ -307,123 +332,10 @@ export interface TaskDetail extends TaskSummary {
   artifacts: Array<{ id: string; name: string; size_bytes: number; created_at: string }>
 }
 
-export interface ProviderTransportProfile {
-  protocol: string
-  supported_connection_modes: string[]
-  default_connection_mode: string
-}
-
-export interface ProviderModel {
-  slug: string
-  display_name: string
-  description?: string | null
-  context_window?: number | null
-  max_context_window?: number | null
-  max_output_tokens?: number | null
-  parameters?: Array<{ name: string; label?: string | null; candidates: string[]; wire?: Record<string, unknown> }>
-  binding: {
-    transport: ProviderTransportProfile
-    request: Record<string, unknown>
-  }
-  capabilities: {
-    input: Array<{ modality: string }>
-    output: string[]
-    streaming: boolean
-    temperature: boolean
-    reasoning: boolean
-    web_search: boolean
-    tools: {
-      function_calling: boolean
-      parallel_tool_calls: boolean
-      custom_tools: boolean
-      freeform_tools: boolean
-      programmatic_tool_calling: boolean
-    }
-  }
-  pricing: { kind: string }
-  [key: string]: unknown
-}
-
-export interface PlProviderConfig {
-  preset?: string | null
-  name: string
-  base_url: string
-  bearer_token?: string | null
-  bearer_token_env?: string | null
-  http_headers?: Record<string, string> | null
-  tool_wire_policy?: string
-  apply_patch_tool_type?: string | null
-  capabilities: Record<string, unknown>
-  catalog: Record<string, unknown>
-  [key: string]: unknown
-}
-
-export interface ProviderInstance {
-  id: string
-  config: PlProviderConfig
-  models: ProviderModel[]
-  has_api_key: boolean
-  has_http_headers: boolean
-}
-
-export interface ProviderPreset {
-  pricing_enabled: boolean
-  id: string
-  display_name: string
-  description?: string | null
-  base_url: string
-  suggested_model: string
-  model_catalog_id: string
-  icon_key?: string | null
-  credential: { label: string; env_var?: string | null }
-  service_capabilities: {
-    web_search: { hosted_responses: boolean; hosted_dialect: string; standalone: string | null }
-    prompt_cache_dialect: string
-    responses_programmatic_tool_calling: boolean
-  }
-  [key: string]: unknown
-}
-
-export interface CatalogModelDescriptor {
-  id: string
-  display_name: string
-  description: string | null
-  context_window: number | null
-  max_context_window: number | null
-  max_output_tokens: number | null
-  transport: {
-    protocol: string
-    connection_modes: Array<{ id: string; display_name: string }>
-    default_connection_mode: string
-  }
-  capabilities: Record<string, unknown>
-  reasoning: Record<string, unknown> | null
-  pricing: Record<string, unknown> | null
-}
-
-export interface ProviderCatalog {
-  schema_version: number
-  revision: string
-  presets: ProviderPreset[]
-  model_catalogs: Record<string, { id: string; models: CatalogModelDescriptor[] }>
-}
-
-export interface ProvidersResponse {
-  providers: ProviderInstance[]
-}
-
-export interface ProviderTestResponse {
-  ok: boolean
-  provider_id: string
-  provider_name: string
-  transport: ProviderTransportProfile
-  model: string
-  base_url: string
-  latency_ms: number
-  output_preview: string
-  usage?: TokenUsage | null
-  error?: string | null
-}
+export type {
+  AccountCatalog, AccountCredentialChanges, AccountInstance, AccountModel, AccountRequest,
+  AccountsResponse, AccountTemplate, AccountTestResponse, PlAccountConfig,
+} from "./account-types"
 
 export interface ProductEventEnvelope {
   sequence: number
@@ -433,8 +345,8 @@ export interface ProductEventEnvelope {
 }
 
 export interface AgentModelPreference {
-  provider: string
-  model: string
+  account_id: string
+  model_id: string
   effort?: string | null
 }
 
@@ -443,10 +355,10 @@ export interface AgentConfigResponse {
   explorer?: AgentModelPreference | null
   executor?: AgentModelPreference | null
   reviewer?: AgentModelPreference | null
-  effective_planner?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_explorer?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_executor?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_reviewer?: AgentModelPreference & { provider_name: string; model_name?: string | null }
+  effective_planner?: { account_id: string; account_name: string; model: string; model_name: string; reasoning_effort?: string | null }
+  effective_explorer?: { account_id: string; account_name: string; model: string; model_name: string; reasoning_effort?: string | null }
+  effective_executor?: { account_id: string; account_name: string; model: string; model_name: string; reasoning_effort?: string | null }
+  effective_reviewer?: { account_id: string; account_name: string; model: string; model_name: string; reasoning_effort?: string | null }
   validation_error?: string | null
 }
 
@@ -497,8 +409,9 @@ export interface WebSearchSettingsResponse {
     effective_mode: string
     availability: string
     path?: string | null
-    provider_id?: string | null
-    model?: string | null
+    account_id?: string | null
+    model_id?: string | null
+    reason?: string | null
   }>
 }
 

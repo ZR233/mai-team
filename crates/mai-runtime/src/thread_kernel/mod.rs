@@ -1,8 +1,6 @@
 //! mai 产品 Thread 的装配与驻留注册器。
 //!
-//! 该模块只接收产品层已经解析好的模型路由、资源和冷存储句柄；不读取配置文件，
-//! 也不感知任何会话 SQLite。注册器保持每个 id 对应一个 `ThreadHandle` 所有权，
-//! 直到对应 Thread 的实际关闭成功。
+//! 注册器串行发布产品 Agent 的 PL 原生会话，并保留关闭失败的所有者以供重试。
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,20 +9,21 @@ use std::{
 };
 
 use pl_core::{
-    context::{ContextRecord, ContextSnapshot, OpaquePayload, ResourceAccess},
+    context::{ContextRecord, ContextSnapshot, OpaquePayload},
     model::ModelFactory,
     thread::{
-        ContextCapacity, ContextReplacementReason, ReplaceContext, ThreadCheckpoint, ThreadError,
-        ThreadHandle, ThreadLifecycle, cold::ColdStoreHandle, context_preparation::ContextPreparer,
-        extensions::ExtensionMutation, input::InputDriverOptions,
+        ContextCapacity, ContextReplacementReason, ReplaceContext, RuntimeBundle, RuntimeModel,
+        RuntimeTools, ThreadError, ThreadHandle, ThreadLifecycle,
+        context_preparation::ContextPreparer, extensions::ExtensionMutation,
+        input::InputDriverOptions,
     },
-    tool::opaque::Registration,
 };
 use pl_model::{
     PureError,
     config::ResolvedModelRoute,
-    runtime::{HostedTool, ModelRuntime, ThreadModel},
+    runtime::{HostedTool, ThreadModel},
 };
+use pl_studio_runtime::{NativeSession, NativeSessionHost, NativeSessionOptions};
 use tokio::sync::Notify;
 
 /// 产品层已经解析完成的 Thread 装配输入。
@@ -33,39 +32,38 @@ use tokio::sync::Notify;
 /// `route` 由产品层负责解析；已持久化 Thread 的模型配置不可用时为 `None`，
 /// 仍可恢复历史并等待后续模型替换。新 Thread 必须提供可用路由。
 pub struct ThreadSpec {
-    pub admission: pl_core::thread::admission::TurnAdmissionGate,
-    pub id: String,
-    pub checkpoint: Option<ThreadCheckpoint>,
+    pub host: NativeSessionHost,
+    pub session: NativeSessionOptions,
     pub route: Option<ResolvedModelRoute>,
     pub hosted_tools: Vec<HostedTool>,
     pub context_preparation: Option<ContextPreparer>,
     pub initial_context: Vec<ContextRecord>,
     pub initial_extensions: BTreeMap<String, OpaquePayload>,
-    pub registrations: Vec<Registration>,
-    pub resources: ResourceAccess,
+    pub tools: RuntimeTools,
+    pub admission: Arc<mai_references::AgentAdmission>,
+    pub reference_publication_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub capacity: ContextCapacity,
-    pub cold_store: Option<ColdStoreHandle>,
     pub input_driver: InputDriverOptions,
+    pub cold_inputs: ColdInputPolicy,
+}
+
+/// 批准恢复已受理工作所需的产品所有权。
+#[derive(Debug, Clone, Copy)]
+pub enum ColdInputPolicy {
+    Resume,
+    AwaitReviewJob,
 }
 
 impl fmt::Debug for ThreadSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ThreadSpec")
-            .field("id", &self.id)
+            .field("id", &self.session.thread_id)
             .field("model_available", &self.route.is_some())
             .field("hosted_tools", &self.hosted_tools.len())
-            .field(
-                "checkpoint_revision",
-                &self
-                    .checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.state_revision),
-            )
             .field("initial_context", &self.initial_context.len())
             .field("initial_extensions", &self.initial_extensions.len())
-            .field("registrations", &self.registrations.len())
-            .field("has_cold_store", &self.cold_store.is_some())
+            .field("registrations", &self.tools.registrations.len())
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +76,7 @@ impl fmt::Debug for ThreadSpec {
 #[derive(Debug, Clone)]
 pub struct ResidentThread {
     pub handle: ThreadHandle,
+    pub session: Arc<NativeSession>,
     pub input_driver: InputDriverOptions,
 }
 
@@ -88,8 +87,6 @@ pub enum ThreadKernelError {
     Closed,
     #[error("Thread identity is invalid or already resident: {0}")]
     Identity(String),
-    #[error("initial context cannot replace restored Thread history during assembly")]
-    InitialContextOnRecovery,
     #[error("a new Thread requires an available model route")]
     NewThreadWithoutModel,
     #[error("Thread is still being assembled: {0}")]
@@ -98,13 +95,17 @@ pub enum ThreadKernelError {
     Binding(#[from] PureError),
     #[error("model session construction failed")]
     Model(#[from] pl_core::model::ModelError),
-    #[error("Thread setup or close failed")]
+    #[error("Thread setup or close failed: {0}")]
     Thread(#[from] ThreadError),
+    #[error("原生会话打开、持久化或关闭失败：{0:#}")]
+    Session(#[source] anyhow::Error),
+    #[error("参考源码换代的执行保持失败：{0}")]
+    Reference(#[from] mai_references::ReferenceError),
     #[error("Thread {id} setup failed ({setup}); cleanup also failed ({cleanup})")]
     Cleanup {
         id: String,
-        setup: Box<ThreadError>,
-        cleanup: Box<ThreadError>,
+        setup: Box<ThreadKernelError>,
+        cleanup: anyhow::Error,
     },
 }
 
@@ -113,7 +114,7 @@ struct Entry {
     incarnation: Arc<()>,
     input_driver: InputDriverOptions,
     ready: bool,
-    thread: ThreadHandle,
+    session: Arc<NativeSession>,
 }
 
 #[derive(Debug, Default)]
@@ -171,7 +172,7 @@ impl ThreadKernel {
     /// 以及模型、Thread 或工具注册失败。装配失败清理失败会以 [`ThreadKernelError::Cleanup`]
     /// 返回并保留驻留项。
     pub async fn assemble(&self, spec: ThreadSpec) -> Result<ResidentThread, ThreadKernelError> {
-        let reservation = self.reserve(&spec.id)?;
+        let reservation = self.reserve(&spec.session.thread_id)?;
         self.assemble_reserved(spec, &reservation).await
     }
 
@@ -183,7 +184,7 @@ impl ThreadKernel {
         &self,
         spec: ThreadSpec,
     ) -> Result<ResidentThread, ThreadKernelError> {
-        match self.reserve_or_lookup(&spec.id).await? {
+        match self.reserve_or_lookup(&spec.session.thread_id).await? {
             AssemblySlot::Resident(resident) => Ok(resident),
             AssemblySlot::Reserved(reservation) => self.assemble_reserved(spec, &reservation).await,
         }
@@ -201,10 +202,11 @@ impl ThreadKernel {
             .entries
             .get(id)
             .filter(|entry| {
-                entry.ready && entry.thread.snapshot().lifecycle == ThreadLifecycle::Open
+                entry.ready && entry.session.thread().snapshot().lifecycle == ThreadLifecycle::Open
             })
             .map(|entry| ResidentThread {
-                handle: entry.thread.clone(),
+                handle: entry.session.thread().clone(),
+                session: entry.session.clone(),
                 input_driver: entry.input_driver,
             })
     }
@@ -222,22 +224,14 @@ impl ThreadKernel {
             let mut state = self.0.state();
             state.entries.get_mut(id).map(|entry| {
                 entry.ready = false;
-                (entry.incarnation.clone(), entry.thread.clone())
+                (entry.incarnation.clone(), entry.session.clone())
             })
         };
-        let Some((incarnation, thread)) = candidate else {
+        let Some((incarnation, session)) = candidate else {
             return Ok(());
         };
 
-        if thread.snapshot().lifecycle != ThreadLifecycle::Closed {
-            let closed = thread.close().await;
-            if let Err(error) = closed
-                && thread.snapshot().lifecycle != ThreadLifecycle::Closed
-            {
-                return Err(error.into());
-            }
-        }
-
+        session.close().await.map_err(ThreadKernelError::Session)?;
         let removed = {
             let mut state = self.0.state();
             if state
@@ -312,9 +306,12 @@ impl ThreadKernel {
                     return Err(ThreadKernelError::Closed);
                 }
                 if let Some(entry) = state.entries.get(id) {
-                    if entry.ready && entry.thread.snapshot().lifecycle == ThreadLifecycle::Open {
+                    if entry.ready
+                        && entry.session.thread().snapshot().lifecycle == ThreadLifecycle::Open
+                    {
                         return Ok(AssemblySlot::Resident(ResidentThread {
-                            handle: entry.thread.clone(),
+                            handle: entry.session.thread().clone(),
+                            session: entry.session.clone(),
                             input_driver: entry.input_driver,
                         }));
                     }
@@ -339,147 +336,149 @@ impl ThreadKernel {
         spec: ThreadSpec,
         reservation: &Reservation,
     ) -> Result<ResidentThread, ThreadKernelError> {
-        if spec.id != reservation.id || spec.id.is_empty() {
-            return Err(ThreadKernelError::Identity(spec.id));
-        }
-        if spec
-            .checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| checkpoint.thread_id != spec.id)
-        {
-            return Err(ThreadKernelError::Identity(spec.id));
-        }
-        if spec.checkpoint.is_some() && !spec.initial_context.is_empty() {
-            return Err(ThreadKernelError::InitialContextOnRecovery);
-        }
-        if spec.checkpoint.is_none() && spec.route.is_none() {
-            return Err(ThreadKernelError::NewThreadWithoutModel);
-        }
-        let recovered = spec.checkpoint.is_some();
-        let has_model = spec.route.is_some();
-        ContextSnapshot {
-            revision: 0,
-            records: spec.initial_context.clone().into(),
-        }
-        .validate_complete()
-        .map_err(ThreadError::from)?;
-
-        let thread = if let Some(route) = &spec.route {
-            let model =
-                ThreadModel::new(ModelRuntime::from_route(route)?, route.reasoning_config())
-                    .with_hosted_tools(spec.hosted_tools);
-            ThreadHandle::resume_with_turn_admission_gate(
-                spec.id.clone(),
-                Some(ModelFactory::new(model).open_session().await?),
-                spec.checkpoint,
-                spec.admission.clone(),
-            )?
-        } else {
-            ThreadHandle::resume_with_turn_admission_gate(
-                spec.id.clone(),
-                None,
-                spec.checkpoint,
-                spec.admission.clone(),
-            )?
-        };
-
-        let thread_id = spec.id.clone();
-        let input_driver = spec.input_driver;
-        let incarnation = Arc::new(());
-        {
-            let mut state = self.0.state();
-            state.entries.insert(
-                thread_id.clone(),
-                Entry {
-                    incarnation: incarnation.clone(),
-                    input_driver,
-                    ready: false,
-                    thread: thread.clone(),
-                },
-            );
-        }
-
-        let registry = self.0.clone();
-        let owner = thread.clone();
-        let setup_thread_id = thread_id.clone();
         let ThreadSpec {
+            host,
+            session,
+            route,
+            hosted_tools,
             context_preparation,
             initial_context,
             initial_extensions,
-            registrations,
-            resources,
+            tools,
+            admission,
+            reference_publication_lock,
             capacity,
-            cold_store,
-            ..
+            input_driver,
+            cold_inputs,
         } = spec;
-        let setup = async move {
-            owner.set_context_preparation(context_preparation).await?;
-            owner.set_resources(resources).await?;
-            owner.set_capacity(capacity).await?;
-            owner.register_tools(registrations).await?;
-            if let Some(store) = cold_store {
-                owner.attach_storage(store).await?;
-            }
-            if !initial_extensions.is_empty() {
-                owner
-                    .mutate_extensions(
-                        initial_extensions
-                            .into_iter()
-                            .map(|(id, payload)| ExtensionMutation::Put {
-                                id,
-                                expected_revision: None,
-                                payload,
-                            })
-                            .collect(),
+        if session.thread_id != reservation.id {
+            return Err(ThreadKernelError::Identity(session.thread_id));
+        }
+        let thread_id = session.thread_id.clone();
+        let model = route
+            .as_ref()
+            .map(|route| {
+                pl_model::runtime::from_route(route).map(|runtime| {
+                    let model = ThreadModel::new(runtime, route.reasoning_config())
+                        .with_hosted_tools(hosted_tools);
+                    RuntimeModel::new(
+                        format!("mai:{thread_id}"),
+                        ModelFactory::new(model),
+                        context_preparation,
                     )
-                    .await?;
-            }
-            if !initial_context.is_empty() {
-                owner
-                    .replace_context(ReplaceContext {
-                        expected_revision: 0,
-                        reason: ContextReplacementReason::Rebuild,
-                        records: initial_context,
-                    })
-                    .await?;
-            }
-            if recovered && has_model {
-                // 恢复 checkpoint 中已受理但未消费的输入；执行与幂等状态仍由 PL 持有。
-                owner.resume_inputs(input_driver).await?;
-            }
+                })
+            })
+            .transpose()?;
+        let session = Arc::new(
+            host.open_session(session)
+                .await
+                .map_err(ThreadKernelError::Session)?,
+        );
+        if !session.restored() && model.is_none() {
+            session.close().await.map_err(ThreadKernelError::Session)?;
+            return Err(ThreadKernelError::NewThreadWithoutModel);
+        }
+        let handle = session.thread().clone();
+        let incarnation = Arc::new(());
+        self.0.state().entries.insert(
+            thread_id.clone(),
+            Entry {
+                incarnation,
+                input_driver,
+                ready: false,
+                session: session.clone(),
+            },
+        );
 
-            let mut state = registry.state();
-            if state.closing {
-                return Err(ThreadError::Closed);
+        let restored = session.restored();
+        let has_model = model.is_some();
+        let setup = async {
+            handle.set_capacity(capacity).await?;
+            if let Some(model) = model {
+                let mut bundle = RuntimeBundle::model_only(&handle, &handle.snapshot(), model);
+                bundle.tools = Some(tools);
+                handle
+                    .install_runtime_bundle(bundle)
+                    .await?
+                    .installed()
+                    .await
+                    .map_err(ThreadError::RuntimeInstallation)?;
             }
-            let entry = state
+            if !restored {
+                if !initial_extensions.is_empty() {
+                    handle
+                        .mutate_extensions(
+                            initial_extensions
+                                .into_iter()
+                                .map(|(id, payload)| ExtensionMutation::Put {
+                                    id,
+                                    expected_revision: None,
+                                    payload,
+                                })
+                                .collect(),
+                        )
+                        .await?;
+                }
+                if !initial_context.is_empty() {
+                    ContextSnapshot {
+                        revision: 0,
+                        records: initial_context.clone().into(),
+                    }
+                    .validate_complete()
+                    .map_err(ThreadError::from)?;
+                    handle
+                        .replace_context(ReplaceContext {
+                            expected_revision: handle.snapshot().context.revision,
+                            reason: ContextReplacementReason::Rebuild,
+                            records: initial_context,
+                        })
+                        .await?;
+                }
+            }
+            // 与项目配置 CAS 使用同一短锁。未公开的 owner 在此之前没有驱动输入。
+            let _project = match &reference_publication_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            if admission.is_retired() {
+                return Err(ThreadError::Closed.into());
+            }
+            if admission.pending_revision().is_some() {
+                let hold = admission.hold_thread(&handle).await?;
+                if restored && matches!(cold_inputs, ColdInputPolicy::Resume) {
+                    handle.wake_execution_held(&hold, input_driver).await?;
+                }
+            } else if restored && has_model && matches!(cold_inputs, ColdInputPolicy::Resume) {
+                handle.drive_pending(input_driver).await?;
+            }
+            let mut state = self.0.state();
+            if state.closing {
+                return Err(ThreadError::Closed.into());
+            }
+            state
                 .entries
-                .get_mut(&setup_thread_id)
-                .ok_or(ThreadError::Closed)?;
-            entry.ready = true;
-            Ok::<_, ThreadError>(())
+                .get_mut(&thread_id)
+                .ok_or(ThreadError::Closed)?
+                .ready = true;
+            Ok::<(), ThreadKernelError>(())
         }
         .await;
 
         if let Err(setup) = setup {
-            match thread.close().await {
-                Ok(()) => {
-                    let removed = self.0.state().entries.remove(&thread_id);
-                    drop(removed);
-                }
-                Err(cleanup) => {
-                    return Err(ThreadKernelError::Cleanup {
-                        id: thread_id,
-                        setup: Box::new(setup),
-                        cleanup: Box::new(cleanup),
-                    });
-                }
+            if let Err(cleanup) = session.close().await {
+                return Err(ThreadKernelError::Cleanup {
+                    id: thread_id,
+                    setup: Box::new(setup),
+                    cleanup,
+                });
             }
-            return Err(ThreadKernelError::Thread(setup));
+            let removed = self.0.state().entries.remove(&thread_id);
+            drop(removed);
+            return Err(setup);
         }
-
         Ok(ResidentThread {
-            handle: thread,
+            handle,
+            session,
             input_driver,
         })
     }

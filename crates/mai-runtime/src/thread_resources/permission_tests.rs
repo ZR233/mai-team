@@ -20,7 +20,7 @@ async fn resource_publication_does_not_open_unchanged_ancestors() {
             "application/octet-stream",
         )
         .await;
-    let capture = store.retain_command_capture(&source).await;
+    let capture = store.retain_file(&source).await;
     // 恢复权限后再断言，任何失败也不让 TempDir 的清理依赖读不了的祖先。
     fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
     bytes.expect("对象发布只同步自己创建或修改的目录");

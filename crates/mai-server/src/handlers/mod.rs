@@ -1,3 +1,4 @@
+pub(crate) mod accounts;
 pub(crate) mod agents;
 pub(crate) mod config;
 pub(crate) mod environments;

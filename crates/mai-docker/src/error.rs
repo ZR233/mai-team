@@ -8,6 +8,10 @@ pub enum DockerError {
     NotAvailable(String),
     #[error("docker command failed: {0}")]
     CommandFailed(String),
+    #[error(transparent)]
+    Executor(#[from] pl_remote_helper::ExecutionError),
+    #[error("Docker Executor cleanup unconfirmed: {0}")]
+    ExecutorCleanup(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("utf8 error: {0}")]

@@ -13,6 +13,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { WorkspaceHeader, type WorkspaceCrumb } from "@/components/workspace-header"
 import type { ThreadItem, ThreadTurnHistory, ThreadTurnPage } from "@/events/thread-events.generated"
 import { useThreadEvents } from "@/events/use-thread-events"
+import { ThreadHistoryRefresh } from "@/events/thread-history-refresh"
 import { agentCanRunThread, agentPresentationStatus } from "@/features/agents/agent-lifecycle"
 import { AgentModelDialog } from "@/features/agents/agent-model-dialog"
 import { ActiveSkillsStatus } from "@/features/thread/active-skills-status"
@@ -46,14 +47,14 @@ export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerA
   const activeSkills = live.snapshot?.runtime?.activeSkills ?? NO_ACTIVE_SKILLS
   const presentationStatus = agentPresentationStatus(agent, live.snapshot?.thread.status)
   const items = useMemo(
-    () => composeTimelineItems(history.data?.pages, activeHistory.data?.turn.id === activeTurnId ? activeHistory.data : null),
-    [history.data, activeHistory.data, activeTurnId],
+    () => composeTimelineItems(history.data?.pages, activeHistory.data?.turn.id === activeTurnId ? activeHistory.data : null, live.liveTurn),
+    [history.data, activeHistory.data, activeTurnId, live.liveTurn],
   )
   const totalTokens = live.snapshot?.runtime?.usage.totalTokens ?? agent.usage.totalTokens
 
   // 切换 Thread 或出现新的已完成 Turn 时回到最新位置；加载更早的历史不应打断阅读。
   const headTurnId = history.data?.pages[0]?.turns[0]?.turn.id ?? ""
-  const scrollAnchor = `${threadId}:${live.snapshot?.revision ?? 0}:${headTurnId}`
+  const scrollAnchor = `${threadId}:${live.epoch ?? ""}:${live.lastEventSeq ?? 0}:${headTurnId}`
   const lastScrollAnchor = useRef<string | null>(null)
   useEffect(() => {
     if (lastScrollAnchor.current === scrollAnchor) return
@@ -62,16 +63,30 @@ export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerA
     if (viewport) viewport.scrollTop = viewport.scrollHeight
   }, [scrollAnchor])
 
-  // 活动 Turn 结束后刷新终态分页；运行中条目则来自 `/active-turn`。
-  const previousActiveTurn = useRef<{ threadId: string; turnId: string | null }>({ threadId, turnId: activeTurnId })
+  // 读取期间的新 batch 会排队补读，覆盖两个短 Turn 都在一次请求期间结束的情况。
   const refetchHistory = useRef(history.refetch)
   refetchHistory.current = history.refetch
+  const historyRefresh = useRef<ThreadHistoryRefresh | null>(null)
   useEffect(() => {
-    const previous = previousActiveTurn.current
-    previousActiveTurn.current = { threadId, turnId: activeTurnId }
-    if (previous.threadId !== threadId) return
-    if (previous.turnId && !activeTurnId) void refetchHistory.current()
+    const refresh = new ThreadHistoryRefresh(() => refetchHistory.current())
+    historyRefresh.current = refresh
+    return () => { refresh.dispose(); historyRefresh.current = null }
+  }, [threadId])
+  useEffect(() => {
+    if (live.connection === "live") historyRefresh.current?.request()
+  }, [threadId, live.historyVersion, live.connection])
+
+  const refetchActiveHistory = useRef(activeHistory.refetch)
+  refetchActiveHistory.current = activeHistory.refetch
+  const activeRefresh = useRef<ThreadHistoryRefresh | null>(null)
+  useEffect(() => {
+    const refresh = new ThreadHistoryRefresh(() => refetchActiveHistory.current())
+    activeRefresh.current = refresh
+    return () => { refresh.dispose(); activeRefresh.current = null }
   }, [threadId, activeTurnId])
+  useEffect(() => {
+    if (live.connection === "live" && activeTurnId) activeRefresh.current?.request()
+  }, [threadId, activeTurnId, live.historyVersion, live.connection])
 
   const submit = async () => {
     const message = draft.trim()
@@ -105,7 +120,7 @@ export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerA
  * （每轮从 1 重新计数），而分页本身按 Turn 终态从新到旧返回。因此这里先按最旧→最新
  * 还原阅读顺序，再把 `ordinal` 重编成全局单调序号，交给 timeline 投影得到唯一确定的顺序。
  */
-function composeTimelineItems(pages: readonly ThreadTurnPage[] | undefined, active: ThreadTurnHistory | null): ThreadItem[] {
+function composeTimelineItems(pages: readonly ThreadTurnPage[] | undefined, active: ThreadTurnHistory | null, live: ThreadTurnHistory | null): ThreadItem[] {
   const items: ThreadItem[] = []
   if (pages) {
     for (let pageIndex = pages.length - 1; pageIndex >= 0; pageIndex -= 1) {
@@ -116,7 +131,16 @@ function composeTimelineItems(pages: readonly ThreadTurnPage[] | undefined, acti
     }
   }
   if (active && !pages?.some((page) => page.turns.some((history) => history.turn.id === active.turn.id))) {
-    items.push(...active.items)
+    items.push(...active.items.filter((item) => !item.id.startsWith("preview:")))
+  }
+  if (live && !pages?.some((page) => page.turns.some((history) => history.turn.id === live.turn.id))) {
+    for (const incoming of live.items) {
+      const key = incoming.state.kind === "tool" ? incoming.state.data.invocation.toolCallId : null
+      const index = items.findIndex((item) => item.id === incoming.id
+        || (key !== null && item.state.kind === "tool" && item.state.data.invocation.toolCallId === key))
+      if (index < 0) items.push(incoming)
+      else items[index] = incoming
+    }
   }
   return items.map((item, index) => ({ ...item, ordinal: index + 1 }))
 }

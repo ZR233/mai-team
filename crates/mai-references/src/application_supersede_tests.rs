@@ -28,6 +28,7 @@ enum Publication {
     Current,
     Unpublished,
     Replaced,
+    Foreign,
 }
 
 async fn superseded_trace(publication: Publication) -> Vec<Vec<String>> {
@@ -65,7 +66,7 @@ async fn superseded_trace(publication: Publication) -> Vec<Vec<String>> {
         .unwrap();
     let current = match publication {
         Publication::Current | Publication::Replaced => "candidate",
-        Publication::Unpublished => "old",
+        Publication::Unpublished | Publication::Foreign => "old",
     };
     store
         .publish_reference_binding(PersistedReferenceBinding {
@@ -83,14 +84,27 @@ async fn superseded_trace(publication: Publication) -> Vec<Vec<String>> {
         .unwrap();
     let trace = directory.path().join("trace.jsonl");
     let binary = directory.path().join("docker.py");
-    let inspection = serde_json::json!([{"Id":"candidate","Name":"/candidate","Config":{"Image":"fixed","Labels":{"mai.team.managed":"true","mai.team.agent":agent.id.to_string()}}}]);
+    let docker_agent = match publication {
+        Publication::Foreign => Uuid::new_v4(),
+        Publication::Current | Publication::Unpublished | Publication::Replaced => agent.id,
+    };
+    let inspection = serde_json::json!([{"Id":"candidate","Name":"/candidate","Config":{"Image":"fixed","Labels":{"mai.team.managed":"true","mai.team.agent":docker_agent.to_string()}}}]);
     std::fs::write(&binary, format!("#!/usr/bin/python3\nimport json,sys\nwith open({:?},'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\nif sys.argv[1]=='ps': print('old\\ncandidate')\nif sys.argv[1]=='inspect':\n d=json.loads({:?})[0]; print(json.dumps([dict(d,Id=x,Name='/'+x) for x in sys.argv[2:]]))\n", trace.to_str().unwrap(), inspection.to_string())).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let docker = mai_docker::DockerClient::new_with_binary("fixed", binary.to_str().unwrap());
     let catalog = ReferenceCatalog::new(Arc::clone(&store), None);
     let applications = ReferenceApplications::new(Arc::clone(&store), docker, catalog, None);
-    applications.supersede(&Host, &mut receipt).await.unwrap();
-    assert_eq!(receipt.operation.phase, ReferenceApplyPhase::Superseded);
+    let supersession = applications.supersede(&Host, &mut receipt).await;
+    if matches!(publication, Publication::Foreign) {
+        assert_eq!(
+            supersession.unwrap_err().code(),
+            ReferenceErrorCode::EnvironmentSuperseded
+        );
+        assert_eq!(receipt.operation.phase, ReferenceApplyPhase::Publishing);
+    } else {
+        supersession.unwrap();
+        assert_eq!(receipt.operation.phase, ReferenceApplyPhase::Superseded);
+    }
     if matches!(publication, Publication::Replaced) {
         let mut completed = receipt.clone();
         completed.operation.id = uuid::Uuid::new_v4();
@@ -150,6 +164,18 @@ async fn supersession_removes_an_unpublished_candidate() {
             .filter(|args| args.first().is_some_and(|arg| arg == "rm"))
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn supersession_leaves_another_agents_container_untouched() {
+    let trace = superseded_trace(Publication::Foreign).await;
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|args| matches!(args.first().map(String::as_str), Some("stop" | "rm")))
+            .collect::<Vec<_>>(),
+        Vec::<&Vec<String>>::new()
     );
 }
 

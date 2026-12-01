@@ -18,9 +18,13 @@ export interface ReviewActivity {
 }
 
 export function buildReviewActivity(detail: ReviewRunDetail): ReviewActivity {
+  const primaryItems = detail.history?.items ?? []
+  const repair = detail.repair_history
   return {
-    items: detail.history?.items ?? [],
-    turn: detail.history?.turn,
+    items: repair
+      ? [...primaryItems, ...repair.items].map((item, index) => ({ ...item, ordinal: index + 1 }))
+      : primaryItems,
+    turn: repair?.turn ?? detail.history?.turn,
     status: detail.status,
     historyStatus: detail.history_status,
     conclusion: {

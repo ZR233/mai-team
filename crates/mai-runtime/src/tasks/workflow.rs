@@ -132,7 +132,7 @@ pub(crate) async fn run_task_workflow(
 
 fn ensure_completed_turn(summary: &AgentSummary, role: &str) -> Result<()> {
     match summary.last_turn.as_ref().map(|turn| &turn.state) {
-        Some(pl_protocol::TurnState::Completed(_)) => Ok(()),
+        Some(pl_studio_runtime::TurnState::Completed(_)) => Ok(()),
         other => Err(RuntimeError::InvalidInput(format!(
             "{role} turn did not complete: {other:?}"
         ))),

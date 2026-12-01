@@ -16,18 +16,26 @@
 
 use std::sync::Arc;
 
-use pl_core::tool::opaque::Registration;
+use mai_references::AgentEnvironmentLease;
+use pl_core::{
+    thread::RuntimeBinding,
+    tool::opaque::{Registration, ToolAuthorization},
+};
 use pl_model::runtime::HostedTool;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MaiConfig;
+use crate::runtime_reference_host::ReferenceToolBinding;
 use crate::state::AgentRecord;
 use crate::tools::git::native_git_tool_runtime;
+use crate::turn::command::{MaiCommandArchive, MaiCommandBackend, MaiDockerExecutionBinding};
 use crate::turn::core_adapter::{
     CollaborationAvailability, MaiThreadToolContext, assemble_thread_tools as assemble_tool_catalog,
 };
 use crate::turn::tool_sets::MaiSearchBinding;
+use crate::turn::workspace_file::MaiWorkspaceFileBackend;
 use crate::{AgentRuntime, Result, RuntimeError};
+use pl_tool::workspace::AgentWorkspace;
 
 mod tool_mcp;
 mod tool_workspace;
@@ -37,11 +45,17 @@ use tool_workspace::MaiThreadWorkspaceTools;
 pub(crate) use tool_workspace::child_workspace_assignment;
 
 /// 一次 Thread 工具装配的输入；只含产品已经解析完成的事实。
-pub(crate) struct ThreadToolRequest {
+struct ThreadToolRequest {
     /// 产品运行时所有者；装配时用于读取容器、MCP、Skill 与产品配置。
     pub(crate) runtime: Arc<AgentRuntime>,
     pub(crate) agent: Arc<AgentRecord>,
     pub(crate) thread_id: String,
+    workspace: AgentWorkspace,
+    files: Arc<MaiWorkspaceFileBackend>,
+    commands: Arc<MaiCommandBackend>,
+    command_archive: Arc<MaiCommandArchive>,
+    authorization: ToolAuthorization,
+    container_id: String,
 }
 
 /// 一个 Thread 独占的完整工具集。
@@ -56,13 +70,22 @@ pub(crate) struct ThreadToolAssembly {
 /// # Errors
 /// 容器、MCP、Skill、Git 或搜索绑定不可用，或任一注册项构造失败时返回产品错误；调用方必须把失败
 /// 当作装配失败处理，不能发布一个缺少声明工具的 Thread。
-pub(crate) async fn assemble_thread_tools(
+async fn assemble_thread_tools(
     request: ThreadToolRequest,
-) -> Result<ThreadToolAssembly> {
+) -> Result<(
+    ThreadToolAssembly,
+    Option<Arc<pl_tool::skill::FrozenSkillCatalog>>,
+)> {
     let ThreadToolRequest {
         runtime,
         agent,
         thread_id,
+        workspace,
+        files,
+        commands,
+        command_archive,
+        authorization,
+        container_id,
     } = request;
     let summary = agent.summary.read().await.clone();
     let agent_id = summary.id;
@@ -72,16 +95,20 @@ pub(crate) async fn assemble_thread_tools(
     runtime.container_id(agent_id).await?;
 
     let config = runtime.mai_config.read().await.clone();
-    let workspace =
-        Arc::new(MaiThreadWorkspaceTools::new(Arc::clone(&runtime), agent_id, &summary).await?);
+    let workspace = Arc::new(MaiThreadWorkspaceTools::new(
+        workspace,
+        files,
+        commands,
+        command_archive,
+    ));
     let git = native_git_tool_runtime(Arc::clone(&runtime), &agent).await?;
     let skill_catalog = skill_catalog(&runtime, &agent, &config).await?;
-    *agent.skill_catalog.write().await = skill_catalog.clone();
     let mcp = tool_mcp::registrations(&runtime, &agent).await?;
     let active_mcp_servers = mcp.active_servers;
     // Review 身份来自创建时写入的产品事实；Review Context 在 Thread 装配之后才附加，
     // 不能用它判定是否是 Review Thread，否则装配会把 Review Thread 误判成普通 Thread。
-    let collaboration = collaboration_availability(&runtime, summary.review_run_id.is_some());
+    let collaboration =
+        collaboration_availability(&runtime, &summary, &thread_id, container_id).await?;
     let search = search_binding(&config, &summary)?;
 
     let catalog = assemble_tool_catalog(MaiThreadToolContext {
@@ -90,13 +117,19 @@ pub(crate) async fn assemble_thread_tools(
         agent_id,
         workspace,
         git,
-        skill_catalog,
+        skill_sources: skill_catalog
+            .as_ref()
+            .map(|catalog| catalog.discovery_sources()),
         mcp: mcp.registrations,
         collaboration,
         search,
     })
     .await?;
     let (hosted_tools, registrations) = catalog.into_parts();
+    let registrations: Vec<_> = registrations
+        .into_iter()
+        .map(|registration| registration.guard_authorization(&authorization))
+        .collect();
     *agent.active_mcp_servers.write().await = active_mcp_servers;
     tracing::debug!(
         agent_id = %agent_id,
@@ -105,15 +138,72 @@ pub(crate) async fn assemble_thread_tools(
         registrations = registrations.len(),
         "assembled product thread tools"
     );
-    Ok(ThreadToolAssembly {
-        hosted_tools,
-        registrations,
-    })
+    Ok((
+        ThreadToolAssembly {
+            hosted_tools,
+            registrations,
+        },
+        skill_catalog,
+    ))
 }
 
-/// 冻结本 Thread 唯一的 Skill 目录。
+impl AgentRuntime {
+    /// 从已经取得的产品租约构建可整体替换的工具包。PL 持有本代授权及执行连接。
+    pub(crate) async fn reference_thread_tools(
+        &self,
+        agent: Arc<AgentRecord>,
+        thread_id: String,
+        lease: Arc<AgentEnvironmentLease>,
+    ) -> Result<(ThreadToolAssembly, RuntimeBinding)> {
+        let runtime = self
+            .self_ref
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| RuntimeError::InvalidInput("Runtime 已关闭".into()))?;
+        let workspace = {
+            let summary = agent.summary.read().await;
+            tool_workspace::agent_workspace(&summary)
+        };
+        let container_id = lease.container_id().to_owned();
+        let execution =
+            MaiDockerExecutionBinding::open(Arc::clone(&runtime), lease, &workspace).await?;
+        let authorization = ToolAuthorization::unique();
+        let tools = assemble_thread_tools(ThreadToolRequest {
+            runtime,
+            agent,
+            thread_id,
+            workspace,
+            files: execution.files(),
+            commands: execution.commands(),
+            command_archive: execution.command_archive(),
+            authorization: authorization.clone(),
+            container_id,
+        })
+        .await;
+        let (tools, skill_catalog) = match tools {
+            Ok(assembled) => assembled,
+            Err(error) => {
+                if let Err(cleanup) = execution.close().await {
+                    tracing::error!(%cleanup, "工具装配失败后的 Executor 清理未完成");
+                }
+                return Err(error);
+            }
+        };
+        Ok((
+            tools,
+            RuntimeBinding::new(ReferenceToolBinding {
+                authorization,
+                skill_catalog,
+                _execution: execution,
+            }),
+        ))
+    }
+}
+
+/// 冻结本 Thread 的 Skill 来源，并物化首次发现的产品资源。
 ///
-/// Skill 目录按 Agent 的 project/review 来源选择，并在项目 skill 读锁内一次性冻结；
+/// 按 Agent 的 project/review 身份选择来源；目录发现与物化在项目 skill 读锁内完成，
+/// 后续工具调用通过同一授权来源重新发现并加载，激活事实由 PL 维护；
 /// `config.skills.enabled` 为 false 时不挂载 Skill 工具（这是配置决定，不是缺失能力）。
 async fn skill_catalog(
     runtime: &Arc<AgentRuntime>,
@@ -150,15 +240,18 @@ async fn skill_catalog(
 /// Review Thread 物理上不挂载协作工具组，因此审查会话无法 spawn、投递或关闭其它 Agent。
 /// 普通 Thread 挂载真实的 PL collaboration 工具组：host 只持 runtime 的弱引用，父子关系、
 /// Profile 能力与工作区处置都留在产品侧判定。
-fn collaboration_availability(
+async fn collaboration_availability(
     runtime: &Arc<AgentRuntime>,
-    review_thread: bool,
-) -> CollaborationAvailability {
-    if review_thread {
-        return CollaborationAvailability::Disabled;
+    summary: &mai_protocol::AgentSummary,
+    thread_id: &str,
+    container_id: String,
+) -> Result<CollaborationAvailability> {
+    if summary.review_run_id.is_some() || summary.profile_id.is_none() {
+        return Ok(CollaborationAvailability::Disabled);
     }
-    CollaborationAvailability::Enabled(Arc::new(crate::thread_host::MaiThreadCollaboration::new(
-        runtime,
+    Ok(CollaborationAvailability::Enabled(Arc::new(
+        crate::thread_host::MaiThreadCollaboration::new(runtime, summary, thread_id, container_id)
+            .await?,
     )))
 }
 

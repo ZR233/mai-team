@@ -157,6 +157,7 @@ impl ReferenceApiError {
             | Model(_)
             | Thread(_)
             | SessionStore(_)
+            | History(_)
             | Io(_)
             | Http(_)
             | Jwt(_)

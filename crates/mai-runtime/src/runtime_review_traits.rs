@@ -5,7 +5,11 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
         &self,
         reviewer_agent_id: AgentId,
         turn_id: Option<&str>,
+        final_status: ProjectReviewRunStatus,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
+        let Some(input_id) = turn_id else {
+            return Ok(Default::default());
+        };
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
             self.await_agent_durable(
                 reviewer_agent_id,
@@ -13,8 +17,92 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
             )
             .await?;
         }
-        let store = self.session_history.open(reviewer_agent_id).await?;
-        projects::review::history::snapshot(&store, reviewer_agent_id, turn_id).await
+        let reader = self.session_history.reader(reviewer_agent_id).await?;
+        let mut snapshot =
+            projects::review::history::snapshot(&reader, reviewer_agent_id, input_id).await?;
+        if final_status != ProjectReviewRunStatus::Succeeded {
+            snapshot = self
+                .settle_review_archive_input(&reader, reviewer_agent_id, input_id, snapshot)
+                .await?;
+        }
+        if let Some(history) = &snapshot.history {
+            let repair_input = projects::review::history::repair_input_id(input_id);
+            let repair =
+                projects::review::history::snapshot(&reader, reviewer_agent_id, &repair_input)
+                    .await?;
+            // GitHub 回执已落盘时，恢复可以成功归档，并仍须终止未完成的正文修复。
+            let repair = self
+                .settle_review_archive_input(&reader, reviewer_agent_id, &repair_input, repair)
+                .await?;
+            if repair.input_accepted
+                && repair.history.is_none()
+                && repair.history_status != ProjectReviewHistoryStatus::NotStarted
+            {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "Review 修复输入 {repair_input} 缺少可归档的终态"
+                )));
+            }
+            snapshot.repair_history = repair.history;
+            let host = &self.session_history.host;
+            let coverage = host
+                .flush_call_ledger()
+                .await
+                .map_err(RuntimeError::SessionStore)?;
+            let thread_id = reviewer_agent_id.to_string();
+            let accounting = host
+                .turn_usage(&thread_id, &history.turn.id)
+                .await
+                .map_err(RuntimeError::SessionStore)?;
+            let accounting = reader
+                .include_legacy_turn_usage(&thread_id, &history.turn.id, accounting)
+                .await?;
+            snapshot.usage =
+                crate::runtime_agent_api::canonical_usage(&accounting, now().timestamp());
+            if let Some(repair_history) = &snapshot.repair_history {
+                let repair_accounting = host
+                    .turn_usage(&thread_id, &repair_history.turn.id)
+                    .await
+                    .map_err(RuntimeError::SessionStore)?;
+                projects::review::billing::include_repair_usage(
+                    &mut snapshot.usage,
+                    crate::runtime_agent_api::canonical_usage(
+                        &repair_accounting,
+                        now().timestamp(),
+                    ),
+                );
+            }
+            if coverage == pl_studio_runtime::NativeCallLedgerCoverage::Incomplete {
+                snapshot.usage.has_incomplete_usage = true;
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+impl AgentRuntime {
+    async fn settle_review_archive_input(
+        &self,
+        reader: &pl_studio_runtime::history::HistoryReader,
+        reviewer_id: AgentId,
+        input_id: &str,
+        snapshot: projects::review::runs::ReviewRunSnapshot,
+    ) -> Result<projects::review::runs::ReviewRunSnapshot> {
+        if !snapshot.input_accepted
+            || snapshot.history.is_some()
+            || snapshot.history_status == ProjectReviewHistoryStatus::NotStarted
+            || self.agent(reviewer_id).await.is_err()
+        {
+            return Ok(snapshot);
+        }
+        // 冷 owner 不在装配时驱动 Review 队列。先精确停止这条输入，再读丢弃或终态。
+        let resident = self.ensure_thread(reviewer_id).await?;
+        crate::runtime_input_cancel::cancel(&resident.handle, input_id).await?;
+        resident
+            .session
+            .flush()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
+        projects::review::history::snapshot(reader, reviewer_id, input_id).await
     }
 }
 
@@ -418,30 +506,13 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     fn start_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: TurnId,
         message: String,
         skill_mentions: Vec<String>,
     ) -> impl std::future::Future<Output = Result<TurnId>> + Send {
-        AgentRuntime::send_message(self, agent_id, message, skill_mentions)
-    }
-
-    async fn last_turn_response(&self, agent_id: AgentId) -> Result<Option<String>> {
-        // 最终回复是 typed history 里最后一条 Final 文本 Item，不在 store 或旧 AgentSnapshot 里。
-        let page = self
-            .thread_turns(
-                agent_id.to_string(),
-                None,
-                REVIEWER_FINAL_RESPONSE_TURN_LIMIT,
-            )
-            .await?;
-        Ok(page
-            .turns
-            .iter()
-            .find_map(|history| last_final_text(&history.items)))
+        self.submit_message_input(agent_id, input_id, message, skill_mentions)
     }
 }
-
-/// 读取 reviewer 最终回复最多回看的已提交 Thread effect 数。
-const REVIEWER_FINAL_RESPONSE_TURN_LIMIT: usize = 64;
 
 /// 返回一条已提交 Turn history 中最后一条 Final 文本。
 fn last_final_text(items: &[mai_protocol::ThreadItem]) -> Option<String> {
@@ -527,7 +598,7 @@ impl projects::review::discovery::ProjectReviewDiscoveryOps for Arc<AgentRuntime
 #[cfg(test)]
 mod tests {
     use mai_protocol::{ThreadItem, ThreadItemState, ThreadTextChannel};
-    use pl_protocol::{ThreadContentLifecycle, ThreadTextItem};
+    use pl_studio_runtime::{ThreadContentLifecycle, ThreadTextItem};
     use pretty_assertions::assert_eq;
 
     use super::last_final_text;
@@ -645,17 +716,19 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         &self,
         reviewer_id: AgentId,
         message: String,
+        input_id: TurnId,
     ) -> impl std::future::Future<Output = Result<TurnId>> + Send {
-        projects::review::reviewer::start_reviewer_turn(self, reviewer_id, message)
+        projects::review::reviewer::start_reviewer_turn(self, reviewer_id, message, input_id)
     }
 
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &str,
         cancellation_token: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<crate::runtime_agent_api::ThreadWaitOutcome>> + Send
     {
-        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, cancellation_token)
+        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, input_id, cancellation_token)
     }
 
     async fn reviewer_progress(
@@ -678,11 +751,19 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id)
     }
 
-    fn reviewer_final_response(
+    async fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
-    ) -> impl std::future::Future<Output = Result<String>> + Send {
-        projects::review::reviewer::last_turn_response(self, reviewer_id)
+        input_id: &str,
+    ) -> Result<String> {
+        let reader = self.session_history.reader(reviewer_id).await?;
+        let snapshot = projects::review::history::snapshot(&reader, reviewer_id, input_id).await?;
+        snapshot
+            .history
+            .and_then(|history| last_final_text(&history.items))
+            .ok_or_else(|| {
+                RuntimeError::InvalidInput(format!("Review 输入 {input_id} 缺少最终回复"))
+            })
     }
 
     async fn reviewer_target_is_stale(&self, reviewer_id: AgentId) -> Result<bool> {

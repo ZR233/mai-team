@@ -5,7 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mai_protocol::{
+    AccountsResponse, AgentConfigResponse, AgentDetail, AgentId, CreateAgentResponse,
+    SendMessageRequest, SendMessageResponse, ThreadTextChannel, ThreadTurnHistory, ThreadTurnPage,
+    ToolTraceListResponse, TurnState,
+};
 use reqwest::{Client, StatusCode};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
@@ -15,20 +21,14 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[tokio::test]
-#[ignore = "requires Docker, network access, and real configured provider credentials"]
-async fn saved_providers_complete_smoke_flow_with_default_models() -> Result<(), SmokeError> {
+#[ignore = "requires Docker, network access, and credentials for the executor account"]
+async fn saved_account_completes_smoke_flow_for_executor_route() -> Result<(), SmokeError> {
     let app = SmokeServer::start().await?;
-    let providers = app.smoke_providers().await?;
-    if providers.is_empty() {
-        eprintln!(
-            "skipping provider smoke test: no enabled providers with API keys and default models"
-        );
+    let Some(account) = app.smoke_account().await? else {
+        eprintln!("skipping account smoke test: no executor model route with credentials");
         return Ok(());
-    }
-
-    for provider in providers {
-        app.exercise_provider(&provider).await?;
-    }
+    };
+    app.exercise_provider(&account).await?;
 
     Ok(())
 }
@@ -72,35 +72,22 @@ impl SmokeServer {
         })
     }
 
-    async fn smoke_providers(&self) -> Result<Vec<SmokeProvider>, SmokeError> {
-        let response = self.get_json("/providers").await?;
-        let providers = response
-            .get("providers")
-            .and_then(Value::as_array)
+    async fn smoke_account(&self) -> Result<Option<SmokeProvider>, SmokeError> {
+        let config: AgentConfigResponse = self.get_json("/agent-config").await?;
+        let Some(executor) = config.effective_executor else {
+            return Ok(None);
+        };
+        let response: AccountsResponse = self.get_json("/accounts").await?;
+        Ok(response
+            .accounts
             .into_iter()
-            .flatten()
-            .filter_map(|provider| {
-                let has_api_key = provider
-                    .get("has_api_key")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let id = provider.get("id").and_then(Value::as_str)?;
-                let model = provider.pointer("/models/0/slug").and_then(Value::as_str)?;
-                if !has_api_key || model.trim().is_empty() {
-                    return None;
-                }
-                Some(SmokeProvider {
-                    id: id.to_string(),
-                    name: provider
-                        .pointer("/config/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(id)
-                        .to_string(),
-                    model: model.to_string(),
-                })
-            })
-            .collect();
-        Ok(providers)
+            .find(|account| account.id == executor.account_id)
+            .filter(|account| account.has_api_key || account.has_http_headers)
+            .map(|account| SmokeProvider {
+                id: account.id,
+                name: account.config.name().to_owned(),
+                model: executor.model,
+            }))
     }
 
     async fn exercise_provider(&self, provider: &SmokeProvider) -> Result<(), SmokeError> {
@@ -111,188 +98,250 @@ impl SmokeServer {
         let parent = self
             .create_agent(provider, None, "mai-smoke-parent")
             .await?;
-        let parent_id = required_string(&parent, "/agent/id", provider)?;
-
-        let first_turn = self
-            .send_message(
-                parent_id,
+        let first = self
+            .send_and_wait(
+                provider,
+                &parent,
                 "Smoke turn 1. Reply with exactly: alpha-smoke-ok",
             )
             .await?;
-        let first_turn_id = required_string(&first_turn, "/turn_id", provider)?;
-        let first_detail = self
-            .wait_for_agent_completed(provider, parent_id, first_turn_id)
-            .await?;
-        assert_assistant_messages(provider, &first_detail, 1)?;
+        assert_assistant_message(provider, &first)?;
 
-        let second_turn = self
-            .send_message(
-                parent_id,
+        let second = self
+            .send_and_wait(
+                provider,
+                &parent,
                 "Smoke turn 2. Remember the previous marker and reply with exactly: beta-smoke-ok",
             )
             .await?;
-        let second_turn_id = required_string(&second_turn, "/turn_id", provider)?;
-        let second_detail = self
-            .wait_for_agent_completed(provider, parent_id, second_turn_id)
-            .await?;
-        assert_assistant_messages(provider, &second_detail, 2)?;
+        assert_assistant_message(provider, &second)?;
 
-        let tool_turn = self
-            .send_message(
-                parent_id,
+        let tool = self
+            .send_and_wait(
+                provider,
+                &parent,
                 "Use exactly one harmless tool call to inspect the current workspace, preferably list_files with max_files 3. After the tool result, reply with exactly: tool-smoke-ok",
             )
             .await?;
-        let tool_turn_id = required_string(&tool_turn, "/turn_id", provider)?;
-        let _tool_detail = self
-            .wait_for_agent_completed(provider, parent_id, tool_turn_id)
-            .await?;
-        self.assert_successful_tool_trace(provider, parent_id, tool_turn_id)
+        self.assert_successful_tool_trace(provider, parent.summary.id, &tool.turn.id)
             .await?;
 
         let child = self
-            .create_agent(provider, Some(parent_id), "mai-smoke-child")
+            .create_agent(provider, Some(parent.summary.id), "mai-smoke-child")
             .await?;
-        let child_agent = child.pointer("/agent").unwrap_or(&Value::Null);
-        let child_id = required_string(&child, "/agent/id", provider)?;
-        assert_json_string(provider, child_agent, "parent_id", parent_id)?;
-        assert_json_string(provider, child_agent, "provider_id", &provider.id)?;
-        assert_json_string(provider, child_agent, "model", &provider.model)?;
-
+        if child.summary.parent_id != Some(parent.summary.id)
+            || child.summary.provider_id != provider.id
+            || child.summary.model != provider.model
+        {
+            return Err(provider.failure(format!(
+                "child agent has unexpected parent or model route: {:?}",
+                child.summary
+            )));
+        }
         let child_turn = self
-            .send_message(
-                child_id,
+            .send_and_wait(
+                provider,
+                &child,
                 "Child smoke turn. Reply with exactly: child-smoke-ok",
             )
             .await?;
-        let child_turn_id = required_string(&child_turn, "/turn_id", provider)?;
-        let child_detail = self
-            .wait_for_agent_completed(provider, child_id, child_turn_id)
-            .await?;
-        assert_assistant_messages(provider, &child_detail, 1)?;
-        Ok(())
+        assert_assistant_message(provider, &child_turn)
     }
 
     async fn create_agent(
         &self,
         provider: &SmokeProvider,
-        parent_id: Option<&str>,
+        parent_id: Option<AgentId>,
         name: &str,
-    ) -> Result<Value, SmokeError> {
-        self.post_json(
-            "/agents",
-            json!({
-                "name": format!("{name}-{}-{}", provider.id, provider.model),
-                "provider_id": provider.id,
-                "model": provider.model,
-                "parent_id": parent_id,
-                "system_prompt": "You are a deterministic mai-server smoke test agent. Be concise. When asked to use a tool, perform one harmless tool call before the final answer.",
-            }),
-        )
-        .await
+    ) -> Result<AgentDetail, SmokeError> {
+        let created: CreateAgentResponse = self
+            .post_json(
+                "/agents",
+                &json!({
+                    "name": format!("{name}-{}-{}", provider.id, provider.model),
+                    "account_id": provider.id,
+                    "model": provider.model,
+                    "parent_id": parent_id,
+                    "system_prompt": "You are a deterministic mai-server smoke test agent. Be concise. When asked to use a tool, perform one harmless tool call before the final answer.",
+                }),
+            )
+            .await?;
+        self.get_json(&format!("/agents/{}", created.agent.id))
+            .await
     }
 
-    async fn send_message(&self, agent_id: &str, message: &str) -> Result<Value, SmokeError> {
-        self.post_json(
-            &format!("/agents/{agent_id}/messages"),
-            json!({ "message": message }),
-        )
-        .await
-    }
-
-    async fn wait_for_agent_completed(
+    async fn send_and_wait(
         &self,
         provider: &SmokeProvider,
-        agent_id: &str,
-        turn_id: &str,
-    ) -> Result<Value, SmokeError> {
-        let started = Instant::now();
-        let mut last_detail = Value::Null;
-        while started.elapsed() < TURN_TIMEOUT {
-            last_detail = self.get_json(&format!("/agents/{agent_id}")).await?;
-            let current_turn = last_detail.get("current_turn").and_then(Value::as_str);
-            let status = last_detail.get("status").and_then(Value::as_str);
-            match status {
-                Some("completed") if current_turn.is_none() => return Ok(last_detail),
-                Some("failed") | Some("cancelled") | Some("deleted") => {
-                    return Err(self
-                        .agent_failure(provider, agent_id, turn_id, last_detail)
-                        .await);
-                }
-                Some(_) | None => sleep(POLL_INTERVAL).await,
+        agent: &AgentDetail,
+        message: &str,
+    ) -> Result<ThreadTurnHistory, SmokeError> {
+        let thread_id = &agent.thread.id;
+        let accepted: SendMessageResponse = self
+            .post_json(
+                &format!("/threads/{thread_id}/messages"),
+                &SendMessageRequest {
+                    message: message.to_owned(),
+                    skill_mentions: Vec::new(),
+                },
+            )
+            .await?;
+        let history = match self
+            .wait_for_input_turn(thread_id, &accepted.input_id)
+            .await
+        {
+            Ok(history) => history,
+            Err(SmokeError::Timeout(message)) => {
+                return Err(self
+                    .agent_failure(provider, agent.summary.id, None, message)
+                    .await);
             }
+            Err(error) => return Err(error),
+        };
+        if matches!(history.turn.state, TurnState::Completed(_)) {
+            return Ok(history);
         }
+        let turn = &history.turn;
         Err(self
-            .agent_failure(provider, agent_id, turn_id, last_detail)
+            .agent_failure(
+                provider,
+                agent.summary.id,
+                Some(&turn.id),
+                format!(
+                    "Thread {thread_id} Turn {} for input {} ended in {:?}",
+                    turn.id, accepted.input_id, turn.state
+                ),
+            )
             .await)
+    }
+
+    async fn wait_for_input_turn(
+        &self,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<ThreadTurnHistory, SmokeError> {
+        let path = format!("/threads/{thread_id}/turns");
+        tokio::time::timeout(TURN_TIMEOUT, async {
+            loop {
+                let mut cursor: Option<String> = None;
+                loop {
+                    let page: ThreadTurnPage = match &cursor {
+                        Some(cursor) => {
+                            self.get_json_with_query(&path, &[("cursor", cursor)])
+                                .await?
+                        }
+                        None => self.get_json(&path).await?,
+                    };
+                    if let Some(history) = page.turns.into_iter().find(|history| {
+                        let turn = &history.turn;
+                        turn.thread_id == thread_id
+                            && turn.input_id.as_deref() == Some(input_id)
+                            && turn.state.is_terminal()
+                    }) {
+                        return Ok(history);
+                    }
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            SmokeError::Timeout(format!(
+                "Thread {thread_id} did not publish a terminal Turn for input {input_id}"
+            ))
+        })?
     }
 
     async fn assert_successful_tool_trace(
         &self,
         provider: &SmokeProvider,
-        agent_id: &str,
+        agent_id: AgentId,
         turn_id: &str,
     ) -> Result<(), SmokeError> {
-        let traces = self
-            .get_json(&format!("/agents/{agent_id}/tool-calls?turn_id={turn_id}"))
-            .await?;
-        let calls = traces
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if calls.iter().any(|call| {
-            call.get("success").and_then(Value::as_bool) == Some(true)
-                && call
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| matches!(name, "list_files" | "read_file" | "search_files"))
+        let traces = self.tool_traces(agent_id, turn_id).await?;
+        if traces.tool_calls.iter().any(|call| {
+            call.turn_id.as_deref() == Some(turn_id)
+                && call.success
+                && matches!(
+                    call.tool_name.as_str(),
+                    "list_files" | "read_file" | "search_files"
+                )
         }) {
             return Ok(());
         }
-        Err(SmokeError::Provider {
-            provider_id: provider.id.clone(),
-            model: provider.model.clone(),
-            message: format!(
-                "turn {turn_id} completed without a successful harmless tool trace: {calls:?}"
-            ),
-        })
+        Err(provider.failure(format!(
+            "turn {turn_id} completed without a successful harmless tool trace: {:?}",
+            traces.tool_calls
+        )))
     }
 
     async fn agent_failure(
         &self,
         provider: &SmokeProvider,
-        agent_id: &str,
-        turn_id: &str,
-        detail: Value,
+        agent_id: AgentId,
+        turn_id: Option<&str>,
+        message: String,
     ) -> SmokeError {
-        let logs = self
-            .get_json(&format!(
-                "/agents/{agent_id}/logs?turn_id={turn_id}&limit=20"
-            ))
+        let mut log_query = vec![("limit", "20")];
+        if let Some(turn_id) = turn_id {
+            log_query.push(("turn_id", turn_id));
+        }
+        let logs: Value = self
+            .get_json_with_query(&format!("/agents/{agent_id}/logs"), &log_query)
             .await
             .unwrap_or_else(|err| json!({ "log_error": err.to_string() }));
-        let traces = self
-            .get_json(&format!("/agents/{agent_id}/tool-calls?turn_id={turn_id}"))
-            .await
-            .unwrap_or_else(|err| json!({ "trace_error": err.to_string() }));
-        SmokeError::Provider {
-            provider_id: provider.id.clone(),
-            model: provider.model.clone(),
-            message: format!(
-                "agent {agent_id} turn {turn_id} did not complete; detail={detail}; logs={logs}; traces={traces}"
-            ),
-        }
+        let traces = match turn_id {
+            Some(turn_id) => self
+                .tool_traces(agent_id, turn_id)
+                .await
+                .map(|traces| format!("{:?}", traces.tool_calls))
+                .unwrap_or_else(|err| err.to_string()),
+            None => String::new(),
+        };
+        provider.failure(format!(
+            "{message}; agent {agent_id}; logs={logs}; traces={traces}"
+        ))
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value, SmokeError> {
-        let response = self.client.get(self.url(path)).send().await?;
-        json_response(response).await
+    async fn tool_traces(
+        &self,
+        agent_id: AgentId,
+        turn_id: &str,
+    ) -> Result<ToolTraceListResponse, SmokeError> {
+        self.get_json_with_query(
+            &format!("/agents/{agent_id}/tool-calls"),
+            &[("turn_id", turn_id)],
+        )
+        .await
     }
 
-    async fn post_json(&self, path: &str, body: Value) -> Result<Value, SmokeError> {
-        let response = self.client.post(self.url(path)).json(&body).send().await?;
-        json_response(response).await
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, SmokeError> {
+        json_response(self.client.get(self.url(path)).send().await?).await
+    }
+
+    async fn get_json_with_query<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, SmokeError> {
+        let mut request = self.client.get(self.url(path)).build()?;
+        request
+            .url_mut()
+            .query_pairs_mut()
+            .extend_pairs(query.iter().copied());
+        json_response(self.client.execute(request).await?).await
+    }
+
+    async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, SmokeError> {
+        json_response(self.client.post(self.url(path)).json(body).send().await?).await
     }
 
     fn url(&self, path: &str) -> String {
@@ -327,7 +376,7 @@ async fn wait_for_health(
     )))
 }
 
-async fn json_response(response: reqwest::Response) -> Result<Value, SmokeError> {
+async fn json_response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, SmokeError> {
     let status = response.status();
     let text = response.text().await?;
     if status != StatusCode::OK {
@@ -363,58 +412,32 @@ fn available_port() -> Result<u16, SmokeError> {
     Ok(listener.local_addr()?.port())
 }
 
-fn assert_assistant_messages(
+fn assert_assistant_message(
     provider: &SmokeProvider,
-    detail: &Value,
-    minimum: usize,
+    history: &ThreadTurnHistory,
 ) -> Result<(), SmokeError> {
-    let count = detail
-        .get("messages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
-        .count();
-    if count >= minimum {
+    if history.items.iter().any(|item| {
+        item.turn_id == history.turn.id
+            && item.text().is_some_and(|text| {
+                text.channel() == ThreadTextChannel::Final && !text.text().trim().is_empty()
+            })
+    }) {
         return Ok(());
     }
-    Err(SmokeError::Provider {
-        provider_id: provider.id.clone(),
-        model: provider.model.clone(),
-        message: format!("expected at least {minimum} assistant messages, found {count}: {detail}"),
-    })
+    Err(provider.failure(format!(
+        "Turn {} has no final assistant text: {history:?}",
+        history.turn.id
+    )))
 }
 
-fn assert_json_string(
-    provider: &SmokeProvider,
-    value: &Value,
-    key: &str,
-    expected: &str,
-) -> Result<(), SmokeError> {
-    let actual = value.get(key).and_then(Value::as_str);
-    if actual == Some(expected) {
-        return Ok(());
+impl SmokeProvider {
+    fn failure(&self, message: String) -> SmokeError {
+        SmokeError::Provider {
+            provider_id: self.id.clone(),
+            model: self.model.clone(),
+            message,
+        }
     }
-    Err(SmokeError::Provider {
-        provider_id: provider.id.clone(),
-        model: provider.model.clone(),
-        message: format!("expected {key}={expected:?}, got {actual:?}: {value}"),
-    })
-}
-
-fn required_string<'a>(
-    value: &'a Value,
-    pointer: &str,
-    provider: &SmokeProvider,
-) -> Result<&'a str, SmokeError> {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .ok_or_else(|| SmokeError::Provider {
-            provider_id: provider.id.clone(),
-            model: provider.model.clone(),
-            message: format!("missing string at {pointer}: {value}"),
-        })
 }
 
 #[derive(Debug)]

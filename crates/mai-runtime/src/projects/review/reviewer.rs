@@ -95,14 +95,10 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
     fn start_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: TurnId,
         message: String,
         skill_mentions: Vec<String>,
     ) -> impl Future<Output = Result<TurnId>> + Send;
-
-    fn last_turn_response(
-        &self,
-        agent_id: AgentId,
-    ) -> impl Future<Output = Result<Option<String>>> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -189,8 +185,8 @@ async fn prepare_project_reviewer_inner(
         .create_agent_with_container_source(
             CreateAgentRequest {
                 name: Some(format!("{} Auto Reviewer", project_summary.name)),
-                provider_id: Some(model.provider.to_string()),
-                model: Some(model.model),
+                provider_id: Some(model.account_id.to_string()),
+                model: Some(model.model_id),
                 reasoning_effort: model.effort.map(|effort| effort.as_str().to_string()),
                 docker_image: Some(docker_image),
                 parent_id: Some(project_summary.maintainer_agent_id),
@@ -257,7 +253,10 @@ fn project_reviewer_is_tombstone(reviewer: &AgentSummary) -> bool {
     reviewer.resource.state == AgentResourceState::Deleted
         || reviewer.runtime.as_ref().is_some_and(|snapshot| {
             snapshot.thread.archived
-                || matches!(snapshot.thread.status, pl_protocol::ThreadStatus::Closed)
+                || matches!(
+                    snapshot.thread.status,
+                    pl_studio_runtime::ThreadStatus::Closed
+                )
         })
 }
 
@@ -374,22 +373,15 @@ pub(crate) async fn start_reviewer_turn(
     ops: &impl ProjectReviewerAgentOps,
     reviewer_id: AgentId,
     message: String,
+    input_id: TurnId,
 ) -> Result<TurnId> {
     ops.start_agent_turn(
         reviewer_id,
+        input_id,
         message,
         vec![REVIEWER_SKILL_MENTION.to_string()],
     )
     .await
-}
-
-pub(crate) async fn last_turn_response(
-    ops: &impl ProjectReviewerAgentOps,
-    reviewer_id: AgentId,
-) -> Result<String> {
-    ops.last_turn_response(reviewer_id).await?.ok_or_else(|| {
-        RuntimeError::InvalidInput("reviewer did not return a final response".to_string())
-    })
 }
 
 fn project_reviewer_initial_message_from_summary(
@@ -498,8 +490,8 @@ mod tests {
 
         async fn reviewer_model(&self) -> Result<AgentModelPreference> {
             Ok(AgentModelPreference {
-                provider: pl_model::config::ProviderId::new("provider").unwrap(),
-                model: "model".to_string(),
+                account_id: pl_model::config::AccountId::new("provider").unwrap(),
+                model_id: "model".to_string(),
                 effort: None,
             })
         }
@@ -641,17 +633,11 @@ mod tests {
         async fn start_agent_turn(
             &self,
             _agent_id: mai_protocol::AgentId,
+            _input_id: mai_protocol::TurnId,
             _message: String,
             _skill_mentions: Vec<String>,
         ) -> Result<mai_protocol::TurnId> {
             Err(RuntimeError::InvalidInput("unused".to_string()))
-        }
-
-        async fn last_turn_response(
-            &self,
-            _agent_id: mai_protocol::AgentId,
-        ) -> Result<Option<String>> {
-            Ok(None)
         }
     }
 
@@ -725,7 +711,7 @@ mod tests {
         let mut ops = fake_reviewer_ops(PreparationFailure::Create);
         ops.reviewer_system_prompt = Some("stale reviewer".to_string());
         ops.reviewer.resource.state = AgentResourceState::Deleted;
-        let mut runtime = pl_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
+        let mut runtime = mai_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
         runtime.thread.archived = true;
         ops.reviewer.runtime = Some(runtime);
 

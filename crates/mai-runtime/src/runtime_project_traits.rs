@@ -129,8 +129,8 @@ impl projects::service::ProjectCreateOps for Arc<AgentRuntime> {
             self.as_ref(),
             CreateAgentRequest {
                 name: Some(request.name),
-                provider_id: Some(request.model.provider.to_string()),
-                model: Some(request.model.model),
+                provider_id: Some(request.model.account_id.to_string()),
+                model: Some(request.model.model_id),
                 reasoning_effort: request
                     .model
                     .effort
@@ -166,6 +166,7 @@ impl projects::service::ProjectCreateOps for Arc<AgentRuntime> {
         if !bindings.is_empty() {
             self.references
                 .replace(
+                    self.as_ref(),
                     project_id,
                     ReplaceProjectReferencesRequest {
                         expected_revision: 0,

@@ -20,7 +20,7 @@ const DELETE_FENCE_SAMPLE_LIMIT: usize = 8;
 /// 按精确容器 ID 删除容器与 MCP sidecar、回收该 Agent 自己的工作区，最后才删除产品记录。
 /// 任何一步失败都必须向上传播，保留可重试状态；实现不得吞掉容器或卷的失败。
 pub(crate) trait AgentDeleteOps: AgentPurgeOps {
-    /// 该 Agent 的准入记录：删除在它的 `lifecycle` 锁内串行化，并由它的 gate 阻止新 Turn。
+    /// 该 Agent 的退役和环境切换序列。
     fn agent_admission(&self, agent_id: AgentId) -> Arc<AgentAdmission>;
 
     /// 关闭 canonical Thread；失败时必须保留原 owner，让调用方能用同一 id 重试。
@@ -86,18 +86,14 @@ pub(crate) async fn rollback_unregistered_agent(
     agent_id: AgentId,
 ) -> Result<()> {
     let admission = ops.agent_admission(agent_id);
-    let _admission_hold = admission.gate.close();
+    let _retirement = admission.retire();
     let _lifecycle = admission.lifecycle.lock().await;
     release_agent_resources_and_records(ops, agent_id).await
 }
 
-/// 删除单个节点的完整跃迁；两个 guard 都在本函数返回时释放。
-///
-/// 先关 gate 再取生命周期锁：新的 Turn 立刻被挡在门外，而在飞的 apply 会在锁上排队，
-/// 删除等它结束之后才开始动资源。
+/// 删除已被退役标记的节点。等待产品环境串行锁后关闭原生 owner。
 async fn delete_agent_node(ops: &impl AgentDeleteOps, agent_id: AgentId) -> Result<()> {
     let admission = ops.agent_admission(agent_id);
-    let _admission_hold = admission.gate.close();
     let _lifecycle = admission.lifecycle.lock().await;
     ops.close_canonical_agent(agent_id).await?;
     release_agent_resources_and_records(ops, agent_id).await

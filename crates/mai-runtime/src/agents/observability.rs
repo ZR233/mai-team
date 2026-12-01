@@ -1,10 +1,9 @@
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use mai_protocol::{
-    AgentId, AgentLogEntry, AgentLogsResponse, ToolOutputArtifactInfo, ToolTraceDetail,
-    ToolTraceListResponse, ToolTraceSummary,
+    AgentId, AgentLogEntry, AgentLogsResponse, ToolTraceDetail, ToolTraceListResponse,
+    ToolTraceSummary,
 };
 use mai_store::{AgentLogFilter, ToolTraceFilter};
 
@@ -33,14 +32,6 @@ pub(crate) trait AgentObservabilityOps: Send + Sync {
         agent_id: AgentId,
         filter: ToolTraceFilter,
     ) -> impl Future<Output = Result<Vec<ToolTraceSummary>>> + Send;
-
-    fn tool_output_artifact_file_path(
-        &self,
-        agent_id: AgentId,
-        call_id: &str,
-        artifact_id: &str,
-        name: &str,
-    ) -> PathBuf;
 }
 
 pub(crate) async fn tool_trace(
@@ -51,32 +42,6 @@ pub(crate) async fn tool_trace(
     ops.load_tool_trace(agent_id, call_id.clone())
         .await?
         .ok_or(RuntimeError::ToolTraceNotFound { agent_id, call_id })
-}
-
-pub(crate) async fn tool_output_artifact(
-    ops: &impl AgentObservabilityOps,
-    agent_id: AgentId,
-    call_id: String,
-    artifact_id: String,
-) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
-    let trace = tool_trace(ops, agent_id, call_id.clone()).await?;
-    let artifact = trace
-        .output_artifacts
-        .into_iter()
-        .find(|artifact| artifact.id == artifact_id && artifact.call_id == call_id)
-        .ok_or_else(|| RuntimeError::InvalidInput("tool output artifact not found".to_string()))?;
-    let path = ops.tool_output_artifact_file_path(
-        artifact.agent_id,
-        &artifact.call_id,
-        &artifact.id,
-        &artifact.name,
-    );
-    if !tokio::fs::try_exists(&path).await? {
-        return Err(RuntimeError::InvalidInput(
-            "tool output artifact has expired".to_string(),
-        ));
-    }
-    Ok((artifact, path))
 }
 
 pub(crate) async fn agent_logs(

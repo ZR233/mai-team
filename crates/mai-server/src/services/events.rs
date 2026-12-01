@@ -54,7 +54,7 @@ fn thread_sse_update(update: ThreadSubscriptionUpdate) -> Event {
     };
     let revision = match &update {
         ThreadSubscriptionUpdate::Snapshot { .. } => None,
-        ThreadSubscriptionUpdate::Notification { notification } => Some(notification.revision),
+        ThreadSubscriptionUpdate::Notification { notification } => Some(notification.event_seq),
     };
     let event = Event::default().event(event_name);
     let event = match revision {

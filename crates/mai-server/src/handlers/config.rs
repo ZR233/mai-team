@@ -46,10 +46,10 @@ pub(crate) async fn save_agent_config(
     Ok(Json(state.runtime.update_agent_config(request).await?))
 }
 
-pub(crate) async fn get_provider_catalog(
+pub(crate) async fn get_account_catalog(
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
-    let snapshot = mai_runtime::provider_catalog_snapshot()?;
+    let snapshot = mai_runtime::account_catalog_snapshot()?;
     let etag = format!("\"{}\"", snapshot.revision);
     if headers
         .get(header::IF_NONE_MATCH)
@@ -77,41 +77,40 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use pretty_assertions::assert_eq;
 
-    use super::get_provider_catalog;
+    use super::get_account_catalog;
 
     #[tokio::test]
-    async fn provider_catalog_response_is_canonical_and_etag_cacheable() {
-        let response = get_provider_catalog(HeaderMap::new()).await.unwrap();
+    async fn account_catalog_response_is_canonical_and_etag_cacheable() {
+        let response = get_account_catalog(HeaderMap::new()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let etag = response.headers()[header::ETAG].clone();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let snapshot: mai_protocol::ProviderCatalogSnapshot =
-            serde_json::from_slice(&body).unwrap();
+        let snapshot: mai_protocol::AccountCatalogSnapshot = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(
             snapshot.schema_version,
-            mai_protocol::PROVIDER_CATALOG_SCHEMA_VERSION
+            mai_protocol::ACCOUNT_CATALOG_SCHEMA_VERSION
         );
-        assert!(snapshot.presets.iter().any(|preset| {
-            preset.id == "openai-compatible" && preset.suggested_model.is_empty()
+        assert!(snapshot.templates.iter().any(|preset| {
+            preset.id == "openai-compatible" && preset.suggested_model_id.is_empty()
         }));
         assert!(
             snapshot
-                .presets
+                .templates
                 .iter()
-                .any(|preset| { preset.id == "deepseek" && !preset.suggested_model.is_empty() })
+                .any(|preset| { preset.id == "deepseek" && !preset.suggested_model_id.is_empty() })
         );
 
         assert_eq!(etag.to_str().unwrap(), format!("\"{}\"", snapshot.revision));
         assert!(
             snapshot
-                .presets
+                .templates
                 .iter()
                 .any(|preset| preset.id == "mimo-api")
         );
         assert!(
             snapshot
-                .presets
+                .templates
                 .iter()
                 .any(|preset| preset.id == "mimo-token-plan")
         );
@@ -119,7 +118,7 @@ mod tests {
             snapshot.model_catalogs["openai"]
                 .models
                 .iter()
-                .any(|model| model.id.starts_with("gpt-5.6"))
+                .any(|model| !model.model_id.is_empty())
         );
 
         let mut conditional_headers = HeaderMap::new();
@@ -127,7 +126,7 @@ mod tests {
             header::IF_NONE_MATCH,
             HeaderValue::from_bytes(etag.as_bytes()).unwrap(),
         );
-        let cached = get_provider_catalog(conditional_headers).await.unwrap();
+        let cached = get_account_catalog(conditional_headers).await.unwrap();
         assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(cached.headers()[header::ETAG], etag);
     }

@@ -1,191 +1,185 @@
-//! 用 PL 的完整耐久 effect 区分已执行 Turn 与只受理、从未启动的输入。
+//! Review Run 的终态来自 PL History 的轮次及输入事实。
 
-use super::runs::{ReviewRunSnapshot, runtime_usage_snapshot};
-use crate::{Result, thread_projection::project_turn_history_from_effects};
 use mai_protocol::{AgentId, ProjectReviewHistoryStatus};
-use pl_core::{
-    persistence::{SqliteSessionStore, ThreadEffectQuery},
-    thread::{
-        ThreadEffectBatch,
-        input::{InputChange, InputDelivery, InputState},
-    },
+use pl_studio_runtime::history::{
+    HistoryBusinessRowHead, HistoryDemand, HistoryEventKind, HistoryEventsQuery, HistoryReader,
+    HistorySource, HistoryTurnState,
 };
 
-pub(crate) async fn snapshot(
-    store: &SqliteSessionStore,
-    agent: AgentId,
-    input: Option<&str>,
-) -> Result<ReviewRunSnapshot> {
-    let id = agent.to_string();
-    let mut effects = Vec::new();
-    let mut before_sequence = None;
-    loop {
-        let page = store
-            .query_thread_effects(
-                &id,
-                ThreadEffectQuery {
-                    before_sequence,
-                    limit: 200,
-                },
-            )
-            .await?;
-        let reached_input = input.is_some_and(|id| page.effects.iter().any(|effect| effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))));
-        effects.extend(page.effects);
-        // 输入受理之前不可能执行它；覆盖到受理 effect 已经包含该输入的全部事实。
-        if reached_input {
-            break;
-        }
-        match page.next_before_sequence {
-            Some(next) => before_sequence = Some(next),
-            None => break,
-        }
-    }
-    let history = project_turn_history_from_effects(&id, &effects)
-        .map_err(|error| crate::RuntimeError::InvalidInput(error.to_string()))?
-        .into_iter()
-        .find(|history| input.is_none_or(|id| history.turn.input_id.as_deref() == Some(id)));
-    let history_status = if input.is_some_and(|id| accepted_without_turn(&effects, id)) {
-        ProjectReviewHistoryStatus::NotStarted
-    } else {
-        ProjectReviewHistoryStatus::Available
-    };
-    let usage = store
-        .read_thread_checkpoint(&id)
-        .await?
-        .map(|checkpoint| {
-            runtime_usage_snapshot(
-                &checkpoint.state.usage_summary,
-                mai_protocol::now().timestamp(),
-            )
-        })
-        .unwrap_or_default();
-    Ok(ReviewRunSnapshot {
-        usage,
-        history,
-        history_status,
-    })
+use super::runs::ReviewRunSnapshot;
+use crate::{Result, RuntimeError, thread_projection::read_turn};
+
+/// 同一 Review 输入只允许一次正文修复；冷恢复可由原输入准确查回修复输入。
+pub(crate) fn repair_input_id(original: &str) -> String {
+    const NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x6d616900_00000000_00000000_00000002);
+    uuid::Uuid::new_v5(&NAMESPACE, original.as_bytes()).to_string()
 }
 
-fn accepted_without_turn(effects: &[ThreadEffectBatch], input: &str) -> bool {
-    let mut accepted = false;
-    for effect in effects {
-        if effect
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.input_id.as_deref() == Some(input))
-        {
-            return false;
-        }
-        for change in effect.inputs.iter() {
-            match change {
-                InputChange::Accepted(record) if record.input.id == input => {
-                    if record.delivery != InputDelivery::NextTurn
-                        || matches!(record.state, InputState::Consumed { .. })
-                    {
-                        return false;
-                    }
-                    accepted = true;
+pub(crate) async fn snapshot(
+    reader: &HistoryReader,
+    agent: AgentId,
+    input_id: &str,
+) -> Result<ReviewRunSnapshot> {
+    let cut = reader.capture().await?;
+    let thread_id = agent.to_string();
+    let mut cursor = None;
+    loop {
+        let page = reader
+            .turns_page(Some(cut.clone()), cursor, HistoryDemand::default())
+            .await?;
+        for entry in page.entries {
+            let HistoryBusinessRowHead::Turn(head) = entry.head else {
+                return Err(RuntimeError::InvalidInput(
+                    "PL history returned a non-turn row".into(),
+                ));
+            };
+            if head.input_id.as_deref() != Some(input_id) {
+                continue;
+            }
+            match head.state {
+                HistoryTurnState::Completed
+                | HistoryTurnState::Cancelled
+                | HistoryTurnState::Failed
+                | HistoryTurnState::BudgetLimited => {
+                    return Ok(ReviewRunSnapshot {
+                        input_accepted: true,
+                        history: Some(
+                            read_turn(reader, &thread_id, &head, &cut)
+                                .await
+                                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?,
+                        ),
+                        ..Default::default()
+                    });
                 }
-                InputChange::Transition {
-                    id,
-                    state: InputState::Consumed { .. },
-                    ..
-                } if id == input => return false,
-                InputChange::Accepted(_) | InputChange::Transition { .. } => {}
+                HistoryTurnState::Queued | HistoryTurnState::Running => {
+                    return Ok(ReviewRunSnapshot {
+                        input_accepted: true,
+                        ..Default::default()
+                    });
+                }
+                HistoryTurnState::Unknown => {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "unknown PL state for review turn `{}`",
+                        head.turn_id
+                    )));
+                }
+            }
+        }
+        let Some(next) = page.next else { break };
+        cursor = Some(next);
+    }
+    // 受理、消费和丢弃共用原始输入来源。只有已经丢弃且没有轮次的输入可归档为未启动。
+    let legacy = reader
+        .legacy_input_head(input_id, Some(cut.clone()))
+        .await?;
+    let mut accepted = false;
+    let mut discarded = false;
+    if let Some(legacy) = legacy {
+        use pl_core::thread::input::InputState;
+        accepted = true;
+        match legacy.state {
+            InputState::Pending => {}
+            InputState::Discarded => discarded = true,
+            InputState::Consumed { .. } => {
+                return Ok(ReviewRunSnapshot {
+                    input_accepted: true,
+                    ..Default::default()
+                });
             }
         }
     }
-    accepted
+    let mut cursor = None;
+    loop {
+        let page = reader
+            .events_page(
+                HistoryEventsQuery::Source {
+                    source: HistorySource::Input {
+                        input_id: input_id.to_owned(),
+                    },
+                },
+                Some(cut.clone()),
+                cursor,
+                HistoryDemand::default(),
+            )
+            .await?;
+        for event in page.entries {
+            if event.kind == HistoryEventKind::InputAccepted {
+                accepted = true;
+            } else if event.kind == HistoryEventKind::InputDiscarded {
+                discarded = true;
+            } else if event.kind == HistoryEventKind::InputConsumed {
+                return Ok(ReviewRunSnapshot {
+                    input_accepted: true,
+                    ..Default::default()
+                });
+            }
+        }
+        let Some(next) = page.next else { break };
+        cursor = Some(next);
+    }
+    Ok(ReviewRunSnapshot {
+        input_accepted: accepted,
+        history_status: if accepted && discarded {
+            ProjectReviewHistoryStatus::NotStarted
+        } else {
+            ProjectReviewHistoryStatus::Available
+        },
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pl_core::{
-        context::OpaquePayload,
-        persistence::SqliteSessionOptions,
-        thread::{
-            TurnRecord, TurnState,
-            input::{InputRecord, ThreadInput},
-        },
+    use pl_studio_runtime::{
+        NativeSessionHost, NativeSessionOptions, NativeSessionStart, native_text_input,
     };
     use pretty_assertions::assert_eq;
-    use std::sync::Arc;
 
     #[tokio::test]
-    async fn native_history_distinguishes_queued_input_from_missing_or_started_turn() {
-        let temp = tempfile::tempdir().unwrap();
-        let id = AgentId::new_v4();
-        let store = SqliteSessionStore::open(SqliteSessionOptions {
-            path: temp.path().join("history.sqlite"),
-        })
-        .await
-        .unwrap();
-        let input = InputRecord {
-            accepted_sequence: 1,
-            delivery: InputDelivery::NextTurn,
-            input: ThreadInput {
-                id: "queued".into(),
-                payload: OpaquePayload::text("request"),
-                context: vec![],
-            },
-            ordinal: 1,
-            revision: 1,
-            state: InputState::Pending,
-        };
-        let effect = ThreadEffectBatch {
-            thread_id: id.to_string(),
-            sequence: 1,
-            inputs: Arc::from([InputChange::Accepted(input)]),
-            ..Default::default()
-        };
-        store
-            .register_resource(
-                &id.to_string(),
-                "thread-commit.00000000000000000001",
-                effect.encode().unwrap(),
-            )
+    async fn only_the_durably_discarded_review_input_can_archive_without_a_turn() {
+        let data = tempfile::tempdir().unwrap();
+        let host = NativeSessionHost::open(&data.path().join("ledger"))
+            .await
             .unwrap();
-        store.flush().await.unwrap();
-        assert_eq!(
-            snapshot(&store, id, Some("queued"))
-                .await
-                .unwrap()
-                .history_status,
-            ProjectReviewHistoryStatus::NotStarted
-        );
-        assert_eq!(
-            snapshot(&store, id, Some("missing"))
-                .await
-                .unwrap()
-                .history_status,
-            ProjectReviewHistoryStatus::Available
-        );
-        let effect = ThreadEffectBatch {
-            thread_id: id.to_string(),
-            sequence: 2,
-            turn: Some(TurnRecord {
-                turn_id: "input:queued:1".into(),
-                input_id: Some("queued".into()),
-                state: TurnState::Running,
-                model_steps: 0,
-                elapsed_ms: None,
-            }),
-            ..Default::default()
-        };
-        store
-            .register_resource(
-                &id.to_string(),
-                "thread-commit.00000000000000000002",
-                effect.encode().unwrap(),
-            )
+        let agent = AgentId::new_v4();
+        let session = host
+            .open_session(NativeSessionOptions {
+                thread_id: agent.to_string(),
+                root_thread_id: agent.to_string(),
+                directory: data.path().join("reviewer"),
+                start: NativeSessionStart::Fresh,
+                resources: None,
+            })
+            .await
             .unwrap();
-        store.flush().await.unwrap();
-        let started = snapshot(&store, id, Some("queued")).await.unwrap();
+        for id in ["discarded", "pending"] {
+            session
+                .thread()
+                .submit_input(native_text_input(id.into(), id.into()).unwrap(), None)
+                .await
+                .unwrap();
+        }
+        crate::runtime_input_cancel::cancel(session.thread(), "discarded")
+            .await
+            .unwrap();
+        session.flush_history().await.unwrap();
+        let reader = session.history();
+        let mut outcomes = Vec::new();
+        for id in ["discarded", "pending", "missing"] {
+            let facts = snapshot(&reader, agent, id).await.unwrap();
+            assert!(facts.history.is_none());
+            outcomes.push(facts.history_status);
+        }
         assert_eq!(
-            (started.history_status, started.history),
-            (ProjectReviewHistoryStatus::Available, None)
+            outcomes,
+            [
+                ProjectReviewHistoryStatus::NotStarted,
+                ProjectReviewHistoryStatus::Available,
+                ProjectReviewHistoryStatus::Available,
+            ]
         );
-        store.shutdown().await.unwrap();
+        session.close().await.unwrap();
+        host.close().await.unwrap();
     }
 }

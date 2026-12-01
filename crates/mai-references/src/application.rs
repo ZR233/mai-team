@@ -26,6 +26,12 @@ impl ReferenceApplications {
         let operation = &receipt.operation;
         let admission = self.admissions.agent(operation.agent_id);
         let _lifecycle = admission.lifecycle.lock().await;
+        if admission.is_retired() {
+            return Err(ReferenceError::new(
+                ReferenceErrorCode::EnvironmentSuperseded,
+                "Agent 正在退役，执行环境应用暂缓",
+            ));
+        }
         admission.block(operation.target_revision);
         let shutdown = self.shutdown_token();
         let result = tokio::select! {
@@ -58,7 +64,10 @@ impl ReferenceApplications {
             .into_iter()
             .flatten()
             {
-                if let Err(stop) = self.docker.stop_container(id).await {
+                if let Err(stop) = self
+                    .stop_owned_container(receipt.operation.agent_id, id)
+                    .await
+                {
                     tracing::error!(container_id = %id, %stop, "应用失败后停止容器失败，保持准入关闭");
                 }
             }
@@ -85,6 +94,9 @@ impl ReferenceApplications {
         let agent_id = receipt.operation.agent_id;
         let operation_id = receipt.operation.id;
         let admission = self.admissions.agent(agent_id);
+        if let Some(thread) = host.resident_thread_handle(agent_id) {
+            admission.hold_thread(&thread).await?;
+        }
         let current = self
             .store
             .project_reference_configuration(receipt.operation.project_id)
@@ -121,10 +133,14 @@ impl ReferenceApplications {
             && receipt.operation.phase == ReferenceApplyPhase::WaitingIdle
         {
             let facts = self
-                .docker
-                .inspect_container_environment(&binding.container_id)
-                .await
-                .map_err(docker_error)?;
+                .inspect_owned_container(agent_id, &binding.container_id)
+                .await?
+                .ok_or_else(|| {
+                    ReferenceError::new(
+                        ReferenceErrorCode::EnvironmentRecoveryUnavailable,
+                        "已绑定的环境容器缺失",
+                    )
+                })?;
             let plan = plan_from_environment(
                 agent_id,
                 facts.generation.map(|_| binding.generation),
@@ -197,9 +213,7 @@ impl ReferenceApplications {
                 }
                 self.retire_previous_operations(receipt, &binding.container_id)
                     .await?;
-                self.phase(receipt, ReferenceApplyPhase::Succeeded).await?;
-                admission.published(current.revision);
-                return Ok(());
+                return self.finish_application(host, receipt).await;
             }
             // 配置指纹相同并不代表实际环境匹配。漂移仍走完整换代，不能永久卡在同修订。
         }
@@ -217,7 +231,9 @@ impl ReferenceApplications {
                     receipt.operation.policy = latest.operation.policy;
                 }
                 if receipt.operation.policy == ReferenceApplyPolicy::StopAndApply
-                    || admission.gate.admitted_turns() == 0
+                    || host
+                        .resident_thread_handle(agent_id)
+                        .is_none_or(|thread| thread.snapshot().execution.is_none())
                 {
                     break;
                 }
@@ -234,6 +250,11 @@ impl ReferenceApplications {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+        if receipt.operation.policy == ReferenceApplyPolicy::StopAndApply
+            && let Some(thread) = host.resident_thread_handle(agent_id)
+        {
+            admission.stop_thread(&thread).await?;
         }
         let _capacity = self.concurrency.acquire().await.map_err(|error| {
             ReferenceError::new(ReferenceErrorCode::EnvironmentApplyFailed, "应用调度已关闭")
@@ -268,17 +289,24 @@ impl ReferenceApplications {
                 .with_cause(error)
             })?,
             None => self
-                .docker
-                .inspect_container_environment(&old_id)
-                .await
-                .map_err(|error| match error {
-                    mai_docker::DockerError::UnknownContainer(id) => ReferenceError::new(
+                .inspect_owned_container(agent_id, &old_id)
+                .await?
+                .ok_or_else(|| {
+                    ReferenceError::new(
                         ReferenceErrorCode::EnvironmentRecoveryUnavailable,
-                        format!("旧容器 {id} 缺失且操作没有已保存的卷身份；需要恢复成套备份，拒绝退回基础镜像"),
-                    ),
-                    error => docker_error(error),
+                        format!("旧容器 {old_id} 缺失且操作没有已保存的卷身份；需要恢复成套备份，拒绝退回基础镜像"),
+                    )
                 })?,
         };
+        if facts.id != old_id
+            || facts.sidecar
+            || facts.agent_id.as_deref() != Some(agent_id.to_string().as_str())
+        {
+            return Err(ReferenceError::new(
+                ReferenceErrorCode::EnvironmentSuperseded,
+                "旧环境卷收据不属于正在换代的 Agent 容器",
+            ));
+        }
         receipt.old_mounts = Some(serde_json::to_value(&facts).map_err(|error| {
             ReferenceError::new(ReferenceErrorCode::InternalError, "无法保存实际卷身份")
                 .with_cause(error)
@@ -292,12 +320,19 @@ impl ReferenceApplications {
             .await
             .map_err(docker_error)?;
         let image = match saved_image {
-            Some(saved) => saved.image_id,
+            Some(saved)
+                if saved.agent_id == agent_id.to_string() && saved.container_id == old_id =>
+            {
+                saved.image_id
+            }
+            Some(_) => {
+                return Err(ReferenceError::new(
+                    ReferenceErrorCode::EnvironmentSuperseded,
+                    "环境镜像收据不属于正在换代的 Agent 容器",
+                ));
+            }
             None => {
-                self.docker
-                    .stop_container(&old_id)
-                    .await
-                    .map_err(docker_error)?;
+                self.stop_owned_container(agent_id, &old_id).await?;
                 self.docker
                     .commit_stopped_environment(
                         &EnvironmentSnapshotRequest::new(
@@ -362,7 +397,7 @@ impl ReferenceApplications {
             updated_at: Utc::now(),
         };
         self.phase(receipt, ReferenceApplyPhase::Rebinding).await?;
-        // 此租约仅供被 gate 阻挡的资源装配使用；发布 fence 失败会撤销并停止候选。
+        // 此租约仅供原生保持下的资源装配使用；发布 fence 失败会撤销并停止候选。
         self.leases
             .publish(AgentEnvironmentLease::new(
                 agent_id,
@@ -395,18 +430,63 @@ impl ReferenceApplications {
         host.activate(binding.clone()).await?;
         self.phase(receipt, ReferenceApplyPhase::CleanupPending)
             .await?;
-        self.docker
-            .remove_containers_exact(
-                &[old_id],
-                std::slice::from_ref(&binding.container_id),
-                ContainerRemovalPolicy::TolerateMissing,
-            )
-            .await
-            .map_err(docker_error)?;
+        if self
+            .inspect_owned_container(agent_id, &old_id)
+            .await?
+            .is_some()
+        {
+            self.docker
+                .remove_containers_exact(
+                    &[old_id],
+                    std::slice::from_ref(&binding.container_id),
+                    ContainerRemovalPolicy::TolerateMissing,
+                )
+                .await
+                .map_err(docker_error)?;
+        }
         self.retire_previous_operations(receipt, &binding.container_id)
             .await?;
+        self.finish_application(host, receipt).await
+    }
+
+    async fn finish_application(
+        &self,
+        host: &impl ReferenceEnvironmentHost,
+        receipt: &mut PersistedReferenceOperation,
+    ) -> Result<()> {
+        let agent_id = receipt.operation.agent_id;
+        let target = receipt.operation.target_revision;
+        let project_lock = self.project_lock(receipt.operation.project_id);
+        let _publication = project_lock.lock().await;
+        let shutdown = self.shutdown_token();
+        if shutdown.is_cancelled() {
+            return Err(ReferenceError::new(
+                ReferenceErrorCode::EnvironmentBusy,
+                "服务关闭，保留环境发布收据及执行保持",
+            ));
+        }
+        let current = self
+            .store
+            .project_reference_configuration(receipt.operation.project_id)
+            .await
+            .map_err(storage_error)?;
+        let admission = self.admissions.agent(agent_id);
+        if current.revision > target {
+            admission.block(current.revision);
+        }
         self.phase(receipt, ReferenceApplyPhase::Succeeded).await?;
-        admission.published(snapshot.configuration_revision);
+        if !shutdown.is_cancelled()
+            && current.revision == target
+            && !admission.is_retired()
+            && admission
+                .pending_revision()
+                .is_some_and(|revision| revision <= target)
+        {
+            if let Some(thread) = host.resident_thread_handle(agent_id) {
+                admission.release_thread(&thread).await?;
+            }
+            admission.published(target);
+        }
         Ok(())
     }
 
@@ -431,7 +511,12 @@ impl ReferenceApplications {
             .with_cause(error)
         })??;
         self.leases.remove(receipt.operation.agent_id).await?;
-        if let Some(id) = &receipt.operation.candidate_container_id {
+        if let Some(id) = &receipt.operation.candidate_container_id
+            && self
+                .inspect_owned_container(receipt.operation.agent_id, id)
+                .await?
+                .is_some()
+        {
             self.docker.stop_container(id).await.map_err(docker_error)?;
             let published = self
                 .store

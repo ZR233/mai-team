@@ -25,10 +25,8 @@ pub(crate) use create::{
 };
 pub(crate) use delete::{AgentDeleteOps, delete_agent, rollback_unregistered_agent};
 pub(crate) use files::{AgentFileOps, download_file_tar, upload_file};
-pub(crate) use model::normalize_reasoning_effort;
-pub(crate) use observability::{
-    AgentObservabilityOps, agent_logs, tool_output_artifact, tool_trace, tool_traces,
-};
+pub(crate) use model::resolved_agent_model;
+pub(crate) use observability::{AgentObservabilityOps, agent_logs, tool_trace, tool_traces};
 pub(crate) use purge::{AgentPurgeOps, descendant_delete_order, purge_agent_records};
 pub(crate) use recovery::{
     AgentResourceRecoveryOps, AgentResourceRecoveryRequest, PreparedAgentWorkspace,
@@ -292,7 +290,6 @@ mod tests {
             mcp: RwLock::new(None),
             active_mcp_servers: RwLock::new(Vec::new()),
             review_context: RwLock::new(None),
-            skill_catalog: RwLock::new(None),
             system_prompt: None,
         })
     }

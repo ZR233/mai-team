@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::MaiSkillsConfig;
 use crate::{Result, RuntimeError};
 
-/// mai 产品层声明 Skill 来源，PL 负责发现、校验、冻结、加载与资源读取。
+/// Mai 声明 Skill 来源和禁用策略；PL 冻结授权来源，在调用时发现、校验与加载。
 #[derive(Debug, Clone)]
 pub struct SkillCatalogService {
     workspace_root: PathBuf,
@@ -66,7 +66,7 @@ impl SkillCatalogService {
         }
     }
 
-    /// 发现执行期唯一冻结目录。被禁用名称不会进入该目录。
+    /// 首次发现用于页面投影和容器物化；工具持有 discovery_sources，后续调用重新发现。
     pub async fn discover(
         &self,
         request: &SkillsConfigRequest,
@@ -156,7 +156,7 @@ impl SkillCatalogService {
             disabled,
             ..Default::default()
         };
-        registry
+        let catalog = registry
             .discover(SkillProviderRequest {
                 workspace_root: self.workspace_root.clone(),
                 config,
@@ -164,8 +164,14 @@ impl SkillCatalogService {
                 cancellation,
             })
             .await
-            .map(Arc::new)
-            .map_err(RuntimeError::Model)
+            .map_err(RuntimeError::Model)?;
+        if !catalog.snapshot().complete {
+            return Err(RuntimeError::InvalidInput(format!(
+                "Skill directory discovery is incomplete: {}",
+                catalog.snapshot().warnings.join("; "),
+            )));
+        }
+        Ok(Arc::new(catalog))
     }
 }
 
@@ -295,6 +301,46 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn frozen_sources_rediscover_new_skills_without_expanding_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir_all(&project).unwrap();
+        let service = SkillCatalogService::with_roots(
+            root.path(),
+            vec![(project.clone(), SkillScope::Project)],
+        );
+        let catalog = service
+            .discover(
+                &SkillsConfigRequest { disabled: vec![] },
+                &MaiSkillsConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let sources = catalog.discovery_sources();
+        write_skill(&project, "new-skill", "newly installed");
+        write_skill(&unrelated, "other-skill", "outside authorized roots");
+
+        let discovered = sources.discover(CancellationToken::new()).await.unwrap();
+
+        assert!(catalog.snapshot().skills.is_empty());
+        assert_eq!(
+            discovered
+                .snapshot()
+                .skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new-skill"],
+        );
+        assert_eq!(
+            sources.authorization(),
+            discovered.discovery_sources().authorization()
         );
     }
 

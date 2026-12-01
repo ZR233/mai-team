@@ -19,10 +19,11 @@ mai-relay-client = { path = "../mai-relay-client", version = "0.1.11" }
 mai-runtime = { path = "../mai-runtime", version = "0.1.11" }
 mai-store = { path = "../mai-store", version = "0.1.11" }
 pl-core.workspace = true
+pl-core-legacy = { package = "pl-core", git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b", default-features = false, features = ["sqlite"] }
+pl-studio-runtime.workspace = true
 pl-model.workspace = true
 pl-protocol.workspace = true
 reqwest.workspace = true
-rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
@@ -36,5 +37,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+h2 = "0.4"
+pl-remote-helper.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true

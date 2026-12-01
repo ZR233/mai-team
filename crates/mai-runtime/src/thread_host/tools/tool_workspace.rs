@@ -5,89 +5,49 @@
 //! workspace 边界，命令输出则归档进内容寻址的 [`MaiResourceStore`]。
 //!
 //! 本模块只做产品事实到 PL 工具接口的装配：进程表、stdin、路径策略、输出截断与 artifact
-//! 语义分别由 `turn::command`、`turn::workspace_file` 与 `thread_resources` 提供。
+//! 语义由 PL Executor 与 `thread_resources` 提供。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mai_protocol::{AgentId, AgentRole, AgentSummary};
+use mai_protocol::{AgentRole, AgentSummary};
 use pl_core::tool::opaque::Registration;
 use pl_protocol::{AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode};
 use pl_tool::exec::CommandAccess;
 use pl_tool::workspace::{AgentWorkspace, ToolWorkspace, WorkspaceBoundary, WorkspaceMutability};
 
-use crate::thread_resources::{MaiResourceStore, thread_resources_root};
-use crate::turn::command::MaiCommandBackend;
-use crate::turn::container::MaiContainerBackend;
+use crate::turn::command::{MaiCommandArchive, MaiCommandBackend};
 use crate::turn::tool_sets::{
     ThreadWorkspaceTools, command_registrations, workspace_file_registrations,
 };
 use crate::turn::workspace_file::MaiWorkspaceFileBackend;
-use crate::{AgentRuntime, Result, RuntimeError};
+use crate::{Result, RuntimeError};
 
-/// 没有绑定项目仓库的 Agent 容器内工作区根；这是容器 workspace volume 的挂载点。
+/// 容器 workspace volume 的挂载点。
 pub(crate) const AGENT_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
 
-/// 一个 Thread 独占的容器工作区工具集合。
+/// 绑定 PL 命令、文件工具和产品工作区授权。
+#[derive(Debug)]
 pub(crate) struct MaiThreadWorkspaceTools {
     workspace: ToolWorkspace,
-    commands: Arc<MaiCommandBackend>,
-    archive: Arc<MaiResourceStore>,
     files: Arc<MaiWorkspaceFileBackend>,
-    access: CommandAccess,
+    commands: Arc<MaiCommandBackend>,
+    command_archive: Arc<MaiCommandArchive>,
 }
 
 impl MaiThreadWorkspaceTools {
-    /// 按产品 Agent 事实构造该 Thread 唯一的工作区工具实例。
-    ///
-    /// 调用方必须先确保 Agent 容器已经驻留：命令与文件后端都在容器内解析路径，容器不存在
-    /// 时装配会以显式错误失败，而不是发布一个指向不存在的物理后端的 Thread。
-    ///
-    /// 装配时**一次性**取得本 Thread 的冻结环境租约，并把它交给命令与文件后端；此后所有
-    /// exec/readlink/cp/spawn/stdin 与后台进程清理都只使用该租约的 container_id，因此本 turn
-    /// 不会因为环境换代而漂移到另一个容器。租约还提供本 generation 已应用的参考只读根。
-    pub(crate) async fn new(
-        runtime: Arc<AgentRuntime>,
-        agent_id: AgentId,
-        summary: &AgentSummary,
-    ) -> Result<Self> {
-        let lease = runtime.environment_lease(agent_id).await?;
-        let workspace = agent_workspace(summary);
-        let access = match workspace.boundary() {
-            WorkspaceBoundary::Confined => CommandAccess::WorkspaceOnly,
-            WorkspaceBoundary::HostPermitted => CommandAccess::HostGranted,
-        };
-        let root = workspace.root().to_path_buf();
-        let container = Arc::new(MaiContainerBackend::new(
-            Arc::clone(&runtime),
-            Arc::clone(&lease),
-        ));
-        let files = Arc::new(MaiWorkspaceFileBackend::new(container, &workspace));
-        let commands = Arc::new(MaiCommandBackend::new(
-            Arc::clone(&runtime),
-            lease,
-            root.clone(),
-        ));
-        let archive = Arc::new(MaiResourceStore::new(thread_resources_root(
-            &runtime.artifact_files_root,
-        )));
-        Ok(Self {
+    pub(crate) fn new(
+        workspace: AgentWorkspace,
+        files: Arc<MaiWorkspaceFileBackend>,
+        commands: Arc<MaiCommandBackend>,
+        command_archive: Arc<MaiCommandArchive>,
+    ) -> Self {
+        Self {
             workspace: ToolWorkspace::new(workspace),
-            commands,
-            archive,
             files,
-            access,
-        })
-    }
-}
-
-impl std::fmt::Debug for MaiThreadWorkspaceTools {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MaiThreadWorkspaceTools")
-            .field("workspace", &self.workspace)
-            .field("access", &self.access)
-            .finish_non_exhaustive()
+            commands,
+            command_archive,
+        }
     }
 }
 
@@ -97,15 +57,15 @@ impl ThreadWorkspaceTools for MaiThreadWorkspaceTools {
     }
 
     fn command_registrations(&self) -> Result<Vec<Registration>> {
-        command_registrations(
-            Arc::clone(&self.commands),
-            Arc::clone(&self.archive),
-            self.access,
-        )
+        let access = match self.workspace.workspace().boundary() {
+            WorkspaceBoundary::Confined => CommandAccess::WorkspaceOnly,
+            WorkspaceBoundary::HostPermitted => CommandAccess::HostGranted,
+        };
+        command_registrations(self.commands.clone(), self.command_archive.clone(), access)
     }
 
     fn workspace_file_registrations(&self) -> Result<Vec<Registration>> {
-        workspace_file_registrations(Arc::clone(&self.files), self.workspace.clone())
+        workspace_file_registrations(self.files.clone(), self.workspace.clone())
     }
 }
 

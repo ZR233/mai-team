@@ -375,11 +375,13 @@ async fn execute_turn(
         )
         .await?
     };
-    let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
+    let turn_id = ops
+        .start_reviewer_turn(reviewer_id, message, Uuid::new_v4().to_string())
+        .await?;
     ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.clone())
         .await?;
     let wait_outcome =
-        match wait_reviewer_with_watchdog(ops, reviewer_id, turn_id, cancellation_token).await? {
+        match wait_reviewer_with_watchdog(ops, reviewer_id, &turn_id, cancellation_token).await? {
             ReviewerWait::Completed(wait_outcome) => *wait_outcome,
             ReviewerWait::TimedOut(timeout_kind) => {
                 return Ok(retryable_review_timeout_result(timeout_kind));
@@ -390,7 +392,9 @@ async fn execute_turn(
     }
     let result = match super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
         Some(result) => result,
-        None => parse_reviewer_final_response(ops, reviewer_id, cancellation_token).await?,
+        None => {
+            parse_reviewer_final_response(ops, reviewer_id, &turn_id, cancellation_token).await?
+        }
     };
     validate_attempt_result(ops, reviewer_id, &prepared, result).await
 }
@@ -403,7 +407,7 @@ enum ReviewerWait {
 async fn wait_reviewer_with_watchdog(
     ops: &impl ProjectReviewJobAttemptOps,
     reviewer_id: AgentId,
-    turn_id: TurnId,
+    turn_id: &str,
     cancellation_token: &CancellationToken,
 ) -> Result<ReviewerWait> {
     let deadline = tokio::time::Instant::now() + REVIEW_RUNNING_DEADLINE;
@@ -414,7 +418,7 @@ async fn wait_reviewer_with_watchdog(
                 cancel_reviewer_turn_with_timeout(
                     ops,
                     reviewer_id,
-                    &turn_id,
+                    turn_id,
                     REVIEWER_TURN_CANCEL_TIMEOUT,
                 )
                 .await;
@@ -422,7 +426,7 @@ async fn wait_reviewer_with_watchdog(
             }
         };
     let mut last_progress = tokio::time::Instant::now();
-    let wait = ops.wait_agent_turn(reviewer_id, cancellation_token);
+    let wait = ops.wait_agent_turn(reviewer_id, turn_id, cancellation_token);
     tokio::pin!(wait);
     let total_deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(total_deadline);
@@ -433,7 +437,7 @@ async fn wait_reviewer_with_watchdog(
                 cancel_reviewer_turn_with_timeout(
                     ops,
                     reviewer_id,
-                    &turn_id,
+                    turn_id,
                     REVIEWER_TURN_CANCEL_TIMEOUT,
                 ).await;
                 return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningDeadline));
@@ -448,7 +452,7 @@ async fn wait_reviewer_with_watchdog(
                         cancel_reviewer_turn_with_timeout(
                             ops,
                             reviewer_id,
-                            &turn_id,
+                            turn_id,
                             REVIEWER_TURN_CANCEL_TIMEOUT,
                         ).await;
                         return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningDeadline));
@@ -459,7 +463,7 @@ async fn wait_reviewer_with_watchdog(
                     cancel_reviewer_turn_with_timeout(
                         ops,
                         reviewer_id,
-                        &turn_id,
+                        turn_id,
                         REVIEWER_TURN_CANCEL_TIMEOUT,
                     ).await;
                     return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningInactivity));

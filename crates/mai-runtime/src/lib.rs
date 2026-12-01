@@ -67,7 +67,7 @@ mod turn;
 pub use config::{
     MAI_CONFIG_SCHEMA_VERSION, MaiConfig, MaiContainerConfig, MaiGithubConfig,
     MaiInstructionsConfig, MaiMcpConfig, MaiRetentionConfig, MaiReviewConfig, MaiSkillsConfig,
-    model_config_from_api, provider_catalog_snapshot, seed_default_provider_from_env,
+    account_catalog_snapshot, seed_default_account_from_env,
 };
 use deps::RuntimeDeps;
 use events::{RECENT_EVENT_LIMIT, RuntimeEvents};
@@ -178,7 +178,9 @@ pub enum RuntimeError {
     #[error("Thread error: {0}")]
     Thread(#[from] pl_core::thread::ThreadError),
     #[error("session storage error: {0}")]
-    SessionStore(#[from] pl_core::persistence::SessionStoreError),
+    SessionStore(#[source] anyhow::Error),
+    #[error("session history error: {0}")]
+    History(#[from] pl_studio_runtime::history::HistoryError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("io error: {0}")]
@@ -242,38 +244,6 @@ pub struct AgentRuntime {
 struct ResolvedAgentModel {
     preference: AgentModelPreference,
     effective: ResolvedAgentModelPreference,
-}
-
-fn resolved_agent_model(
-    selection: pl_model::config::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModel {
-    let effective = resolved_agent_model_preference(selection.clone(), reasoning_effort.clone());
-    ResolvedAgentModel {
-        preference: pl_model::config::ModelRouteConfig {
-            provider: selection.provider_id.clone(),
-            model: selection.model.slug.clone(),
-            effort: reasoning_effort.map(pl_model::config::ReasoningEffort::new),
-        },
-        effective,
-    }
-}
-
-fn resolved_agent_model_preference(
-    selection: pl_model::config::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModelPreference {
-    ResolvedAgentModelPreference {
-        provider_id: selection.provider_id.to_string(),
-        provider_name: selection.endpoint.name,
-        transport: selection.model.binding.transport.clone(),
-        model: selection.model.slug,
-        model_name: selection.model.display_name,
-        reasoning_effort,
-        context_tokens: selection.model.context_window,
-        max_context_tokens: selection.model.max_context_window,
-        output_tokens: selection.model.max_output_tokens,
-    }
 }
 
 fn role_preference(config: &AgentConfigRequest, role: AgentRole) -> Option<&AgentModelPreference> {

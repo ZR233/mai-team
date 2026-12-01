@@ -113,11 +113,13 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         &self,
         reviewer_id: AgentId,
         message: String,
+        input_id: TurnId,
     ) -> impl Future<Output = Result<TurnId>> + Send;
 
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &str,
         cancellation_token: &CancellationToken,
     ) -> impl Future<Output = Result<ThreadWaitOutcome>> + Send;
 
@@ -135,6 +137,7 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
+        input_id: &str,
     ) -> impl Future<Output = Result<String>> + Send;
 
     fn reviewer_target_is_stale(
@@ -287,11 +290,13 @@ pub(crate) async fn run_project_review_once(
                 prepared.project_revision.clone(),
             )
             .await?;
-        let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-        ops.update_project_review_run_turn(project_id, run_id, reviewer_id, turn_id)
+        let turn_id = ops
+            .start_reviewer_turn(reviewer_id, message, Uuid::new_v4().to_string())
+            .await?;
+        ops.update_project_review_run_turn(project_id, run_id, reviewer_id, turn_id.clone())
             .await?;
         let wait_outcome = ops
-            .wait_agent_turn(reviewer_id, &cancellation_token)
+            .wait_agent_turn(reviewer_id, &turn_id, &cancellation_token)
             .await?;
         if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
             return Err(RuntimeError::TurnCancelled);
@@ -299,7 +304,7 @@ pub(crate) async fn run_project_review_once(
         if let Some(result) = super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
             return Ok(result);
         }
-        parse_reviewer_final_response(ops, reviewer_id, &cancellation_token).await
+        parse_reviewer_final_response(ops, reviewer_id, &turn_id, &cancellation_token).await
     }
     .await;
     let cycle_result = match ops.reviewer_target_is_stale(reviewer_id).await {
@@ -451,11 +456,13 @@ async fn finish_spawned_reviewer_error(
 pub(crate) async fn parse_reviewer_final_response(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
+    input_id: &str,
     cancellation_token: &CancellationToken,
 ) -> Result<ProjectReviewCycleResult> {
     parse_reviewer_final_response_with_timeout(
         ops,
         reviewer_id,
+        input_id,
         cancellation_token,
         REVIEWER_FINAL_JSON_REPAIR_TIMEOUT,
     )
@@ -465,12 +472,15 @@ pub(crate) async fn parse_reviewer_final_response(
 async fn parse_reviewer_final_response_with_timeout(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
+    input_id: &str,
     cancellation_token: &CancellationToken,
     repair_timeout: Duration,
 ) -> Result<ProjectReviewCycleResult> {
     let deadline = tokio::time::Instant::now() + repair_timeout;
     let response =
-        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id)).await {
+        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id, input_id))
+            .await
+        {
             Ok(response) => response?,
             Err(_) => {
                 return Ok(retryable_review_timeout_result(
@@ -483,7 +493,11 @@ async fn parse_reviewer_final_response_with_timeout(
         Err(first_err) => {
             let turn_id = match tokio::time::timeout_at(
                 deadline,
-                ops.start_reviewer_turn(reviewer_id, REVIEWER_FINAL_JSON_REPAIR_PROMPT.to_string()),
+                ops.start_reviewer_turn(
+                    reviewer_id,
+                    REVIEWER_FINAL_JSON_REPAIR_PROMPT.to_string(),
+                    super::history::repair_input_id(input_id),
+                ),
             )
             .await
             {
@@ -502,7 +516,7 @@ async fn parse_reviewer_final_response_with_timeout(
             );
             let wait_outcome = match tokio::time::timeout_at(
                 deadline,
-                ops.wait_agent_turn(reviewer_id, cancellation_token),
+                ops.wait_agent_turn(reviewer_id, &turn_id, cancellation_token),
             )
             .await
             {
@@ -527,17 +541,19 @@ async fn parse_reviewer_final_response_with_timeout(
             {
                 return Ok(result);
             }
-            let repaired_response =
-                match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id))
-                    .await
-                {
-                    Ok(response) => response?,
-                    Err(_) => {
-                        return Ok(retryable_review_timeout_result(
-                            ReviewTimeoutKind::FinalJsonRepair,
-                        ));
-                    }
-                };
+            let repaired_response = match tokio::time::timeout_at(
+                deadline,
+                ops.reviewer_final_response(reviewer_id, &turn_id),
+            )
+            .await
+            {
+                Ok(response) => response?,
+                Err(_) => {
+                    return Ok(retryable_review_timeout_result(
+                        ReviewTimeoutKind::FinalJsonRepair,
+                    ));
+                }
+            };
             super::parse_project_review_cycle_report(&repaired_response)
         }
     }
@@ -546,12 +562,12 @@ async fn parse_reviewer_final_response_with_timeout(
 pub(crate) async fn cancel_reviewer_turn_with_timeout(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
-    turn_id: &TurnId,
+    turn_id: &str,
     cancel_timeout: Duration,
 ) {
     match tokio::time::timeout(
         cancel_timeout,
-        ops.cancel_reviewer_turn(reviewer_id, turn_id.clone()),
+        ops.cancel_reviewer_turn(reviewer_id, turn_id.to_owned()),
     )
     .await
     {
@@ -604,7 +620,7 @@ mod tests {
         AgentResourceSnapshot, AgentResourceState, AgentSummary, ProjectCloneStatus,
         ProjectReviewDecision, ProjectStatus, RuntimeUsageSnapshot,
     };
-    use pl_protocol::{CompletedTurnState, Turn, TurnCompletion, TurnState};
+    use pl_studio_runtime::{CompletedTurnState, Turn, TurnCompletion, TurnState};
     use pretty_assertions::assert_eq;
     use tokio::sync::Mutex;
 
@@ -615,6 +631,8 @@ mod tests {
         reviewer: AgentSummary,
         responses: Arc<Mutex<Vec<String>>>,
         started_messages: Arc<Mutex<Vec<String>>>,
+        accepted_inputs: Arc<Mutex<Vec<TurnId>>>,
+        read_response_inputs: Arc<Mutex<Vec<TurnId>>>,
         finished_runs: Arc<Mutex<Vec<FinishReviewRun>>>,
         run_summary: Arc<Mutex<Option<ProjectReviewRunSummary>>>,
         deleted_agents: Arc<Mutex<Vec<AgentId>>>,
@@ -632,6 +650,8 @@ mod tests {
                 reviewer: test_agent_summary(project_id, reviewer_id),
                 responses: Arc::new(Mutex::new(responses)),
                 started_messages: Arc::new(Mutex::new(Vec::new())),
+                accepted_inputs: Arc::new(Mutex::new(Vec::new())),
+                read_response_inputs: Arc::new(Mutex::new(Vec::new())),
                 finished_runs: Arc::new(Mutex::new(Vec::new())),
                 run_summary: Arc::new(Mutex::new(None)),
                 deleted_agents: Arc::new(Mutex::new(Vec::new())),
@@ -699,6 +719,7 @@ mod tests {
             Ok(Some(ProjectReviewRunDetail {
                 summary,
                 history: None,
+                repair_history: None,
             }))
         }
 
@@ -761,15 +782,18 @@ mod tests {
             &self,
             _reviewer_id: AgentId,
             message: String,
+            input_id: TurnId,
         ) -> Result<TurnId> {
             self.operations.lock().await.push("start_reviewer_turn");
             self.started_messages.lock().await.push(message);
-            Ok(Uuid::new_v4().to_string())
+            self.accepted_inputs.lock().await.push(input_id.clone());
+            Ok(input_id)
         }
 
         async fn wait_agent_turn(
             &self,
             _agent_id: AgentId,
+            _input_id: &str,
             _cancellation_token: &CancellationToken,
         ) -> Result<ThreadWaitOutcome> {
             if self.block_wait {
@@ -793,7 +817,15 @@ mod tests {
             Ok(())
         }
 
-        async fn reviewer_final_response(&self, _reviewer_id: AgentId) -> Result<String> {
+        async fn reviewer_final_response(
+            &self,
+            _reviewer_id: AgentId,
+            input_id: &str,
+        ) -> Result<String> {
+            self.read_response_inputs
+                .lock()
+                .await
+                .push(input_id.to_owned());
             let mut responses = self.responses.lock().await;
             if responses.is_empty() {
                 return Err(RuntimeError::InvalidInput(
@@ -919,6 +951,10 @@ mod tests {
         assert_eq!(2, messages.len());
         assert!(messages[1].contains("previous response did not include"));
         assert!(messages[1].contains("do not submit a duplicate review"));
+        assert_eq!(
+            *ops.accepted_inputs.lock().await,
+            *ops.read_response_inputs.lock().await
+        );
         let finished = ops.finished_runs.lock().await.clone();
         assert_eq!(1, finished.len());
         assert_eq!(ProjectReviewRunStatus::Completed, finished[0].status);
@@ -947,6 +983,7 @@ mod tests {
         let result = parse_reviewer_final_response_with_timeout(
             &ops,
             reviewer_id,
+            "initial-review-input",
             &CancellationToken::new(),
             std::time::Duration::from_millis(20),
         )
@@ -987,6 +1024,7 @@ mod tests {
             parse_reviewer_final_response_with_timeout(
                 &ops,
                 reviewer_id,
+                "initial-review-input",
                 &CancellationToken::new(),
                 std::time::Duration::from_millis(20),
             ),

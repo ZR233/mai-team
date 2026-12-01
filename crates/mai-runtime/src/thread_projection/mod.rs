@@ -1,33 +1,20 @@
-//! mai 产品的纯只读 Thread 状态与 Turn 投影。
-//!
-//! 本模块把 PL core 的 canonical 事实投影成 `mai_protocol` 重导出的 `pl_protocol` 产品 DTO。
-//! 输入都是调用方通过 pl-core typed API 取得的事实：当前状态是
-//! [`pl_core::thread::ThreadSnapshot`]，已提交的 history 批次是
-//! [`pl_core::thread::ThreadEffectBatch`]；输出是 [`mai_protocol::ThreadSnapshot`]、
-//! [`mai_protocol::Turn`]、[`mai_protocol::ThreadTurnPage`] 等产品 DTO。
-//!
-//! 设计边界：
-//! - 只读：不驱动模型、工具或持久化，不读取任何会话 SQLite，也不解码存储键；
-//! - 事实来源唯一：身份、pending input、interaction、storage fault 与 usage 语义全部来自 PL
-//!   core 的 typed 事实，绝不从旧的 `AgentSnapshot` / `ThreadCommit` 反推；
-//! - 未知状态显式报错（[`ProjectionError`]），不静默回退成占位值；
-//! - 项目、角色、标题、Mode 与工作区等元数据来自 mai 的 [`mai_protocol::AgentSummary`] 与调用
-//!   方传入的 [`ThreadProjectionMetadata`]，PL 不管理这些产品配置。
-//!
-//! 消费入口见 [`project_snapshot`]（权威首帧）、[`project_turn`]（Turn 帧）、
-//! [`project_turn_history_from_effects`]（按 effect 归并的 Turn history 页）与 [`status`]。
+//! Mai 的只读 Thread 投影：元数据属于产品，实时事实来自原生 view，完成内容来自 PL History。
+//! 不重放 effect、不读取 SQLite 表、不转发模型上下文。
 
-mod effect_items;
 mod history;
+mod history_content;
+mod history_input;
+mod history_tool;
+mod live;
 mod snapshot;
+mod tool_traces;
 mod turns;
 
-pub(crate) use history::{
-    project_active_turn_items_from_effects, project_turn_history_from_effects,
-    turn_terminal_sequence,
-};
+pub(crate) use history::{read_turn, read_turn_page};
+pub(crate) use history_input::read_associated_turn_items;
+pub(crate) use live::project_live_turn;
 pub(crate) use snapshot::{ThreadProjectionMetadata, project_snapshot, status};
-pub(crate) use turns::project_turn;
+pub(crate) use tool_traces::{CanonicalToolTrace, read_tool_trace, read_tool_traces};
 
 /// 投影无法由 core typed 事实确定地完成时的显式错误。
 ///
@@ -38,9 +25,9 @@ pub(crate) enum ProjectionError {
     /// user-input interaction 的 payload 不是 PL 内建 `pl.tool.user-input` v1 编码。
     #[error("unsupported Thread interaction payload `{format}` version {version}")]
     UnsupportedInteraction { format: String, version: u32 },
-    /// interaction payload 是该格式，但内容无法解码为产品 question 列表。
-    #[error("Thread interaction payload cannot be decoded")]
-    Interaction(#[from] serde_json::Error),
+    /// 已发布的 typed Thread 事实或展示描述不能解码。
+    #[error("Thread 事实不能解码")]
+    Json(#[from] serde_json::Error),
     /// Thread 仍持有一个 mai 无法投影的未决 Permission（mai 没有工具审批 payload 契约）。
     #[error(
         "Thread {thread_id} still holds an unresolved permission `{permission_id}` that mai cannot project"
@@ -58,10 +45,13 @@ pub(crate) enum ProjectionError {
     /// PL Skill 扩展使用受支持的格式，但内容无法由其所有者解码。
     #[error("Thread Skill activation cannot be decoded: {0}")]
     Skill(String),
-    /// 计数超出产品 DTO 的表示范围。
-    #[error("count exceeds the product representation")]
-    Count,
-    /// 到达预算的 Turn 没有可用的最终时长。
-    #[error("Turn {0} has no measured final duration")]
-    MissingDuration(String),
+    /// PL History 读取或正文完整性错误。
+    #[error(transparent)]
+    History(#[from] pl_studio_runtime::history::HistoryError),
+    /// canonical 历史事实缺失或跨越所有权。
+    #[error("{0}")]
+    HistoryFact(String),
+    /// 历史可见正文必须是 UTF-8。
+    #[error("历史正文不是 UTF-8")]
+    HistoryText(#[from] std::string::FromUtf8Error),
 }

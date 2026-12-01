@@ -10,6 +10,7 @@ use crate::runtime_agent_api::ThreadWaitOutcome;
 use crate::{Result, RuntimeError};
 
 pub(crate) mod backoff;
+pub(crate) mod billing;
 pub(crate) mod ci_watch;
 pub(crate) mod cleanup;
 pub(crate) mod context;
@@ -340,11 +341,11 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
         return Some(review_cycle_result_without_turn_outcome());
     };
     let (error, failure) = match &last_turn.state {
-        pl_protocol::TurnState::Completed(_) => return None,
-        pl_protocol::TurnState::Queued(_) | pl_protocol::TurnState::Running(_) => {
+        pl_studio_runtime::TurnState::Completed(_) => return None,
+        pl_studio_runtime::TurnState::Queued(_) | pl_studio_runtime::TurnState::Running(_) => {
             return Some(review_cycle_result_without_turn_outcome());
         }
-        pl_protocol::TurnState::Cancelled(_) => (
+        pl_studio_runtime::TurnState::Cancelled(_) => (
             "reviewer turn was cancelled".to_string(),
             Some(ProjectReviewFailure {
                 category: mai_protocol::ProjectReviewFailureCategory::Internal,
@@ -356,11 +357,11 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
                 },
             }),
         ),
-        pl_protocol::TurnState::Failed(state) => (
+        pl_studio_runtime::TurnState::Failed(state) => (
             state.failure().message.clone(),
             Some(state.failure().clone().into()),
         ),
-        pl_protocol::TurnState::BudgetLimited(state) => {
+        pl_studio_runtime::TurnState::BudgetLimited(state) => {
             let error = format!("budget limited by {} budget", state.limit().kind.as_str());
             (
                 error.clone(),
@@ -1061,12 +1062,12 @@ mod tests {
 
     #[test]
     fn failed_reviewer_turn_becomes_failure_result() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(
+        let wait_outcome = test_wait_outcome(pl_studio_runtime::TurnState::Failed(
+            pl_studio_runtime::FailedTurnState::new(
                 None,
                 1,
-                pl_protocol::TurnFailure::permanent(
-                    pl_protocol::TurnFailureCategory::Internal,
+                pl_studio_runtime::TurnFailure::permanent(
+                    pl_studio_runtime::TurnFailureCategory::Internal,
                     "container command timed out",
                 ),
             ),
@@ -1086,18 +1087,22 @@ mod tests {
 
     #[test]
     fn overloaded_turn_failure_stays_structured_across_runtime_boundary() {
-        let failure = pl_protocol::TurnFailure {
-            category: pl_protocol::TurnFailureCategory::ProviderCapacity,
+        let failure = pl_studio_runtime::TurnFailure {
+            category: pl_studio_runtime::TurnFailureCategory::ProviderCapacity,
             provider_kind: None,
             code: Some("server_is_overloaded".to_string()),
             http_status: None,
+            error_type: None,
+            request_id: None,
+            stage: None,
+            recovery: None,
             message: "The server is overloaded".to_string(),
             retry: pl_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(30_000),
             },
         };
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(None, 1, failure),
+        let wait_outcome = test_wait_outcome(pl_studio_runtime::TurnState::Failed(
+            pl_studio_runtime::FailedTurnState::new(None, 1, failure),
         ));
 
         let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
@@ -1119,15 +1124,15 @@ mod tests {
 
     #[test]
     fn budget_limited_turn_does_not_resend_review_input() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::BudgetLimited(
-            pl_protocol::BudgetLimitedTurnState::new(
+        let wait_outcome = test_wait_outcome(pl_studio_runtime::TurnState::BudgetLimited(
+            pl_studio_runtime::BudgetLimitedTurnState::new(
                 None,
                 1,
-                pl_protocol::BudgetLimitSnapshot {
-                    kind: pl_protocol::BudgetLimitKind::WallClock,
-                    usage: pl_protocol::BudgetUsage::default(),
+                pl_studio_runtime::BudgetLimitSnapshot {
+                    kind: pl_studio_runtime::BudgetLimitKind::WallClock,
+                    usage: pl_studio_runtime::BudgetUsage::default(),
                 },
-                pl_protocol::TurnRolloverOutcome::NotAttempted,
+                pl_studio_runtime::TurnRolloverOutcome::NotAttempted,
             ),
         ));
 
@@ -1148,12 +1153,12 @@ mod tests {
 
     #[test]
     fn unexpected_cancelled_turn_is_a_structured_retryable_interruption() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Cancelled(
-            pl_protocol::CancelledTurnState::new(
+        let wait_outcome = test_wait_outcome(pl_studio_runtime::TurnState::Cancelled(
+            pl_studio_runtime::CancelledTurnState::new(
                 None,
                 1,
                 1,
-                pl_protocol::TurnCancellationCause::UserRequested,
+                pl_studio_runtime::TurnCancellationCause::UserRequested,
             ),
         ));
 
@@ -1176,17 +1181,21 @@ mod tests {
 
     #[test]
     fn completed_reviewer_turn_does_not_skip_final_json_parsing() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Completed(
-            pl_protocol::CompletedTurnState::new(None, 1, pl_protocol::TurnCompletion::Normal),
+        let wait_outcome = test_wait_outcome(pl_studio_runtime::TurnState::Completed(
+            pl_studio_runtime::CompletedTurnState::new(
+                None,
+                1,
+                pl_studio_runtime::TurnCompletion::Normal,
+            ),
         ));
 
         assert!(project_review_cycle_result_for_wait_outcome(&wait_outcome).is_none());
     }
 
-    fn test_wait_outcome(state: pl_protocol::TurnState) -> ThreadWaitOutcome {
+    fn test_wait_outcome(state: pl_studio_runtime::TurnState) -> ThreadWaitOutcome {
         let thread_id = "reviewer";
         ThreadWaitOutcome {
-            last_turn: Some(pl_protocol::Turn {
+            last_turn: Some(pl_studio_runtime::Turn {
                 input_id: None,
                 id: "turn".to_string(),
                 thread_id: thread_id.to_string(),

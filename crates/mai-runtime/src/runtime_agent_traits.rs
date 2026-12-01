@@ -134,7 +134,7 @@ impl agents::AgentFileOps for AgentRuntime {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| RuntimeError::InvalidInput("Runtime 已关闭".into()))?;
-        let backend = turn::container::MaiContainerBackend::new(runtime, Arc::clone(&lease));
+        let backend = turn::container::ContainerWriteAuthorizer::new(runtime, Arc::clone(&lease));
         let policy = turn::container::ContainerWritePolicy::references_denied("/");
         let path = backend
             .authorize_container_write(&policy, None, &container_path)
@@ -184,10 +184,9 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         call_id: String,
     ) -> Result<Option<ToolTraceDetail>> {
         Ok(self
-            .deps
-            .store
-            .load_tool_trace(agent_id, Some(agent_id.to_string()), &call_id)
-            .await?)
+            .canonical_tool_trace(agent_id, &call_id)
+            .await?
+            .map(|trace| trace.detail))
     }
 
     async fn list_agent_logs(
@@ -203,18 +202,60 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         agent_id: AgentId,
         filter: ToolTraceFilter,
     ) -> Result<Vec<ToolTraceSummary>> {
-        Ok(self.deps.store.list_tool_traces(agent_id, filter).await?)
+        let Some(reader) = self.tool_history_reader(agent_id).await? else {
+            return Ok(Vec::new());
+        };
+        thread_projection::read_tool_traces(&reader, agent_id, &filter)
+            .await
+            .map_err(tool_history_error)
     }
+}
 
-    fn tool_output_artifact_file_path(
+impl AgentRuntime {
+    pub(super) async fn canonical_tool_trace(
         &self,
         agent_id: AgentId,
         call_id: &str,
-        artifact_id: &str,
-        name: &str,
-    ) -> PathBuf {
-        AgentRuntime::tool_output_artifact_file_path(self, agent_id, call_id, artifact_id, name)
+    ) -> Result<Option<thread_projection::CanonicalToolTrace>> {
+        let Some(reader) = self.tool_history_reader(agent_id).await? else {
+            return Ok(None);
+        };
+        thread_projection::read_tool_trace(&reader, agent_id, call_id)
+            .await
+            .map_err(tool_history_error)
     }
+
+    async fn tool_history_reader(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Option<pl_studio_runtime::history::HistoryReader>> {
+        let agent = self.agent(agent_id).await?;
+        {
+            let summary = agent.summary.read().await;
+            crate::runtime_thread_events::ensure_readable_product_thread(&summary)?;
+        }
+        if let Some(resident) = self.resident_thread(agent_id) {
+            resident
+                .session
+                .flush_history()
+                .await
+                .map_err(RuntimeError::SessionStore)?;
+            return Ok(Some(resident.session.history()));
+        }
+        match self.session_history.reader(agent_id).await {
+            Ok(reader) => Ok(Some(reader)),
+            Err(RuntimeError::History(pl_studio_runtime::history::HistoryError::NotFound(_))) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn tool_history_error(error: thread_projection::ProjectionError) -> RuntimeError {
+    RuntimeError::History(pl_studio_runtime::history::HistoryError::Integrity(
+        error.to_string(),
+    ))
 }
 
 impl agents::AgentUpdateOps for AgentRuntime {
@@ -225,13 +266,14 @@ impl agents::AgentUpdateOps for AgentRuntime {
         AgentRuntime::agent(self, agent_id)
     }
 
-    async fn resolve_provider(
+    async fn resolve_account(
         &self,
         role: AgentRole,
-        provider_id: Option<&str>,
+        account_id: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<pl_model::config::ResolvedModelRoute> {
-        self.resolve_role_provider_selection(role, provider_id, model)
+        self.resolve_role_account_selection(role, account_id, model, effort)
             .await
     }
 
@@ -251,13 +293,14 @@ impl agents::AgentCreateOps for AgentRuntime {
         self.deps.docker.image().to_string()
     }
 
-    async fn resolve_provider(
+    async fn resolve_account(
         &self,
         role: AgentRole,
-        provider_id: Option<&str>,
+        account_id: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<pl_model::config::ResolvedModelRoute> {
-        self.resolve_role_provider_selection(role, provider_id, model)
+        self.resolve_role_account_selection(role, account_id, model, effort)
             .await
     }
 
@@ -338,6 +381,7 @@ impl agents::AgentContainerOps for AgentRuntime {
                 mounts,
             )?,
             config,
+            lease.cancellation(),
         )
         .await
     }

@@ -6,14 +6,14 @@ const reconnectDelays = [500, 1_000, 2_000, 4_000, 8_000, 10_000] as const
 /**
  * 一条 Thread 的 SSE 订阅控制器。
  *
- * 权威首帧（`snapshot` 事件）替换整个产品状态；其后每一帧（`notification` 事件）都是
- * typed 通知，按新水位拼接到快照上。`lagged` 帧与任何投影错误都不进入 reducer，而是让
- * 当前 generation 失效并重新订阅，回到权威首帧。
+ * 首帧绑定原生 epoch 与事件水位，每个后续通知对应一个原生 batch。
+ * 发生断连或缺口时重新建立订阅，首帧驱动 History 回读。
  */
 export class ThreadEventController {
   private source: EventSource | null = null
   private reconnectTimer: number | null = null
   private reconnectAttempt = 0
+  private generation: number | null = null
 
   constructor(private readonly store: ThreadStore) {}
 
@@ -21,11 +21,12 @@ export class ThreadEventController {
     this.disconnect()
     const state = this.store.getState()
     const generation = state.begin()
+    this.generation = generation
     const source = new EventSource(`/threads/${encodeURIComponent(state.threadId)}/events`)
     this.source = source
 
     const consume = (message: MessageEvent<string>) => {
-      if (generation !== this.store.getState().generation) return
+      if (this.source !== source || generation !== this.store.getState().generation) return
       try {
         this.consume(generation, parseThreadSubscriptionUpdate(JSON.parse(message.data)))
       } catch (error) {
@@ -35,17 +36,8 @@ export class ThreadEventController {
     source.addEventListener("snapshot", consume as EventListener)
     source.addEventListener("notification", consume as EventListener)
     source.onerror = () => {
-      if (generation !== this.store.getState().generation) return
-      const closed = source.readyState === EventSource.CLOSED
-      if (closed) {
-        this.resubscribe(generation, "Thread stream disconnected")
-        return
-      }
-      this.store.getState().setConnection(
-        generation,
-        "connecting",
-        "Reconnecting…",
-      )
+      if (this.source !== source || generation !== this.store.getState().generation) return
+      this.resubscribe(generation, "Thread stream disconnected")
     }
   }
 
@@ -59,16 +51,25 @@ export class ThreadEventController {
   dispose() {
     this.disconnect()
     const state = this.store.getState()
-    state.setConnection(state.generation, "closed")
+    if (this.generation !== state.generation) return
+    const generation = state.invalidate(this.generation, "Thread subscription closed")
+    this.generation = null
+    state.setConnection(generation, "closed")
   }
 
   private consume(generation: number, update: ThreadSubscriptionUpdate) {
     switch (update.type) {
       case "snapshot":
-        this.store.getState().replace(generation, update.snapshot)
+        this.store.getState().replace(generation, update.snapshot, update.epoch, update.lastEventSeq, update.liveTurn)
         this.reconnectAttempt = 0
         return
       case "notification":
+        if (update.notification.threadId !== this.store.getState().threadId) {
+          throw new Error("Thread notification ownership mismatch")
+        }
+        if (update.notification.epoch !== this.store.getState().epoch) {
+          throw new Error("Thread notification epoch changed")
+        }
         if (update.notification.notification.type === "lagged") {
           this.resubscribe(generation, `Thread stream lagged by ${update.notification.notification.dropped}`)
           return
@@ -80,6 +81,7 @@ export class ThreadEventController {
   private resubscribe(generation: number, message: string) {
     if (generation !== this.store.getState().generation) return
     const nextGeneration = this.store.getState().invalidate(generation, message)
+    this.generation = nextGeneration
     this.disconnect()
     if (this.reconnectAttempt >= reconnectDelays.length) {
       this.store.getState().setConnection(

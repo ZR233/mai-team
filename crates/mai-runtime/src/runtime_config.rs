@@ -6,47 +6,35 @@ impl AgentRuntime {
     }
 
     pub async fn agent_config(&self) -> Result<AgentConfigResponse> {
-        let config = config::agent_config_from_models(&self.mai_config.read().await.models);
-        let planner = role_preference(&config, AgentRole::Planner).cloned();
-        let explorer = role_preference(&config, AgentRole::Explorer).cloned();
-        let executor = role_preference(&config, AgentRole::Executor).cloned();
-        let reviewer = role_preference(&config, AgentRole::Reviewer).cloned();
+        let config = self.mai_config.read().await;
+        let models = &config.models;
+        let routes = config::agent_config_from_models(models);
         let mut validation_errors = Vec::new();
-        let effective_planner = self
-            .resolve_effective_agent_model(
-                AgentRole::Planner,
-                planner.as_ref(),
-                &mut validation_errors,
-            )
-            .await;
-        let effective_explorer = self
-            .resolve_effective_agent_model(
-                AgentRole::Explorer,
-                explorer.as_ref(),
-                &mut validation_errors,
-            )
-            .await;
-        let effective_executor = self
-            .resolve_effective_agent_model(
-                AgentRole::Executor,
-                executor.as_ref(),
-                &mut validation_errors,
-            )
-            .await;
-        let effective_reviewer = self
-            .resolve_effective_agent_model(
-                AgentRole::Reviewer,
-                reviewer.as_ref(),
-                &mut validation_errors,
-            )
-            .await;
+        let mut effective = |role: AgentRole| {
+            let resolved = (|| -> Result<ResolvedAgentModelPreference> {
+                let role_id = pl_model::config::AgentRoleId::new(agent_role_label(role))?;
+                let route = config::resolve_role(models, role_id)?;
+                Ok(agents::resolved_agent_model(route).effective)
+            })();
+            match resolved {
+                Ok(resolved) => Some(resolved),
+                Err(error) => {
+                    validation_errors.push(format!("{role}: {error}"));
+                    None
+                }
+            }
+        };
+        let effective_planner = effective(AgentRole::Planner);
+        let effective_explorer = effective(AgentRole::Explorer);
+        let effective_executor = effective(AgentRole::Executor);
+        let effective_reviewer = effective(AgentRole::Reviewer);
         let validation_error =
             (!validation_errors.is_empty()).then(|| validation_errors.join("; "));
         Ok(AgentConfigResponse {
-            planner,
-            explorer,
-            executor,
-            reviewer,
+            planner: routes.planner,
+            explorer: routes.explorer,
+            executor: routes.executor,
+            reviewer: routes.reviewer,
             effective_planner,
             effective_explorer,
             effective_executor,
@@ -109,77 +97,79 @@ impl AgentRuntime {
     ) -> Result<AgentConfigResponse> {
         {
             let mut config = self.mai_config.write().await;
-            let providers = config::providers_request_from_models(&config.models);
-            let models = config::model_config_from_api(&providers, &request)?;
             let mut next = config.clone();
-            next.models = models;
+            config::replace_role_routes(&mut next.models, &request)?;
             crate::config::save(&self.deps.store, &next).await?;
             *config = next;
         }
         self.agent_config().await
     }
 
-    /// 返回 MaiConfig.models 的外部 provider 投影，secret 只以 has_api_key 暴露。
-    pub async fn providers_response(&self) -> Result<ProvidersResponse> {
-        Ok(config::providers_response_from_models(
+    /// 查询脱敏账号声明和 PL 模型目录。
+    pub async fn accounts_response(&self) -> Result<AccountsResponse> {
+        Ok(config::accounts_response(
             &self.mai_config.read().await.models,
         ))
     }
 
-    /// 用 provider DTO 替换 MaiConfig.models 的 provider catalog，并保留动态角色路由。
-    pub async fn update_providers(
+    /// 一次保存所有账号声明，保留产品角色路线。
+    pub async fn update_accounts(
         &self,
-        mut request: ProvidersConfigRequest,
-    ) -> Result<ProvidersResponse> {
+        request: AccountsConfigRequest,
+    ) -> Result<AccountsResponse> {
         {
             let mut config = self.mai_config.write().await;
-            config::preserve_provider_secrets(&config.models, &mut request);
-            let roles = config::agent_config_from_models(&config.models);
-            let models = config::model_config_from_api(&request, &roles)?;
             let mut next = config.clone();
-            next.models = models;
+            next.models = config::replace_accounts(&config.models, request)?;
             crate::config::save(&self.deps.store, &next).await?;
             *config = next;
         }
         self.reconcile_active_mcp_runtimes().await?;
-        self.providers_response().await
+        self.accounts_response().await
     }
 
-    /// 按 MaiConfig.models 解析 provider/model，供 agent facade 和 smoke test 共用。
-    pub async fn resolve_provider_selection(
+    /// 用 PL 路由解析建立账号连通性测试的实际模型路线。
+    pub async fn resolve_account_selection(
         &self,
-        provider_id: Option<&str>,
+        account_id: &str,
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<pl_model::config::ResolvedModelRoute> {
-        config::resolve_provider_model(
+        config::resolve_account_model(
             &self.mai_config.read().await.models,
-            provider_id,
+            account_id,
             model,
             effort,
         )
     }
 
-    pub(crate) async fn resolve_role_provider_selection(
+    pub(crate) async fn resolve_role_account_selection(
         &self,
         role: AgentRole,
-        requested_provider: Option<&str>,
+        requested_account: Option<&str>,
         requested_model: Option<&str>,
+        requested_effort: Option<&str>,
     ) -> Result<pl_model::config::ResolvedModelRoute> {
-        let models = self.mai_config.read().await.models.clone();
+        let config = self.mai_config.read().await;
+        let models = &config.models;
         let role_id = pl_model::config::AgentRoleId::new(role.to_string())?;
-        let route = models.resolve(&role_id).map_err(RuntimeError::Model)?;
-        if requested_provider
+        let mut route = models.routes.get(&role_id).cloned().ok_or_else(|| {
+            RuntimeError::InvalidInput(format!("missing `{role_id}` model route"))
+        })?;
+        if requested_account
             .filter(|value| !value.trim().is_empty())
-            .is_some_and(|provider| provider != route.provider_id.as_str())
+            .is_some_and(|account| account != route.account_id.as_str())
             || requested_model
                 .filter(|value| !value.trim().is_empty())
-                .is_some_and(|model| model != route.model.slug)
+                .is_some_and(|model| model != route.model_id)
         {
             return Err(RuntimeError::InvalidInput(format!(
                 "agent model is configured by the `{role_id}` role route"
             )));
         }
-        Ok(route)
+        if let Some(effort) = requested_effort {
+            route.effort = Some(pl_model::config::ReasoningEffort::new(effort));
+        }
+        config::resolve_selection(models, role_id, &route)
     }
 }

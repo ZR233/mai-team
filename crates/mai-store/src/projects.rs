@@ -90,11 +90,7 @@ impl MaiStore {
                 .map(serde_json::to_string)
                 .transpose()?,
             usage_json: serde_json::to_string(&run.summary.usage)?,
-            history_json: run
-                .history
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
+            history_json: crate::records::review_run_history_json(run)?,
             history_status: run.summary.history_status.to_string(),
             history_archive_id: run.summary.history_archive_id.clone(),
             history_archived_at: run

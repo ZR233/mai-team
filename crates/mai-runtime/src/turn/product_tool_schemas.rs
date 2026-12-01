@@ -2,18 +2,20 @@ pub(crate) mod definitions;
 mod names;
 
 #[cfg(test)]
-use pl_protocol::ToolSpec;
+use pl_agent_tool::ToolDefinition;
 
 pub use names::*;
 
 #[cfg(test)]
-pub(crate) fn build_tool_specs() -> Vec<ToolSpec> {
-    definitions::builtin_tool_specs()
+pub(crate) fn build_tool_specs() -> Vec<ToolDefinition> {
+    crate::turn::product_tools::definitions()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pl_agent_tool::InputFormat;
+    use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
 
     #[test]
@@ -41,13 +43,9 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_GITHUB_API_REQUEST)
             .expect("github_api_request");
-        let ToolSpec::Function {
-            description,
-            input_schema,
-            ..
-        } = request
-        else {
-            panic!("github_api_request must be a function tool");
+        let description = request.description();
+        let InputFormat::JsonSchema(input_schema) = request.input() else {
+            panic!("github_api_request must be a JSON tool");
         };
         assert_eq!(
             input_schema.get("required"),
@@ -79,13 +77,9 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_READ_TOOL_ARTIFACT)
             .expect("read_tool_artifact");
-        let ToolSpec::Function {
-            description,
-            input_schema,
-            ..
-        } = artifact
-        else {
-            panic!("read_tool_artifact must be a function tool");
+        let description = artifact.description();
+        let InputFormat::JsonSchema(input_schema) = artifact.input() else {
+            panic!("read_tool_artifact must be a JSON tool");
         };
         let properties = input_schema
             .get("properties")
@@ -121,7 +115,7 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_QUEUE_PROJECT_REVIEW_PRS)
             .expect("queue_project_review_prs");
-        let ToolSpec::Function { input_schema, .. } = queue else {
+        let InputFormat::JsonSchema(input_schema) = queue.input() else {
             panic!("queue_project_review_prs must be a function tool");
         };
         let item_properties = input_schema
@@ -133,7 +127,7 @@ mod tests {
         assert!(!item_properties.contains_key("head_sha"));
     }
 
-    fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
-        tools.iter().map(ToolSpec::name).collect()
+    fn tool_names(tools: &[ToolDefinition]) -> Vec<&str> {
+        tools.iter().map(ToolDefinition::name).collect()
     }
 }

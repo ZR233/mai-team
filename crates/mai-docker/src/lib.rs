@@ -7,6 +7,7 @@ mod copy;
 mod environment;
 mod error;
 mod exec;
+mod executor;
 mod image;
 mod inspect;
 mod mount;
@@ -33,6 +34,7 @@ pub use environment::{
 };
 pub use error::{DockerError, Result};
 pub use exec::{CapturedExecOutput, ExecCaptureOptions, ExecOutput, SidecarParams};
+pub use executor::DockerExecutor;
 pub use image::{ImageRefreshOutcome, SnapshotImageFacts};
 pub use inspect::{
     ContainerEnvironmentFacts, ContainerHostFacts, ContainerMountFacts, ManagedContainer,

@@ -30,7 +30,7 @@ impl AgentRuntime {
         request: ReplaceProjectReferencesRequest,
     ) -> Result<ProjectReferenceConfiguration> {
         self.project(project_id).await?;
-        let saved = self.references.replace(project_id, request).await?;
+        let saved = self.references.replace(self, project_id, request).await?;
         self.events
             .publish(MaiProductEventKind::ProjectReferencesChanged {
                 project_id,
@@ -46,21 +46,9 @@ impl AgentRuntime {
         request: ApplyProjectReferencesRequest,
     ) -> Result<ProjectReferenceStatus> {
         self.project(project_id).await?;
-        let policy = request.policy;
-        self.references.request_apply(project_id, request).await?;
-        if policy == ReferenceApplyPolicy::StopAndApply {
-            // 重型换代仍限制为两个；停止请求不能排在其它 Agent 的 commit/create 后面。
-            for (agent_id, physical) in self
-                .deps
-                .store
-                .reference_agent_inventory(project_id)
-                .await?
-            {
-                if physical {
-                    self.cancel_reference_turn(agent_id).await?;
-                }
-            }
-        }
+        self.references
+            .request_apply_with_host(self, project_id, request)
+            .await?;
         self.project_reference_status(project_id, ReferenceStatusQuery::default())
             .await
     }
@@ -266,7 +254,9 @@ impl AgentRuntime {
         for receipt in self.deps.store.reference_operations().await? {
             latest.insert(receipt.operation.agent_id, receipt);
         }
+        let mut projects = HashSet::new();
         for receipt in latest.into_values() {
+            projects.insert(receipt.operation.project_id);
             match receipt.operation.phase {
                 ReferenceApplyPhase::Succeeded | ReferenceApplyPhase::Superseded => {}
                 ReferenceApplyPhase::Failed => {
@@ -277,15 +267,9 @@ impl AgentRuntime {
                     .into_iter()
                     .flatten()
                     {
-                        if self
-                            .deps
-                            .docker
-                            .inspect_container_environment(id)
-                            .await
-                            .is_ok()
-                        {
-                            self.deps.docker.stop_container(id).await?;
-                        }
+                        self.references
+                            .stop_owned_container(receipt.operation.agent_id, id)
+                            .await?;
                     }
                 }
                 ReferenceApplyPhase::WaitingIdle
@@ -296,14 +280,15 @@ impl AgentRuntime {
                 | ReferenceApplyPhase::Rebinding
                 | ReferenceApplyPhase::Publishing
                 | ReferenceApplyPhase::CleanupPending => {
-                    let project_id = receipt.operation.project_id;
                     if let Err(error) = self.references.run_operation(self.as_ref(), receipt).await
                     {
                         tracing::error!(%error, "启动恢复失败，保留阻塞");
                     }
-                    self.enqueue_superseding_references(project_id).await?;
                 }
             }
+        }
+        for project_id in projects {
+            self.enqueue_superseding_references(project_id).await?;
         }
         self.launch_reference_operations().await?;
         let shutdown = self.references.shutdown_token();

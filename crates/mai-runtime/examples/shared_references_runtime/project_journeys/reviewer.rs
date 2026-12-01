@@ -195,7 +195,7 @@ pub fn collect_calls(probe: &Probe, history: &ThreadTurnPage) -> Vec<ProbeCallFa
             observed: observed.is_some(),
             success: observed
                 .filter(|tool| tool.state().is_terminal())
-                .map(|tool| matches!(tool.state(), pl_protocol::ThreadToolState::Succeeded(_))),
+                .map(|tool| matches!(tool.state(), mai_protocol::ThreadToolState::Succeeded(_))),
             output_preview: output.chars().take(2048).collect(),
             output,
         });

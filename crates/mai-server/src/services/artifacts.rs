@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use mai_protocol::{ArtifactInfo, TaskId};
@@ -66,14 +66,14 @@ impl ArtifactService {
         let file_path = self.runtime.artifact_file_path(&artifact);
         let bytes = tokio::fs::read(&file_path).await?;
         Ok(DownloadFile {
-            bytes,
+            bytes: bytes.into(),
             filename: artifact.name,
         })
     }
 }
 
 pub(crate) struct DownloadFile {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Bytes,
     pub(crate) filename: String,
 }
 
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn download_file_response_has_correct_headers() {
         let file = DownloadFile {
-            bytes: vec![1, 2, 3],
+            bytes: Bytes::from_static(&[1, 2, 3]),
             filename: "data.bin".to_string(),
         };
         let resp = file.into_response();

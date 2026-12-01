@@ -46,6 +46,7 @@ impl From<mai_runtime::RuntimeError> for ApiError {
             | Model(_)
             | Thread(_)
             | SessionStore(_)
+            | History(_)
             | Store(_)
             | ProjectReviewRunFinalization { .. }
             | Io(_)

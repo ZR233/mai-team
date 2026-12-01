@@ -1,62 +1,49 @@
 import { useQuery } from "@tanstack/react-query"
 import { Check, Pencil } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
 
+import { selectableTextModels } from "@/api/account-types"
 import { api, jsonBody } from "@/api/client"
-import type { AgentDetail, ProviderModel } from "@/api/product-types"
-import { providersQuery } from "@/api/queries"
+import type { AgentConfigResponse, AgentDetail } from "@/api/product-types"
+import { accountsQuery, queryKeys } from "@/api/queries"
+import { ErrorState } from "@/components/page-state"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 
 export function AgentModelDialog({ agent, onSaved }: { agent: AgentDetail; onSaved(): Promise<unknown> }) {
-  const providers = useQuery(providersQuery())
   const [open, setOpen] = useState(false)
-  const [providerId, setProviderId] = useState(agent.provider_id)
-  const [model, setModel] = useState(agent.model)
-  const [reasoning, setReasoning] = useState(agent.reasoning_effort || "default")
+  const [reasoning, setReasoning] = useState("default")
   const [saving, setSaving] = useState(false)
+  const accounts = useQuery({ ...accountsQuery(), enabled: open })
+  const config = useQuery({ queryKey: queryKeys.agentConfig, queryFn: () => api<AgentConfigResponse>("/agent-config"), enabled: open })
+  const role = agent.role === "planner" || agent.role === "explorer" || agent.role === "reviewer" ? agent.role : "executor"
+  const route = config.data?.[role]
+  const account = accounts.data?.accounts.find((item) => item.id === route?.account_id)
+  const model = selectableTextModels(account?.models ?? []).find((item) => item.modelId === route?.model_id)
+  const sameRoute = route?.account_id === agent.provider_id && route?.model_id === agent.model
+  const candidates = model?.reasoning?.candidates ?? []
+  const selectedReasoning = candidates.includes(reasoning) ? reasoning : "default"
 
   useEffect(() => {
-    if (!open) return
-    setProviderId(agent.provider_id)
-    setModel(agent.model)
-    setReasoning(agent.reasoning_effort || "default")
-  }, [agent.model, agent.provider_id, agent.reasoning_effort, open])
-
-  const provider = providers.data?.providers.find((candidate) => candidate.id === providerId)
-  const selectedModel = provider?.models.find((candidate) => candidate.slug === model)
-  const reasoningOptions = useMemo(() => modelReasoningOptions(selectedModel), [selectedModel])
-
-  const selectProvider = (nextProviderId: string) => {
-    const next = providers.data?.providers.find((candidate) => candidate.id === nextProviderId)
-    const nextModel = next?.models[0]
-    setProviderId(nextProviderId)
-    setModel(nextModel?.slug || "")
-    setReasoning(defaultReasoning(nextModel))
-  }
-
-  const selectModel = (nextModelId: string) => {
-    const next = provider?.models.find((candidate) => candidate.slug === nextModelId)
-    setModel(nextModelId)
-    setReasoning(defaultReasoning(next))
-  }
+    if (open) setReasoning(sameRoute ? agent.reasoning_effort ?? "default" : "default")
+  }, [agent.reasoning_effort, open, sameRoute])
 
   const save = async () => {
-    if (!providerId || !model) return
+    if (!model || !account) return
     setSaving(true)
     try {
       await api(`/agents/${agent.id}`, {
         method: "PATCH",
-        ...jsonBody({ provider_id: providerId, model, reasoning_effort: reasoning === "default" ? null : reasoning }),
+        ...jsonBody({ account_id: account.id, model: model.modelId, reasoning_effort: selectedReasoning === "default" ? null : selectedReasoning }),
       })
       await onSaved()
       setOpen(false)
-      toast.success("Agent model updated")
+      toast.success("Agent model selection saved")
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error))
     } finally {
@@ -64,29 +51,19 @@ export function AgentModelDialog({ agent, onSaved }: { agent: AgentDetail; onSav
     }
   }
 
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild><Button variant="ghost" size="icon-sm" aria-label={`Edit model for ${agent.name}`}><Pencil data-icon="inline-start" /></Button></DialogTrigger>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader><DialogTitle>Agent model</DialogTitle><DialogDescription>Choose from the effective provider catalog returned by the server.</DialogDescription></DialogHeader>
-        {providers.isLoading && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner /> Loading providers…</div>}
-        {providers.error && <Alert variant="destructive"><AlertDescription>{providers.error.message}</AlertDescription></Alert>}
-        {providers.data && <FieldGroup>
-          <Field><FieldLabel>Provider</FieldLabel><Select value={providerId} onValueChange={selectProvider}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{providers.data.providers.map((item) => <SelectItem key={item.id} value={item.id}>{item.config.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-          <Field><FieldLabel>Model</FieldLabel><Select value={model} onValueChange={selectModel}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{(provider?.models ?? []).map((item) => <SelectItem key={item.slug} value={item.slug}>{item.display_name || item.slug}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-          <Field><FieldLabel>Reasoning</FieldLabel><Select value={reasoning} onValueChange={setReasoning}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup><SelectItem value="default">Provider default</SelectItem>{reasoningOptions.map((item) => <SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-        </FieldGroup>}
-        <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button disabled={saving || !providerId || !model} onClick={() => void save()}>{saving ? <Spinner data-icon="inline-start" /> : <Check data-icon="inline-start" />}{saving ? "Saving…" : "Apply"}</Button></DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function modelReasoningOptions(model?: ProviderModel) {
-  const effort = model?.parameters?.find((parameter) => parameter.name === "effort")
-  return (effort?.candidates ?? []).map((item) => ({ id: item, label: item }))
-}
-
-function defaultReasoning(model?: ProviderModel) {
-  return modelReasoningOptions(model)[0]?.id || "default"
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogTrigger asChild><Button variant="ghost" size="icon-sm" aria-label={`Edit model for ${agent.name}`}><Pencil data-icon="inline-start" /></Button></DialogTrigger>
+    <DialogContent className="sm:max-w-lg">
+      <DialogHeader><DialogTitle>Agent model</DialogTitle><DialogDescription>Save the model assigned to the {role} role for the next thread assembly.</DialogDescription></DialogHeader>
+      {(accounts.isLoading || config.isLoading) && <div className="flex items-center gap-2"><Spinner /> Loading model…</div>}
+      {accounts.error && <ErrorState error={accounts.error} retry={() => void accounts.refetch()} />}
+      {config.error && <ErrorState error={config.error} retry={() => void config.refetch()} />}
+      {account && model && <>
+        <div className="text-sm">{account.config.name} · {model.displayName || model.modelId}</div>
+        {candidates.length > 0 && <Field><FieldLabel>Reasoning</FieldLabel><Select value={selectedReasoning} onValueChange={setReasoning}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup><SelectItem value="default">Role default</SelectItem>{candidates.map((id) => <SelectItem key={id} value={id}>{id}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>}
+      </>}
+      {accounts.data && config.data && !model && <Alert variant="destructive"><AlertDescription>{account?.catalog_error ?? "The role's model route is unavailable. Update the route in Settings."}</AlertDescription></Alert>}
+      <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button disabled={saving || !model} onClick={() => void save()}>{saving ? <Spinner data-icon="inline-start" /> : <Check data-icon="inline-start" />}{saving ? "Saving…" : "Save"}</Button></DialogFooter>
+    </DialogContent>
+  </Dialog>
 }

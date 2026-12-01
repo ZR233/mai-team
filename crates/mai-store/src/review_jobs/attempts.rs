@@ -390,6 +390,7 @@ impl MaiStore {
                     } else {
                         None
                     };
+                    let history_json = crate::records::review_run_history_json(&run)?;
                     let changed = transaction.execute(
                         "UPDATE project_review_runs SET reviewer_agent_id = ?1, turn_id = ?2,
                             finished_at = ?3, status = ?4, outcome = ?5, review_event = ?6,
@@ -409,7 +410,7 @@ impl MaiStore {
                             run.summary.error,
                             run.summary.failure.map(|failure| serde_json::to_string(&failure)).transpose()?,
                             serde_json::to_string(&run.summary.usage)?,
-                            run.history.map(|history| serde_json::to_string(&history)).transpose()?,
+                            history_json,
                             run.summary.id.to_string(),
                             run.summary.history_status.to_string(),
                         ],

@@ -1,11 +1,7 @@
 use axum::body::Body;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use rust_embed::RustEmbed;
-
-#[derive(RustEmbed)]
-#[folder = "$OUT_DIR/static"]
-struct StaticAssets;
+const STATIC_ASSETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/static.rs"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpaFallback {
@@ -30,10 +26,10 @@ pub(crate) async fn static_fallback(uri: Uri) -> Response {
 
 fn embedded_asset_response(path: &str, fallback: SpaFallback) -> Response {
     let asset_path = if path.is_empty() { "index.html" } else { path };
-    let (served_path, asset) = match StaticAssets::get(asset_path) {
+    let (served_path, asset) = match static_asset(asset_path) {
         Some(asset) => (asset_path, asset),
         None if fallback.is_enabled() && !asset_path.contains('.') => {
-            match StaticAssets::get("index.html") {
+            match static_asset("index.html") {
                 Some(asset) => ("index.html", asset),
                 None => {
                     return (StatusCode::NOT_FOUND, "embedded index.html not found")
@@ -48,10 +44,17 @@ fn embedded_asset_response(path: &str, fallback: SpaFallback) -> Response {
         .essence_str()
         .to_string();
 
-    let mut response = Response::new(Body::from(asset.data.into_owned()));
+    let mut response = Response::new(Body::from(asset));
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type.parse().unwrap());
     *response.status_mut() = StatusCode::OK;
     response
+}
+
+fn static_asset(path: &str) -> Option<&'static [u8]> {
+    let index = STATIC_ASSETS
+        .binary_search_by_key(&path, |(name, _)| *name)
+        .ok()?;
+    Some(STATIC_ASSETS[index].1)
 }

@@ -2,6 +2,9 @@
 """启动装配测试的有状态 Docker 替身；只模拟被本用例使用的 inspect/创建契约。"""
 import copy
 import json
+import os
+import select
+import socket
 import sys
 import uuid
 from pathlib import Path
@@ -28,6 +31,25 @@ def mount(specification):
     return actual, configured
 
 command = arguments[0]
+if command == 'exec' and '--stdio' in arguments:
+    with socket.create_connection(('127.0.0.1', EXECUTOR_PORT)) as io:
+        sources = [io, sys.stdin.fileno()]
+        while True:
+            ready, _, _ = select.select(sources, [], [])
+            if io in ready:
+                data = io.recv(65536)
+                if not data:
+                    break
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            if sys.stdin.fileno() in ready:
+                data = os.read(sys.stdin.fileno(), 65536)
+                if data:
+                    io.sendall(data)
+                else:
+                    io.shutdown(socket.SHUT_WR)
+                    sources.remove(sys.stdin.fileno())
+    sys.exit(0)
 if command == 'ps':
     print('\n'.join(state))
 elif command == 'image':

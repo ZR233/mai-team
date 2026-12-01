@@ -92,6 +92,7 @@ pub(crate) fn thread_seed(
                 text: Arc::from(instructions.user.as_str()),
             }],
             tool_calls: Vec::new(),
+            tool_data: Default::default(),
         });
     }
 
@@ -122,5 +123,6 @@ fn instruction_record(thread_id: &str, index: usize, label: &str, text: String) 
             text: Arc::from(text.as_str()),
         }],
         tool_calls: Vec::new(),
+        tool_data: Default::default(),
     }
 }

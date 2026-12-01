@@ -5,8 +5,9 @@ import { Link } from "react-router-dom"
 import { toast } from "sonner"
 
 import { api, jsonBody } from "@/api/client"
-import type { AgentConfigResponse, AgentModelPreference, ProviderInstance } from "@/api/product-types"
-import { providersQuery, queryKeys } from "@/api/queries"
+import type { AgentConfigResponse, AgentModelPreference, AccountInstance } from "@/api/product-types"
+import { selectableTextModels } from "@/api/account-types"
+import { accountsQuery, queryKeys } from "@/api/queries"
 import { EmptyState, ErrorState, LoadingState } from "@/components/page-state"
 import { StatusBadge } from "@/components/status"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -30,19 +31,20 @@ type RoleForm = Record<RoleId, AgentModelPreference>
 
 export function RolesSection() {
   const queryClient = useQueryClient()
-  const providers = useQuery(providersQuery())
+  const accounts = useQuery(accountsQuery())
   const config = useQuery({ queryKey: queryKeys.agentConfig, queryFn: () => api<AgentConfigResponse>("/agent-config") })
-  const initial = useMemo(() => buildForm(config.data, providers.data?.providers ?? []), [config.data, providers.data])
+  const initial = useMemo(() => buildForm(config.data, accounts.data?.accounts ?? []), [config.data, accounts.data])
   const [form, setForm] = useState<RoleForm | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   useEffect(() => { setForm(initial) }, [initial])
 
-  if (providers.isLoading || config.isLoading || !form) return <LoadingState rows={7} />
-  if (providers.error) return <ErrorState error={providers.error} retry={() => void providers.refetch()} />
+  if (accounts.isLoading || config.isLoading) return <LoadingState rows={7} />
+  if (accounts.error) return <ErrorState error={accounts.error} retry={() => void accounts.refetch()} />
   if (config.error) return <ErrorState error={config.error} retry={() => void config.refetch()} />
-  const instances = providers.data?.providers ?? []
-  if (instances.length === 0) return <><SettingsHeader title="Role Models" description="Assign a provider and model to each runtime role." /><SettingsBody><EmptyState title="No providers configured" description="Create a provider instance before assigning role routes." action={<Button asChild><Link to="/providers">Open Providers</Link></Button>} /></SettingsBody></>
+  const instances = accounts.data?.accounts ?? []
+  if (instances.length === 0) return <><SettingsHeader title="Role Models" description="Assign a account and model to each runtime role." /><SettingsBody><EmptyState title="No accounts configured" description="Create a account instance before assigning role routes." action={<Button asChild><Link to="/accounts">Open Accounts</Link></Button>} /></SettingsBody></>
+  if (!form) return <LoadingState rows={7} />
   const dirty = JSON.stringify(form) !== JSON.stringify(initial)
 
   const save = async () => {
@@ -55,23 +57,23 @@ export function RolesSection() {
   }
 
   return <>
-    <SettingsHeader title="Role Models" description="Assign model profiles to planner, explorer, executor, and reviewer roles." status={<StatusBadge status={roles.every(({ id }) => form[id].provider && form[id].model) ? "ready" : "incomplete"} />} />
+    <SettingsHeader title="Role Models" description="Assign model profiles to planner, explorer, executor, and reviewer roles." status={<StatusBadge status={roles.every(({ id }) => form[id].account_id && form[id].model_id) ? "ready" : "incomplete"} />} />
     <SettingsBody>
       <div className="hidden overflow-hidden rounded-lg border md:block"><Table><TableHeader><TableRow><TableHead className="w-[42%]">Role & responsibility</TableHead><TableHead>Model profile</TableHead></TableRow></TableHeader><TableBody>
         {roles.map(({ id, label, description, icon: Icon }) => {
-          const provider = instances.find((candidate) => candidate.id === form[id].provider) ?? instances[0]
-          const model = provider?.models.find((candidate) => candidate.slug === form[id].model)
+          const account = instances.find((candidate) => candidate.id === form[id].account_id)
+          const model = account?.models.find((candidate) => candidate.modelId === form[id].model_id)
           return <TableRow key={id}>
-            <TableCell><RoleIdentity label={label} description={description} icon={Icon} provider={provider} model={model} preference={form[id]} /></TableCell>
+            <TableCell><RoleIdentity label={label} description={description} icon={Icon} account={account} model={model} preference={form[id]} /></TableCell>
             <TableCell><RoleSelects preference={form[id]} instances={instances} onChange={(preference) => setForm({ ...form, [id]: preference })} /></TableCell>
           </TableRow>
         })}
       </TableBody></Table></div>
       <div className="grid gap-3 md:hidden">
         {roles.map(({ id, label, description, icon }) => {
-          const provider = instances.find((candidate) => candidate.id === form[id].provider) ?? instances[0]
-          const model = provider?.models.find((candidate) => candidate.slug === form[id].model)
-          return <section key={id} className="rounded-lg border p-4"><RoleIdentity label={label} description={description} icon={icon} provider={provider} model={model} preference={form[id]} /><RoleSelects className="mt-4" preference={form[id]} instances={instances} onChange={(preference) => setForm({ ...form, [id]: preference })} /></section>
+          const account = instances.find((candidate) => candidate.id === form[id].account_id)
+          const model = account?.models.find((candidate) => candidate.modelId === form[id].model_id)
+          return <section key={id} className="rounded-lg border p-4"><RoleIdentity label={label} description={description} icon={icon} account={account} model={model} preference={form[id]} /><RoleSelects className="mt-4" preference={form[id]} instances={instances} onChange={(preference) => setForm({ ...form, [id]: preference })} /></section>
         })}
       </div>
       {config.data?.validation_error && <Alert variant="destructive" className="mt-3"><AlertDescription>{config.data.validation_error}</AlertDescription></Alert>}
@@ -80,55 +82,57 @@ export function RolesSection() {
   </>
 }
 
-function RoleIdentity({ label, description, icon: Icon, provider, model, preference }: {
+function RoleIdentity({ label, description, icon: Icon, account, model, preference }: {
   label: string
   description: string
   icon: typeof Bot
-  provider?: ProviderInstance
-  model?: ProviderInstance["models"][number]
+  account?: AccountInstance
+  model?: AccountInstance["models"][number]
   preference: AgentModelPreference
 }) {
-  return <div className="flex items-start gap-3"><Avatar className="size-9 rounded-lg"><AvatarFallback className="rounded-lg"><Icon className="size-4" /></AvatarFallback></Avatar><span className="min-w-0"><strong className="text-sm">{label}</strong><small className="mt-1 block text-xs leading-5 text-muted-foreground">{description}</small><span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">{provider?.config.name} · {model?.display_name || model?.slug} · {preference.effort || reasoningDefault(model) || "default"}</span></span></div>
+  return <div className="flex items-start gap-3"><Avatar className="size-9 rounded-lg"><AvatarFallback className="rounded-lg"><Icon className="size-4" /></AvatarFallback></Avatar><span className="min-w-0"><strong className="text-sm">{label}</strong><small className="mt-1 block text-xs leading-5 text-muted-foreground">{description}</small><span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground">{account?.config.name} · {model?.displayName || preference.model_id} · {preference.effort || reasoningDefault(model) || "default"}</span></span></div>
 }
 
 function RoleSelects({ preference, instances, onChange, className }: {
   preference: AgentModelPreference
-  instances: ProviderInstance[]
+  instances: AccountInstance[]
   onChange(preference: AgentModelPreference): void
   className?: string
 }) {
   const fieldId = useId()
-  const provider = instances.find((candidate) => candidate.id === preference.provider) ?? instances[0]
-  const model = provider?.models.find((candidate) => candidate.slug === preference.model)
+  const account = instances.find((candidate) => candidate.id === preference.account_id)
+  const models = selectableTextModels(account?.models ?? [])
+  const model = models.find((candidate) => candidate.modelId === preference.model_id)
   const reasoning = reasoningOptions(model)
-  const changeProvider = (providerId: string) => {
-    const next = instances.find((candidate) => candidate.id === providerId)
-    const modelId = next?.models.some((candidate) => candidate.slug === preference.model) ? preference.model : next?.models[0]?.slug || ""
-    onChange({ provider: providerId, model: modelId, effort: reasoningDefault(next?.models.find((candidate) => candidate.slug === modelId)) })
+  const changeAccount = (accountId: string) => {
+    const next = instances.find((candidate) => candidate.id === accountId)
+    const eligible = selectableTextModels(next?.models ?? [])
+    const modelId = eligible.find((candidate) => candidate.modelId === preference.model_id)?.modelId ?? eligible[0]?.modelId ?? ""
+    onChange({ account_id: accountId, model_id: modelId, effort: null })
   }
-  const changeModel = (modelId: string) => onChange({ ...preference, model: modelId, effort: reasoningDefault(provider?.models.find((candidate) => candidate.slug === modelId)) })
+  const changeModel = (modelId: string) => onChange({ ...preference, model_id: modelId, effort: null })
   return <FieldGroup className={cn("gap-3 md:grid md:grid-cols-3", className)}>
-    <Field><FieldLabel htmlFor={`${fieldId}-provider`}>Provider</FieldLabel><Select value={provider?.id} onValueChange={changeProvider}><SelectTrigger id={`${fieldId}-provider`} className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{instances.map((item) => <SelectItem key={item.id} value={item.id}>{item.config.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-    <Field><FieldLabel htmlFor={`${fieldId}-model`}>Model</FieldLabel><Select value={preference.model} onValueChange={changeModel}><SelectTrigger id={`${fieldId}-model`} className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{provider?.models.map((item) => <SelectItem key={item.slug} value={item.slug}>{item.display_name || item.slug}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+    <Field><FieldLabel htmlFor={`${fieldId}-account`}>Account</FieldLabel><Select value={preference.account_id} onValueChange={changeAccount}><SelectTrigger id={`${fieldId}-account`} className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{instances.map((item) => <SelectItem key={item.id} value={item.id}>{item.config.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+    <Field><FieldLabel htmlFor={`${fieldId}-model`}>Model</FieldLabel><Select value={preference.model_id} onValueChange={changeModel}><SelectTrigger id={`${fieldId}-model`} className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{preference.model_id && !model && <SelectItem value={preference.model_id} disabled>{preference.model_id} (unavailable)</SelectItem>}{models.map((item) => <SelectItem key={item.modelId} value={item.modelId}>{item.displayName || item.modelId}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
     <Field><FieldLabel htmlFor={`${fieldId}-reasoning`}>Reasoning</FieldLabel>{reasoning.length > 0 ? <Select value={preference.effort || "default"} onValueChange={(value: string) => onChange({ ...preference, effort: value === "default" ? null : value })}><SelectTrigger id={`${fieldId}-reasoning`} className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup><SelectItem value="default">Model default</SelectItem>{reasoning.map((value) => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectGroup></SelectContent></Select> : <div className="flex h-8 items-center text-xs text-muted-foreground">Not configurable</div>}</Field>
   </FieldGroup>
 }
 
-function buildForm(config: AgentConfigResponse | undefined, providers: ProviderInstance[]): RoleForm | null {
-  if (!config && providers.length === 0) return null
-  const fallback = providers[0]
+function buildForm(config: AgentConfigResponse | undefined, accounts: AccountInstance[]): RoleForm | null {
+  if (!config && accounts.length === 0) return null
+  const fallback = accounts[0]
   const preference = (role: RoleId): AgentModelPreference => config?.[role] ?? {
-    provider: fallback?.id ?? "",
-    model: fallback?.models[0]?.slug ?? "",
+    account_id: fallback?.id ?? "",
+    model_id: selectableTextModels(fallback?.models ?? [])[0]?.modelId ?? "",
     effort: null,
   }
   return { planner: preference("planner"), explorer: preference("explorer"), executor: preference("executor"), reviewer: preference("reviewer") }
 }
 
-function reasoningOptions(model?: ProviderInstance["models"][number]) {
-  return model?.parameters?.find((parameter) => parameter.name === "effort")?.candidates ?? []
+function reasoningOptions(model?: AccountInstance["models"][number]) {
+  return model?.reasoning?.candidates ?? []
 }
 
-function reasoningDefault(model?: ProviderInstance["models"][number]) {
-  return reasoningOptions(model)[0] ?? null
+function reasoningDefault(model?: AccountInstance["models"][number]) {
+  return model?.reasoning?.default ?? null
 }

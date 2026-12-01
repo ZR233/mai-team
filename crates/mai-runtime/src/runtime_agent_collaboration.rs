@@ -2,7 +2,7 @@
 //!
 //! 本模块只实现 [`pl_tool::collaboration::thread::AgentControlHost`] 背后的产品语义：按
 //! `profile_id` 解析冻结的产品 Profile、canonical 角色与配置模型，创建并装配 canonical child
-//! Thread，投递 PL inbox 消息，校验 parent/descendant 关系，并按 disposition 关闭子树。工具前端
+//! Thread，投递 PL inbox 消息，校验 parent/descendant 关系，并关闭子树。工具前端
 //! 的 JSON 解析、消息身份与 `foreground()` 调度属于 pl-tool，本模块不复制它们，也不定义任何
 //! 兼容层。
 //!
@@ -20,7 +20,10 @@ use pl_core::context::{AgentMessageKind, ContextContent, OpaquePayload};
 use pl_core::thread::ThreadLifecycle;
 use pl_core::thread::inbox::ThreadMessage;
 use pl_protocol::AgentWorkspaceAssignmentSnapshot;
-use pl_tool::collaboration::thread::AgentWorkspaceDisposition;
+use pl_tool::collaboration::{
+    control::{AgentCloseOutcome, AgentCloseResult, AgentWorktreeCleanup},
+    thread::AgentCloseOptions,
+};
 
 use crate::runtime_provisioning::{AgentCreationIdentity, AgentCreationRequest};
 
@@ -36,6 +39,8 @@ const CHILD_AGENT_NAMESPACE: Uuid = Uuid::from_u128(0x6d616900_00000000_00000000
 /// 需要的产品事实。
 pub(crate) struct SpawnChildRequest {
     pub(crate) caller: AgentId,
+    /// 调用方工具装配时冻结的父容器，实际克隆前还须核对原 generation 的租约。
+    pub(crate) parent_container_id: String,
     pub(crate) call_id: String,
     pub(crate) profile_id: String,
     pub(crate) role: AgentRole,
@@ -53,6 +58,8 @@ pub(crate) struct SpawnedChild {
     pub(crate) workspace: AgentWorkspaceAssignmentSnapshot,
     /// 初始消息的受理序号；child 已经存在且仍在运行时为 `None`。
     pub(crate) message_sequence: Option<u64>,
+    /// 产品已发布后的首条消息失败；保留 child 身份，交给 PL 原生作者编码部分成功收据。
+    pub(crate) message_error: Option<RuntimeError>,
 }
 
 /// `list_agents` 面向模型的一行；状态来自驻留 Thread 的 canonical 首帧。
@@ -259,8 +266,8 @@ impl AgentRuntime {
 
     /// 幂等创建 child 产品 Agent、装配 canonical Thread 并提交稳定身份的初始消息。
     ///
-    /// 失败时创建租约回收全部产品资源；child 已经存在时不会创建第二个 Agent，只在它空闲时重投
-    /// 递同一条初始消息（core 按消息 id 返回原收据）。
+    /// 发布前的失败由创建租约回收；发布后的投递失败返回带错误的真实 child 收据。
+    /// 已有 child 只凭原始受理收据唤醒，不把历史缺失解释成可以再次受理。
     pub(crate) async fn spawn_child_agent(
         self: &Arc<Self>,
         request: SpawnChildRequest,
@@ -282,18 +289,23 @@ impl AgentRuntime {
             )));
         }
         if let Some(existing) = self.existing_child(child_id, &request).await? {
-            let sequence = self.resume_existing_child(existing, &request).await?;
+            let delivery = self.resume_existing_child(existing, &request).await;
+            let (message_sequence, message_error) = match delivery {
+                Ok(sequence) => (Some(sequence), None),
+                Err(error) => (None, Some(error)),
+            };
             return Ok(SpawnedChild {
                 agent_id: existing,
                 workspace: request.workspace,
-                message_sequence: sequence,
+                message_sequence,
+                message_error,
             });
         }
 
         let parent = self.agent(request.caller).await?;
         let parent_summary = parent.summary.read().await.clone();
-        // 父容器必须先驻留：child 容器从父容器克隆，父子 Thread 关系是产品事实。
-        let parent_container_id = self.container_id(request.caller).await?;
+        // 以当前工具包绑定的父容器为克隆源。旧调用不能自动切换到新容器。
+        let parent_container_id = request.parent_container_id.clone();
         let resource = self
             .create_agent_resource(AgentCreationRequest {
                 agent_id: child_id,
@@ -322,47 +334,97 @@ impl AgentRuntime {
             .await?;
         self.register_prepared_child_agent(resource).await?;
 
-        let resident = self.ensure_thread(child_id).await?;
-        let sequence = resident
-            .handle
-            .send_message_and_continue(
-                initial_child_message(request.caller, &request.call_id, &request.message),
-                resident.input_driver,
-            )
-            .await?;
+        // child 已发布；消息投递或持久化失败都必须保留真实 child 收据。
+        let delivery: Result<_> = async {
+            let resident = self.ensure_thread(child_id).await?;
+            let sequence = resident
+                .handle
+                .send_message_and_continue(
+                    initial_child_message(request.caller, &request.call_id, &request.message),
+                    resident.input_driver,
+                )
+                .await?;
+            Ok((sequence, resident))
+        }
+        .await;
+        let (message_sequence, message_error) = match delivery {
+            Ok((sequence, resident)) => (
+                Some(sequence),
+                resident
+                    .session
+                    .flush_history()
+                    .await
+                    .err()
+                    .map(RuntimeError::SessionStore),
+            ),
+            Err(error) => (None, Some(error)),
+        };
         Ok(SpawnedChild {
             agent_id: child_id,
             workspace: request.workspace,
-            message_sequence: Some(sequence),
+            message_sequence,
+            message_error,
         })
     }
 
-    /// 以 leaf→root 顺序关闭 `target` 的整棵子树。
+    /// 以 leaf→root 顺序关闭子树，逐个返回真实关闭结果；不把 force 解释成产品资源删除。
     ///
-    /// `Preserve` 保留产品记录与工作区：只关闭 canonical Thread 并停止执行环境，容器、
-    /// binding、`container_id` 收据与工作区卷都留给后续 `ensure` 复用。
-    /// `Cleanup` 是明确授权的资源删除，在整棵树停止之后交给 `delete_agent` 统一处理——
-    /// child-first、每个节点在自己的生命周期锁内按精确容器 ID 清理容器与 sidecar，再回收
-    /// 工作区卷与产品记录。两种 disposition 都在 canonical Thread 关闭失败时保留原 owner，
-    /// 调用方可以用同一 `target` 重试。调用方必须已经在更上层建立持久化屏障。
+    /// 当前 directory/unrestricted 模式没有独立 worktree 可清理。遇到外部 worktree/review
+    /// 收据时在任何关闭动作前拒绝，保留工作区给有对应实现的所有者。后台终态报告另行补投，
+    /// 不在关闭路径建立绕过 reference hold 的恢复入口。
     pub(crate) async fn close_agent_tree(
         self: &Arc<Self>,
         target: AgentId,
-        disposition: AgentWorkspaceDisposition,
-    ) -> Result<()> {
+        _options: AgentCloseOptions,
+    ) -> Result<AgentCloseOutcome> {
         let order = descendant_close_order(target, self.agent_descendants(target).await);
-        for agent_id in order {
-            self.close_agent_keeping_workspace(agent_id).await?;
-            let summary = self.agent(agent_id).await?.summary.read().await.clone();
-            if summary.parent_id.is_some() && summary.review_run_id.is_none() {
-                self.reconcile_child_reports(agent_id).await?;
+        for agent_id in &order {
+            let agent = self.agent(*agent_id).await?;
+            let summary = agent.summary.read().await;
+            if summary.review_run_id.is_some()
+                || summary.workspace.as_ref().is_some_and(|assignment| {
+                    matches!(
+                        assignment.mode,
+                        pl_protocol::AgentWorkspaceMode::Worktree
+                            | pl_protocol::AgentWorkspaceMode::Review
+                    )
+                })
+            {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "agent `{agent_id}` has no supported directory close binding"
+                )));
             }
         }
-        if matches!(disposition, AgentWorkspaceDisposition::Cleanup) {
-            // 容器必须先于工作区卷删除：卷还被环境容器挂载时无法回收。
-            self.delete_agent(target).await?;
+        let mut outcome = AgentCloseOutcome {
+            target: target.to_string(),
+            agents: Vec::new(),
+            error: None,
+        };
+        for agent_id in order {
+            let mut closed = AgentCloseResult {
+                agent_id: agent_id.to_string(),
+                execution_closed: false,
+                worktree_cleanup: AgentWorktreeCleanup::NotApplicable,
+            };
+            let result: Result<()> = async {
+                self.state.thread_subscriptions.invalidate(agent_id).await;
+                self.close_thread(agent_id).await?;
+                closed.execution_closed = true;
+                // 执行环境停止失败时仍返回已经关闭的真实 Thread 收据，保留原资源供重试。
+                self.close_agent(agent_id).await
+            }
+            .await;
+            outcome.agents.push(closed);
+            if let Err(error) = result {
+                outcome.error = Some(pl_protocol::StateError {
+                    code: "mai.agent.close_failed".into(),
+                    message: error.to_string(),
+                    retryable: true,
+                });
+                break;
+            }
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// 解析一个已经存在的确定性 child；父子关系或 Profile 不一致时显式失败。
@@ -387,56 +449,61 @@ impl AgentRuntime {
                 summary.profile_id, request.profile_id
             )));
         }
+        if summary.role != Some(request.role)
+            || summary.workspace.as_ref() != Some(&request.workspace)
+            || record.system_prompt.as_deref() != Some(request.system_prompt.as_str())
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "deterministic child `{child_id}` has different frozen creation facts"
+            )));
+        }
         Ok(Some(child_id))
     }
 
-    /// 已有的 child 不重新创建；只在它空闲时重投递同身份的初始消息。
+    /// 已有 child 不重新创建；空闲时只唤醒持久原始收据证明的那条消息。
     async fn resume_existing_child(
         &self,
         child_id: AgentId,
         request: &SpawnChildRequest,
-    ) -> Result<Option<u64>> {
+    ) -> Result<u64> {
         let resident = self.ensure_thread(child_id).await?;
         let snapshot = resident.handle.snapshot();
         if snapshot.lifecycle != ThreadLifecycle::Open
             || thread_projection::status(&snapshot) != ThreadStatus::Idle
         {
-            return Ok(None);
+            return Err(RuntimeError::InvalidInput(format!(
+                "child `{child_id}` is not an open idle owner; refusing to restart its initial task"
+            )));
         }
         let message = initial_child_message(request.caller, &request.call_id, &request.message);
-        self.await_agent_durable(child_id, snapshot.commit_sequence)
-            .await?;
-        if let Some((sequence, digest)) = self
-            .accepted_message_identity(child_id, &message.id, &message.source_id)
+        resident
+            .session
+            .flush_history()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
+        if let Some(receipt) = resident
+            .session
+            .history()
+            .inbox_receipt(&message.id)
             .await?
         {
-            if digest != message.digest() {
-                return Err(RuntimeError::InvalidInput(format!(
-                    "child `{child_id}` accepted the initial message id with different content"
-                )));
-            }
-            let woken = resident
+            receipt.verify_message(&message)?;
+            resident
                 .handle
-                .wake_accepted_message(&message.id, sequence, resident.input_driver)
+                .wake_accepted_message(&message.id, receipt.sequence, resident.input_driver)
                 .await?;
-            return Ok(woken.then_some(sequence));
+            resident
+                .session
+                .flush_history()
+                .await
+                .map_err(RuntimeError::SessionStore)?;
+            // 已消费也仍是先前受理的原收据；不把未唤醒误报成未受理。
+            return Ok(receipt.sequence);
         }
-        let sequence = resident
-            .handle
-            .send_message_and_continue(message, resident.input_driver)
-            .await?;
-        Ok(Some(sequence))
-    }
-
-    /// 关闭一个 Agent 的 canonical Thread，并只停止（不删除）它的执行环境。
-    ///
-    /// 容器、binding、`container_id` 收据与工作区都保留：下一次 `ensure` 会按同一 binding
-    /// 重新验证并复用同一环境，而不是退回基础镜像重建。关闭 canonical Thread 失败时原 owner
-    /// 仍在，调用方可以用同一 id 重试。
-    async fn close_agent_keeping_workspace(&self, agent_id: AgentId) -> Result<()> {
-        self.state.thread_subscriptions.invalidate(agent_id).await;
-        self.close_thread(agent_id).await?;
-        self.close_agent(agent_id).await
+        // History 没有发布原始受理收据时，不能把缺失解释成从未投递并重新受理。
+        Err(RuntimeError::InvalidInput(format!(
+            "child `{child_id}` has no durable original message receipt; refusing replay"
+        )))
     }
 
     fn profile_by_id(&self, profile_id: &str) -> Option<AgentProfile> {

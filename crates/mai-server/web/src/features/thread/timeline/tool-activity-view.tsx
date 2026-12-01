@@ -111,15 +111,15 @@ function OutcomeIcon({ outcome }: { outcome: ToolOutcome }) {
   return null
 }
 
-function ArtifactList({ artifacts }: { artifacts: { id?: string; label: string }[] }) {
+function ArtifactList({ artifacts }: { artifacts: ToolActivity["artifacts"] }) {
   return (
     <section className="flex flex-col gap-1.5">
       <h5 className="text-xs font-medium text-muted-foreground">Artifacts</h5>
       <ul className="flex flex-col gap-1">
         {artifacts.map((artifact, index) => (
           <li key={index}>
-            {artifact.id
-              ? <a className="flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs hover:bg-muted/45" href={`/artifacts/${encodeURIComponent(artifact.id)}/download`} download>
+            {artifact.downloadUrl
+              ? <a className="flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs hover:bg-muted/45" href={artifact.downloadUrl} download>
                   <FileOutput className="size-3.5 text-muted-foreground" aria-hidden="true" />
                   {artifact.label}
                   <Download className="ml-auto size-3 text-muted-foreground" aria-hidden="true" />

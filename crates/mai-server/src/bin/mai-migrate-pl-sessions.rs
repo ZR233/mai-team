@@ -1,12 +1,18 @@
-//! 显式检查、备份并迁移会话；普通服务打开旧库时不会执行这些动作。
+//! 显式检查、准备和旁路导入旧 PL 会话。
+
+#[path = "../maintenance/offline.rs"]
+mod offline;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mai_server::maintenance::{check_pl_sessions, migrate_pl_sessions};
+use offline::{
+    activate_pl_sessions, check_pl_sessions, migrate_pl_sessions, prepare_pl_sessions,
+    restore_pl_sessions,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "停服后检查、备份并迁移 Mai 的 PL 会话；不改产品库")]
+#[command(about = "停服后检查、旁路导入或切换 Mai 的旧 PL 会话")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -18,7 +24,27 @@ enum Command {
         #[arg(long)]
         data_path: PathBuf,
     },
+    Prepare {
+        #[arg(long)]
+        data_path: PathBuf,
+        #[arg(long)]
+        backup_directory: PathBuf,
+    },
     Migrate {
+        #[arg(long)]
+        data_path: PathBuf,
+        #[arg(long)]
+        backup_directory: PathBuf,
+    },
+    /// 将已验证的旁路会话逐库切入产品目录。
+    Activate {
+        #[arg(long)]
+        data_path: PathBuf,
+        #[arg(long)]
+        backup_directory: PathBuf,
+    },
+    /// 复原尚未写入新数据的已切换会话。
+    Restore {
         #[arg(long)]
         data_path: PathBuf,
         #[arg(long)]
@@ -29,12 +55,34 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let report = match Cli::parse().command {
-        Command::Check { data_path } => check_pl_sessions(&data_path)?,
+        Command::Check { data_path } => {
+            serde_json::to_string_pretty(&check_pl_sessions(&data_path)?)?
+        }
+        Command::Prepare {
+            data_path,
+            backup_directory,
+        } => serde_json::to_string_pretty(
+            &prepare_pl_sessions(&data_path, &backup_directory).await?,
+        )?,
         Command::Migrate {
             data_path,
             backup_directory,
-        } => migrate_pl_sessions(&data_path, &backup_directory).await?,
+        } => serde_json::to_string_pretty(
+            &migrate_pl_sessions(&data_path, &backup_directory).await?,
+        )?,
+        Command::Activate {
+            data_path,
+            backup_directory,
+        } => serde_json::to_string_pretty(
+            &activate_pl_sessions(&data_path, &backup_directory).await?,
+        )?,
+        Command::Restore {
+            data_path,
+            backup_directory,
+        } => serde_json::to_string_pretty(
+            &restore_pl_sessions(&data_path, &backup_directory).await?,
+        )?,
     };
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    println!("{report}");
     Ok(())
 }

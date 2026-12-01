@@ -448,6 +448,8 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
         RuntimeError::Docker(error) => match error {
             mai_docker::DockerError::NotAvailable(_)
             | mai_docker::DockerError::CommandFailed(_)
+            | mai_docker::DockerError::Executor(_)
+            | mai_docker::DockerError::ExecutorCleanup(_)
             | mai_docker::DockerError::Io(_)
             | mai_docker::DockerError::Cancelled => (
                 ProjectReviewFailureCategory::Workspace,
@@ -477,6 +479,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
         RuntimeError::Store(_)
         | RuntimeError::Thread(_)
         | RuntimeError::SessionStore(_)
+        | RuntimeError::History(_)
         | RuntimeError::ProjectReviewRunFinalization { .. }
         | RuntimeError::PullRequestStateRefresh(_) => (
             ProjectReviewFailureCategory::Internal,
@@ -572,17 +575,6 @@ fn model_runtime_failure(
             Some("provider_capacity".to_string()),
             None,
             retryable_disposition(None),
-        ),
-        pl_protocol::PureError::TransientModelTransport {
-            retry_after_ms,
-            code,
-            http_status,
-            ..
-        } => (
-            ProjectReviewFailureCategory::Provider,
-            code.clone(),
-            *http_status,
-            retryable_disposition(*retry_after_ms),
         ),
         pl_protocol::PureError::Io(_) | pl_protocol::PureError::HttpError(_) => (
             ProjectReviewFailureCategory::Provider,
@@ -843,20 +835,23 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_structured_provider_capacity_retry() {
-        let error = RuntimeError::Model(pl_protocol::PureError::TransientModelTransport {
-            message: "server is overloaded".to_string(),
-            retry_after_ms: Some(12_000),
-            code: Some("server_is_overloaded".to_string()),
-            http_status: Some(503),
-        });
+        let mut failure = pl_protocol::ProviderFailure::new(
+            pl_protocol::ProviderFailureKind::ServiceBusy,
+            "server is overloaded",
+            pl_protocol::RetryDisposition::Retryable {
+                retry_after_ms: Some(12_000),
+            },
+        );
+        failure.code = Some("server_is_overloaded".into());
+        failure.http_status = Some(503);
+        let error = RuntimeError::Model(failure.into());
 
         assert_eq!(
             ProjectReviewFailure {
                 category: ProjectReviewFailureCategory::Provider,
                 code: Some("server_is_overloaded".to_string()),
                 http_status: Some(503),
-                message: "model error: transient model transport error: server is overloaded"
-                    .to_string(),
+                message: "model error: LLM provider error: server is overloaded".to_string(),
                 retry: pl_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(12_000),
                 },

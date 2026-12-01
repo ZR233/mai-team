@@ -7,19 +7,19 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use mai_protocol::ThreadTextChannel;
 use mai_protocol::{AgentId, ThreadTurnHistory};
 use pl_core::context::{ContextContent, OpaquePayload};
-use pl_core::persistence::ThreadEffectQuery;
 use pl_core::thread::{ThreadLifecycle, inbox::ThreadMessage};
-use pl_protocol::ThreadTextChannel;
+use pl_studio_runtime::history::{HistoryDemand, HistoryReader};
 
-use crate::thread_projection::project_turn_history_from_effects;
+use crate::thread_projection::read_turn_page;
 use crate::{AgentRuntime, Result, RuntimeError};
 
-const EFFECT_PAGE_LIMIT: usize = 256;
+const HISTORY_PAGE_LIMIT: usize = 64;
 const REPORT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// 启动时补冷历史，以后按已提交 effect 水位观察新终态；循环不持有 Runtime 的强引用。
+/// 启动时补冷历史，以后按 PL History 水位观察终态；循环不持有 Runtime 的强引用。
 pub(crate) async fn run_child_report_loop(owner: Weak<AgentRuntime>) {
     let mut interval = tokio::time::interval(REPORT_POLL_INTERVAL);
     loop {
@@ -40,85 +40,114 @@ pub(crate) async fn run_child_report_loop(owner: Weak<AgentRuntime>) {
 }
 
 impl AgentRuntime {
-    /// 只在 child effect 水位前进时读取完整终态历史；投递失败不推进扫描水位，下轮继续补投。
+    /// History head 仅作为扫描缓存，不与 Turn revision 或消息受理序号比较。
+    /// 投递受阻或失败时不推进扫描水位，下一轮仍能读取同一终态。
     pub(crate) async fn reconcile_child_reports(&self, child_id: AgentId) -> Result<()> {
         let child = self.agent(child_id).await?;
-        let Some(parent_id) = child.summary.read().await.parent_id else {
+        let summary = child.summary.read().await.clone();
+        let Some(parent_id) = summary.parent_id else {
             return Ok(());
         };
-        let latest = self
-            .session_history
-            .effects(
-                child_id,
-                ThreadEffectQuery {
-                    before_sequence: None,
-                    limit: 1,
-                },
-            )
-            .await?;
-        let Some(newest_sequence) = latest.effects.first().map(|effect| effect.sequence) else {
+        if summary.review_run_id.is_some() {
             return Ok(());
-        };
-        // 持有产品路由锁直到收据 durable，避免关闭路径与后台扫描同时补投同一终态。
+        }
+        let reader = self.session_history.reader(child_id).await?;
+        let newest_sequence = reader.head().await?;
         let mut progress = self.child_report_progress.lock().await;
-        let seen_sequence = progress.get(&child_id).copied().unwrap_or_default();
-        if seen_sequence >= newest_sequence {
+        if progress.get(&child_id).copied().unwrap_or_default() >= newest_sequence {
             return Ok(());
         }
-
-        let mut effects = latest.effects;
-        let mut before = latest.next_before_sequence;
-        while let Some(sequence) = before {
-            let page = self
-                .session_history
-                .effects(
-                    child_id,
-                    ThreadEffectQuery {
-                        before_sequence: Some(sequence),
-                        limit: EFFECT_PAGE_LIMIT,
-                    },
-                )
-                .await?;
-            effects.extend(page.effects);
-            before = page.next_before_sequence;
-        }
-        let mut turns = project_turn_history_from_effects(&child_id.to_string(), &effects)
+        let mut cursor = None;
+        let mut turns = Vec::new();
+        loop {
+            let page = read_turn_page(
+                &reader,
+                &child_id.to_string(),
+                cursor.as_deref(),
+                HISTORY_PAGE_LIMIT,
+            )
+            .await
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        turns.sort_by_key(|history| history.turn.revision);
-        for history in turns
-            .into_iter()
-            .filter(|history| history.turn.revision > seen_sequence)
-        {
-            self.deliver_child_report(child_id, parent_id, &history)
+            turns.extend(page.turns);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        turns.sort_by_key(|history| (history.turn.updated_at, history.turn.revision));
+        for history in turns {
+            self.deliver_child_report(child_id, parent_id, &history, &reader)
                 .await?;
         }
         progress.insert(child_id, newest_sequence);
         Ok(())
     }
 
-    /// 父 inbox 接收或确认一条固定身份的终态报告；迟到报告只唤醒，不打断在途 Turn。
+    /// 已有收据时只唤醒该消息。新的报告通过 PL 的输入驱动遵守执行保持。
     async fn deliver_child_report(
         &self,
         child_id: AgentId,
         parent_id: AgentId,
         history: &ThreadTurnHistory,
+        child_history: &HistoryReader,
     ) -> Result<()> {
-        let message = child_report_message(child_id, history)?;
+        let agent = self.agent(parent_id).await?;
+        if agent.summary.read().await.resource.state != mai_protocol::AgentResourceState::Ready
+            || self.references.admissions.agent(parent_id).is_retired()
+        {
+            return Err(RuntimeError::ThreadNotFound(parent_id.to_string()));
+        }
         let parent = self.ensure_thread(parent_id).await?;
         if parent.handle.snapshot().lifecycle != ThreadLifecycle::Open {
-            return Err(RuntimeError::InvalidInput(format!(
-                "parent Thread `{parent_id}` is closed before child report delivery"
-            )));
+            return Err(RuntimeError::ThreadNotFound(parent_id.to_string()));
         }
-        self.await_agent_durable(parent_id, parent.handle.snapshot().commit_sequence)
+        parent
+            .session
+            .flush_history()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
+        let message = child_report_message(child_id, history)?;
+        let reader = parent.session.history();
+        let legacy = child_history
+            .legacy_attempt_accounting_page(
+                &history.turn.id,
+                None,
+                None,
+                HistoryDemand {
+                    max_rows: 1,
+                    ..HistoryDemand::default()
+                },
+            )
             .await?;
-        if let Some((sequence, _)) = self
-            .accepted_message_identity(parent_id, &message.id, &message.source_id)
-            .await?
+        if let Some(sequence) = legacy
+            .coverage
+            .and_then(|coverage| coverage.terminal_effect_sequence)
         {
+            let old_id = format!("mai.child.36:{child_id}:{sequence}");
+            if let Some(receipt) = reader.inbox_receipt(&old_id).await? {
+                // 旧报告正文按原样存在原 owner 的 inbox。迁移时验证了其序号和摘要，
+                // 新的可见正文投影只用于从未投递的报告。
+                if receipt.source_id != message.source_id {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "旧报告 {old_id} 的收据来自其他子会话"
+                    )));
+                }
+                parent
+                    .handle
+                    .wake_accepted_message(&old_id, receipt.sequence, parent.input_driver)
+                    .await?;
+                return parent
+                    .session
+                    .flush_history()
+                    .await
+                    .map_err(RuntimeError::SessionStore);
+            }
+        }
+        if let Some(receipt) = reader.inbox_receipt(&message.id).await? {
+            receipt.verify_message(&message)?;
             parent
                 .handle
-                .wake_accepted_message(&message.id, sequence, parent.input_driver)
+                .wake_accepted_message(&message.id, receipt.sequence, parent.input_driver)
                 .await?;
         } else {
             parent
@@ -126,52 +155,15 @@ impl AgentRuntime {
                 .send_message_and_resume(message, parent.input_driver)
                 .await?;
         }
-        self.await_agent_durable(parent_id, parent.handle.snapshot().commit_sequence)
-            .await?;
-        Ok(())
-    }
-
-    /// 通过 PL typed effect 历史确认固定消息 ID 的原受理序号。
-    pub(crate) async fn accepted_message_identity(
-        &self,
-        parent_id: AgentId,
-        message_id: &str,
-        source_id: &str,
-    ) -> Result<Option<(u64, String)>> {
-        let mut before = None;
-        loop {
-            let page = self
-                .session_history
-                .effects(
-                    parent_id,
-                    ThreadEffectQuery {
-                        before_sequence: before,
-                        limit: EFFECT_PAGE_LIMIT,
-                    },
-                )
-                .await?;
-            for effect in &page.effects {
-                for record in effect.inbox.iter() {
-                    if record.message.id == message_id {
-                        if record.message.source_id != source_id {
-                            return Err(RuntimeError::InvalidInput(format!(
-                                "parent Thread `{parent_id}` accepted report identity \
-                                 `{message_id}` from a different source"
-                            )));
-                        }
-                        return Ok(Some((record.sequence, record.message.digest())));
-                    }
-                }
-            }
-            match page.next_before_sequence {
-                Some(sequence) => before = Some(sequence),
-                None => return Ok(None),
-            }
-        }
+        parent
+            .session
+            .flush_history()
+            .await
+            .map_err(RuntimeError::SessionStore)
     }
 }
 
-/// 报告身份只由子 Thread 和终态 effect 水位组成，重启后重新投影仍指向同一消息。
+/// 报告身份来自子 Thread 与 canonical Turn，跨 owner 重建仍相同。
 fn child_report_message(child_id: AgentId, history: &ThreadTurnHistory) -> Result<ThreadMessage> {
     let final_text = history
         .items
@@ -197,7 +189,7 @@ fn child_report_message(child_id: AgentId, history: &ThreadTurnHistory) -> Resul
     let report = serde_json::json!({
         "childId": child_id,
         "turnId": history.turn.id,
-        "commitSequence": history.turn.revision,
+        "terminalRevision": history.turn.revision,
         "state": history.turn.state,
         "message": message,
     });
@@ -205,9 +197,9 @@ fn child_report_message(child_id: AgentId, history: &ThreadTurnHistory) -> Resul
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
     Ok(ThreadMessage {
         id: format!(
-            "mai.child.{}:{child_id}:{}",
+            "mai.child.turn.{}:{child_id}:{}",
             child_id.to_string().len(),
-            history.turn.revision
+            history.turn.id
         ),
         source_id: format!("agent:{child_id}"),
         kind: pl_core::context::AgentMessageKind::Report,
@@ -222,15 +214,14 @@ fn child_report_message(child_id: AgentId, history: &ThreadTurnHistory) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mai_protocol::{ThreadContextDisposition, Turn};
-    use pl_protocol::{
-        CompletedTurnState, ThreadContentLifecycle, ThreadItem, ThreadItemState, ThreadTextItem,
-        TurnCompletion, TurnState,
+    use mai_protocol::{ThreadContextDisposition, ThreadItem, ThreadItemState, Turn};
+    use pl_studio_runtime::{
+        CompletedTurnState, ThreadContentLifecycle, ThreadTextItem, TurnCompletion, TurnState,
     };
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn report_identity_is_stable_for_terminal_effect() {
+    fn report_identity_is_bound_to_the_terminal_turn() {
         let child = AgentId::new_v4();
         let history = ThreadTurnHistory {
             turn: Turn {
@@ -264,7 +255,7 @@ mod tests {
         };
 
         let report = child_report_message(child, &history).expect("report");
-        assert_eq!(report.id, format!("mai.child.36:{child}:42"));
+        assert_eq!(report.id, format!("mai.child.turn.36:{child}:turn-1"));
         assert_eq!(report.source_id, format!("agent:{child}"));
         assert!(report.payload.content().contains("完成"));
     }

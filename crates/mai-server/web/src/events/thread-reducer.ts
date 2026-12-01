@@ -2,22 +2,13 @@ import type {
   InteractionRequest,
   ThreadNotificationEnvelope,
   ThreadSnapshot,
+  ThreadTurnHistory,
 } from "@/events/thread-events.generated"
 
-/**
- * Thread 投影错误：权威首帧或 typed 通知无法拼成连续视图。
- *
- * 任何不一致（Thread 身份、水位缺口、跨 Thread 载荷）都直接抛出而不是降级拼接，
- * 由事件控制器重新订阅并回到权威首帧。
- */
+/** 订阅不能构成连续视图时，让控制器重新订阅并回读历史。 */
 export class ThreadProjectionError extends Error {}
 
-/**
- * 校验权威首帧属于目标 Thread，并逐项校验它携带的 typed 载荷所有权。
- *
- * 首帧是唯一的权威状态来源：历史 Turn/items 不在这里，由 `/threads/{id}/turns`
- * 的 typed page 单独读取。
- */
+/** 完整产品快照仍须逐项验证 Thread 所有权。 */
 export function validateThreadSnapshot(threadId: string, snapshot: ThreadSnapshot): ThreadSnapshot {
   if (snapshot.thread.id !== threadId) {
     throw new ThreadProjectionError(`Thread snapshot mismatch: expected ${threadId}, got ${snapshot.thread.id}`)
@@ -32,70 +23,35 @@ export function validateThreadSnapshot(threadId: string, snapshot: ThreadSnapsho
   return snapshot
 }
 
-/**
- * 把一条 typed 通知拼接到当前权威快照上。
- *
- * 通知只维护 Thread 级状态：Turn 生命周期、interaction、runtime、activity 与 storage。
- * 它不携带历史 Turn/items，因此这里既不伪造也不追加历史条目。
- *
- * `envelope.baseRevision` 必须等于当前水位、`envelope.revision` 必须恰好 +1；任何缺口都
- * 说明视图有洞，直接失败让调用方重同步。
- */
+/** 水位属于原生广播，与持久化 commit revision 各自独立。 */
 export function applyThreadNotification(
   current: ThreadSnapshot,
+  epoch: string,
+  lastEventSeq: number,
   envelope: ThreadNotificationEnvelope,
 ): ThreadSnapshot {
   const threadId = current.thread.id
   if (envelope.threadId !== threadId) {
     throw new ThreadProjectionError(`Thread notification mismatch: expected ${threadId}, got ${envelope.threadId}`)
   }
-
-  const notification = envelope.notification
-  if (notification.type === "lagged") {
-    throw new ThreadProjectionError(`Thread subscription lagged by ${notification.dropped} notifications`)
+  if (envelope.epoch !== epoch) {
+    throw new ThreadProjectionError(`Thread broadcast epoch changed from ${epoch} to ${envelope.epoch}`)
   }
-  if (envelope.baseRevision !== current.revision) {
-    throw new ThreadProjectionError(`Thread revision gap: expected base ${current.revision}, got ${envelope.baseRevision}`)
+  validateEventSeq(envelope.baseEventSeq)
+  validateEventSeq(envelope.eventSeq)
+  if (envelope.notification.type === "lagged") {
+    throw new ThreadProjectionError(`Thread subscription lagged by ${envelope.notification.dropped} notifications`)
   }
-  const expected = current.revision + 1
-  if (envelope.revision !== expected) {
-    throw new ThreadProjectionError(`Thread revision must advance by one: expected ${expected}, got ${envelope.revision}`)
+  if (envelope.baseEventSeq !== lastEventSeq || envelope.eventSeq !== lastEventSeq + 1) {
+    throw new ThreadProjectionError(`Thread event sequence gap after ${lastEventSeq}: ${envelope.baseEventSeq} -> ${envelope.eventSeq}`)
   }
-
-  const next: ThreadSnapshot = { ...current, revision: envelope.revision }
-  switch (notification.type) {
-    case "turnStarted":
-    case "turnUpdated":
-      validateTurnOwner(threadId, notification.turn.threadId)
-      return { ...next, activeTurn: notification.turn }
-    case "turnCompleted":
-      validateTurnOwner(threadId, notification.turn.threadId)
-      return next.activeTurn?.id === notification.turn.id ? { ...next, activeTurn: undefined } : next
-    case "interactionChanged":
-      validateInteractionOwner(threadId, notification.interaction)
-      return { ...next, interactions: upsertInteraction(next.interactions, notification.interaction) }
-    case "threadRuntimeUpdated":
-      if (notification.runtime.threadId !== threadId) {
-        throw new ThreadProjectionError(`Runtime snapshot belongs to Thread ${notification.runtime.threadId}, expected ${threadId}`)
-      }
-      return { ...next, runtime: notification.runtime }
-    case "activityChanged":
-      return { ...next, activity: notification.activity ?? undefined }
-    case "storageChanged":
-      return { ...next, storage: notification.storage ?? undefined }
-  }
+  return validateThreadSnapshot(threadId, envelope.notification.snapshot)
 }
 
-function upsertInteraction(interactions: InteractionRequest[], incoming: InteractionRequest): InteractionRequest[] {
-  const index = interactions.findIndex((entry) => entry.interactionId === incoming.interactionId)
-  if (index < 0) return [...interactions, incoming]
-  const current = interactions[index]
-  if (incoming.revision < current.revision) {
-    throw new ThreadProjectionError(`Interaction ${incoming.interactionId} revision regressed from ${current.revision} to ${incoming.revision}`)
+export function validateEventSeq(sequence: number) {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new ThreadProjectionError("Thread event sequence must be a nonnegative safe integer")
   }
-  const updated = [...interactions]
-  updated[index] = incoming
-  return updated
 }
 
 function validateInteractionOwner(threadId: string, interaction: InteractionRequest) {
@@ -104,6 +60,16 @@ function validateInteractionOwner(threadId: string, interaction: InteractionRequ
   }
 }
 
-function validateTurnOwner(threadId: string, actual: string) {
-  if (actual !== threadId) throw new ThreadProjectionError(`Turn belongs to Thread ${actual}, expected ${threadId}`)
+/** 实时预览只能属于同一快照的活动 Turn。 */
+export function validateLiveTurn(snapshot: ThreadSnapshot, live: ThreadTurnHistory | null | undefined): ThreadTurnHistory | null {
+  if (!live) return null
+  if (live.turn.threadId !== snapshot.thread.id || live.turn.id !== snapshot.activeTurn?.id) {
+    throw new ThreadProjectionError("Live preview crossed Thread or active Turn ownership")
+  }
+  for (const item of live.items) {
+    if (item.threadId !== snapshot.thread.id || item.turnId !== live.turn.id) {
+      throw new ThreadProjectionError("Live item crossed Thread or Turn ownership")
+    }
+  }
+  return live
 }

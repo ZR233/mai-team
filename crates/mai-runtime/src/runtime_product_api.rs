@@ -45,6 +45,10 @@ impl AgentRuntime {
         if let Some(environment) = environments.first() {
             return Ok(Some(environment.clone()));
         }
+        if let Err(error) = self.resolve_role_agent_model(AgentRole::Planner).await {
+            tracing::warn!(%error, "default environment is waiting for an available planner route");
+            return Ok(None);
+        }
         self.create_environment(
             tasks::DEFAULT_ENVIRONMENT_NAME.to_string(),
             Some(self.deps.docker.image().to_string()),
@@ -103,10 +107,10 @@ impl AgentRuntime {
 
     pub(super) async fn generate_task_title(self: &Arc<Self>, message: &str) -> Result<String> {
         let selection = self
-            .resolve_role_provider_selection(AgentRole::Planner, None, None)
+            .resolve_role_account_selection(AgentRole::Planner, None, None, None)
             .await?;
         let instructions = "Generate a concise task title of 3-8 words that captures the essence of the user's request. Output only the title text, nothing else. Do not use quotes or punctuation at the end.";
-        let client = pl_model::runtime::ModelTurnClient::from_route(&selection)?;
+        let client = pl_model::runtime::turn_client_from_route(&selection)?;
         let input = vec![pl_model::completion::ModelContextItem::from(
             pl_model::completion::Message {
                 role: pl_model::completion::MessageRole::User,
@@ -119,7 +123,7 @@ impl AgentRuntime {
             },
         )];
         let request = pl_model::runtime::ModelTurnRequest::from_route(&selection)
-            .with_instructions(instructions);
+            .with_system_prompt(pl_model::completion::SystemPrompt::new(instructions));
         let title = client
             .complete_text(
                 &input,
@@ -128,7 +132,7 @@ impl AgentRuntime {
                     .with_cancellation(CancellationToken::new()),
             )
             .await
-            .map_err(|error| RuntimeError::Model(error.into()))?;
+            .map_err(|error| RuntimeError::Model(*error.source))?;
         let title = title.trim().to_string();
         if title.is_empty() {
             return Ok("New Task".to_string());
@@ -202,6 +206,10 @@ impl AgentRuntime {
             detail.summary.turn_id.as_deref(),
         ) {
             detail.history = self.active_review_turn_history(agent_id, input_id).await?;
+            let repair_input = projects::review::history::repair_input_id(input_id);
+            detail.repair_history = self
+                .active_review_turn_history(agent_id, &repair_input)
+                .await?;
         }
         Ok(detail)
     }
@@ -210,29 +218,75 @@ impl AgentRuntime {
         self: &Arc<Self>,
         project_id: ProjectId,
         run_id: Uuid,
-        before_sequence: Option<u64>,
+        cursor: Option<&str>,
         limit: usize,
     ) -> Result<ReviewInferenceBillingPage> {
-        self.project(project_id).await?;
-        let detail =
-            projects::review::runs::get_project_review_run(&self.deps.store, project_id, run_id)
-                .await?;
-        let (Some(agent_id), Some(turn_id)) =
-            (detail.summary.reviewer_agent_id, detail.summary.turn_id)
-        else {
+        let detail = self.get_project_review_run(project_id, run_id).await?;
+        let (Some(agent_id), Some(input_id)) = (
+            detail.summary.reviewer_agent_id,
+            detail.summary.turn_id.as_deref(),
+        ) else {
+            return Ok(ReviewInferenceBillingPage::default());
+        };
+        let host = &self.session_history.host;
+        let coverage = host
+            .flush_call_ledger()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
+        let incomplete_coverage = coverage
+            == pl_studio_runtime::NativeCallLedgerCoverage::Incomplete
+            || detail.summary.usage.has_incomplete_usage;
+        let Some(history) = detail.history else {
             return Ok(ReviewInferenceBillingPage {
-                records: Vec::new(),
-                next_before_sequence: None,
+                incomplete_coverage,
+                ..Default::default()
             });
         };
-        if let Some(resident) = self.resident_thread(agent_id) {
-            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
-                .await?;
+        let thread_id = agent_id.to_string();
+        let repair_input = projects::review::history::repair_input_id(input_id);
+        if history.turn.thread_id != thread_id
+            || history.turn.input_id.as_deref() != Some(input_id)
+            || detail.repair_history.as_ref().is_some_and(|repair| {
+                repair.turn.thread_id != thread_id
+                    || repair.turn.input_id.as_deref() != Some(repair_input.as_str())
+            })
+        {
+            return Err(RuntimeError::InvalidInput(
+                "Review billing input ownership mismatch".into(),
+            ));
         }
-        self.session_history
-            .billing(agent_id, &turn_id, before_sequence, limit)
-            .await
-            .map_err(RuntimeError::from)
+        let reader =
+            match self.session_history.reader(agent_id).await {
+                Ok(reader) => Some(reader),
+                Err(RuntimeError::History(pl_studio_runtime::history::HistoryError::NotFound(
+                    _,
+                ))) if detail.summary.finished_at.is_some() => None,
+                Err(error) => return Err(error),
+            };
+        let mut page = projects::review::billing::page(
+            host,
+            reader.as_ref(),
+            projects::review::billing::ReviewBillingQuery {
+                agent_id,
+                turn_id: &history.turn.id,
+                repair_turn_id: detail
+                    .repair_history
+                    .as_ref()
+                    .map(|repair| repair.turn.id.as_str()),
+                cursor,
+                limit,
+                incomplete_coverage,
+            },
+        )
+        .await?;
+        if reader.is_none()
+            && cursor.is_none()
+            && page.records.is_empty()
+            && detail.summary.usage.inference_count > 0
+        {
+            page.incomplete_coverage = true;
+        }
+        Ok(page)
     }
 
     pub async fn list_project_pull_request_reviews(

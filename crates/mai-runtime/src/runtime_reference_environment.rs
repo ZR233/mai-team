@@ -157,21 +157,40 @@ impl AgentRuntime {
             }
             None => {
                 let (workspace, volumes) = self
-                    .reference_workspace_plan(request.agent_id, &request.source)
+                    .reference_workspace_plan(&summary, &request.source)
                     .await?;
                 let image = match &request.source {
                     agents::ContainerSource::CloneFrom {
                         parent_container_id,
                         ..
                     } => {
-                        self.deps
-                            .docker
-                            .commit_clone_parent(
-                                request.agent_id.to_string(),
-                                generation,
-                                parent_container_id,
+                        let parent_id = summary.parent_id.ok_or_else(|| {
+                            RuntimeError::InvalidInput("克隆环境缺少父 Agent 身份".into())
+                        })?;
+                        let parent = self.references.leases.acquire(parent_id).await?;
+                        if parent.container_id() != parent_container_id
+                            || self.references.admissions.agent(parent_id).is_retired()
+                        {
+                            return Err(ReferenceError::new(
+                                ReferenceErrorCode::EnvironmentSuperseded,
+                                "克隆源已经退役或不属于父 Agent",
                             )
-                            .await?
+                            .into());
+                        }
+                        let docker = self.deps.docker.clone();
+                        let child_id = request.agent_id.to_string();
+                        let source = parent_container_id.clone();
+                        // 将 Docker commit 纳入父租约的清理范围，换代必须等它真正结束。
+                        let mut commit = parent.spawn_tracked(async move {
+                            docker
+                                .commit_clone_parent(child_id, generation, &source)
+                                .await
+                        })?;
+                        let image = commit.wait().await.map_err(|error| {
+                            RuntimeError::InvalidInput(format!("克隆父容器的任务未完成：{error}"))
+                        })??;
+                        parent.ensure_active()?;
+                        image
                     }
                     agents::ContainerSource::FreshImage
                     | agents::ContainerSource::ProjectWorkspace { .. } => {
@@ -247,6 +266,20 @@ impl AgentRuntime {
                 Some(lock) => Some(lock.lock().await),
                 None => None,
             };
+            if admission.is_retired() {
+                return Err(ReferenceError::new(
+                    ReferenceErrorCode::EnvironmentSuperseded,
+                    "Agent 已进入退役，不能发布执行环境",
+                )
+                .into());
+            }
+            if admission.pending_revision().is_some() {
+                return Err(ReferenceError::new(
+                    ReferenceErrorCode::EnvironmentNotReady,
+                    "装配期间已登记应用收据，执行环境由应用流程发布",
+                )
+                .into());
+            }
             if let Some(project_id) = summary.project_id {
                 let current = self
                     .deps
@@ -281,26 +314,31 @@ impl AgentRuntime {
             }
             self.deps.docker.stop_container(&container.id).await?;
             // 首次容器在短锁之外创建；配置抢先提交时补上该物理环境的 durable 应用意图。
-            if let Some(project_id) = summary.project_id {
+            if let Some(project_id) = summary.project_id
+                && !admission.is_retired()
+            {
                 admission.block(configuration.revision);
                 if let Ok(current) = self
                     .deps
                     .store
                     .project_reference_configuration(project_id)
                     .await
-                    && let Ok(target) = self.references.catalog.snapshot(project_id, &current).await
-                    && let Err(enqueue) = self
-                        .deps
-                        .store
-                        .enqueue_reference_application(
-                            project_id,
-                            target,
-                            ReferenceApplyPolicy::WhenIdle,
-                            mai_store::ReferenceApplyScope::AllPhysicalEnvironments,
-                        )
-                        .await
                 {
-                    tracing::error!(%enqueue, "首次环境发布失败后应用意图未能持久化，保持阻塞");
+                    admission.block(current.revision);
+                    if let Ok(target) = self.references.catalog.snapshot(project_id, &current).await
+                        && let Err(enqueue) = self
+                            .deps
+                            .store
+                            .enqueue_reference_application(
+                                project_id,
+                                target,
+                                ReferenceApplyPolicy::WhenIdle,
+                                mai_store::ReferenceApplyScope::AllPhysicalEnvironments,
+                            )
+                            .await
+                    {
+                        tracing::error!(%enqueue, "首次环境发布失败后应用意图未能持久化，保持阻塞");
+                    }
                 }
             }
             return Err(error);
@@ -310,14 +348,18 @@ impl AgentRuntime {
 
     async fn reference_workspace_plan(
         &self,
-        agent_id: AgentId,
+        agent: &AgentSummary,
         source: &agents::ContainerSource,
     ) -> Result<(WorkspaceMountPlan, Vec<ContainerMount>)> {
+        let agent_id = agent.id;
+        let agent_key = agent_id.to_string();
+        let project_workspace = agent
+            .project_id
+            .map(|id| project_agent_workspace_volume(&id.to_string(), &agent_key));
         match source {
-            agents::ContainerSource::FreshImage => Ok((
-                WorkspaceMountPlan::agent_default(&agent_id.to_string())?,
-                Vec::new(),
-            )),
+            agents::ContainerSource::FreshImage => {
+                Ok((WorkspaceMountPlan::agent_default(&agent_key)?, Vec::new()))
+            }
             agents::ContainerSource::ProjectWorkspace {
                 workspace_volume,
                 repo_path,
@@ -325,6 +367,20 @@ impl AgentRuntime {
             } => {
                 if repo_path != projects::workspace::AGENT_WORKSPACE_REPO_PATH {
                     return Err(RuntimeError::InvalidInput("项目工作目录不合法".into()));
+                }
+                if project_workspace.as_deref() != Some(workspace_volume.as_str())
+                    || repository_view.as_ref().is_some_and(|view| {
+                        agent.role != Some(AgentRole::Reviewer)
+                            || view.container_path
+                                != projects::review::context::PROJECT_REPOSITORY_CONTAINER_PATH
+                            || agent.project_id.is_none_or(|id| {
+                                view.volume != project_cache_volume(&id.to_string())
+                            })
+                    })
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "项目工作区卷或仓库缓存卷不属于当前 Agent 项目".into(),
+                    ));
                 }
                 self.ensure_agent_workspace_volume(agent_id, workspace_volume, None)
                     .await?;
@@ -351,7 +407,14 @@ impl AgentRuntime {
             } => {
                 let name = workspace_volume
                     .clone()
-                    .unwrap_or_else(|| agent_workspace_volume(&agent_id.to_string()));
+                    .unwrap_or_else(|| agent_workspace_volume(&agent_key));
+                if name != agent_workspace_volume(&agent_key)
+                    && project_workspace.as_deref() != Some(name.as_str())
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "克隆环境的工作区卷不属于当前 Agent".into(),
+                    ));
+                }
                 self.ensure_agent_workspace_volume(agent_id, &name, None)
                     .await?;
                 Ok((WorkspaceMountPlan::new(name, None::<String>)?, Vec::new()))

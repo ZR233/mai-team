@@ -1,13 +1,15 @@
-//! 项目引用应用的领域入口；配置提交与 Turn gate 的线性化在同一个调用中完成。
+//! 项目引用应用的领域入口；配置提交前由已驻留 PL owner 确认执行保持。
 
-use crate::admission::ReferenceAdmissions;
+use crate::admission::{AgentAdmission, ReferenceAdmissions};
 use crate::catalog::storage_error;
 use crate::{
-    ReferenceCatalog, ReferenceLeaseRegistry, Result, check_expected_revision, normalize_bindings,
+    ReferenceCatalog, ReferenceEnvironmentHost, ReferenceLeaseRegistry, Result,
+    check_expected_revision, normalize_bindings,
 };
 use mai_docker::DockerClient;
 use mai_protocol::*;
 use mai_store::MaiStore;
+use pl_core::thread::ThreadHandle;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -104,9 +106,10 @@ impl ReferenceApplications {
         })
     }
 
-    /// 临时 gate 原因先于 durable CAS；失败只释放自己的原因，成功转交给持久目标。
+    /// 原生暂停先于存储 CAS；失败只撤销这次提交引入的阻塞。
     pub async fn replace(
         &self,
+        host: &impl ReferenceEnvironmentHost,
         project_id: ProjectId,
         mut request: ReplaceProjectReferencesRequest,
     ) -> Result<ProjectReferenceConfiguration> {
@@ -129,39 +132,48 @@ impl ReferenceApplications {
             bindings: request.bindings.clone(),
         };
         let snapshot = self.catalog.snapshot(project_id, &target).await?;
-        let inventory = self
-            .store
-            .reference_agent_inventory(project_id)
-            .await
-            .map_err(storage_error)?;
-        let admissions = inventory
-            .iter()
-            .map(|(id, _)| self.admissions.agent(*id))
-            .collect::<Vec<_>>();
-        let guards = admissions
-            .iter()
-            .map(|entry| entry.gate.close())
-            .collect::<Vec<_>>();
+        let held = if target.revision == current.revision {
+            Vec::new()
+        } else {
+            self.hold_project_agents(project_id, revision, |id| host.resident_thread_handle(id))
+                .await?
+        };
         let saved = self
             .store
             .replace_project_reference_configuration(project_id, request, snapshot)
             .await
-            .map_err(storage_error)?;
-        if saved.revision != current.revision {
-            for ((_, physical), entry) in inventory.iter().zip(&admissions) {
-                if *physical {
-                    entry.block(saved.revision);
-                }
-            }
+            .map_err(storage_error);
+        if saved.is_err() {
+            rollback_project_holds(revision, held).await;
         }
-        drop(guards);
-        Ok(saved)
+        saved
     }
 
+    /// 离线维护入口，仅在没有 PL owner 的进程使用。
     pub async fn request_apply(
         &self,
         project_id: ProjectId,
         request: ApplyProjectReferencesRequest,
+    ) -> Result<()> {
+        self.request_apply_to(project_id, request, |_| None).await
+    }
+
+    /// 在线入口保证操作收据落盘前，驻留 owner 已确认保持。
+    pub async fn request_apply_with_host(
+        &self,
+        host: &impl ReferenceEnvironmentHost,
+        project_id: ProjectId,
+        request: ApplyProjectReferencesRequest,
+    ) -> Result<()> {
+        self.request_apply_to(project_id, request, |id| host.resident_thread_handle(id))
+            .await
+    }
+
+    async fn request_apply_to(
+        &self,
+        project_id: ProjectId,
+        request: ApplyProjectReferencesRequest,
+        resident: impl Fn(AgentId) -> Option<ThreadHandle>,
     ) -> Result<()> {
         let project_lock = self.project_lock(project_id);
         let _project = project_lock.lock().await;
@@ -172,20 +184,11 @@ impl ReferenceApplications {
             .map_err(storage_error)?;
         check_expected_revision(request.expected_revision, current.revision)?;
         let snapshot = self.catalog.snapshot(project_id, &current).await?;
-        let inventory = self
+        let held = self
+            .hold_project_agents(project_id, current.revision, resident)
+            .await?;
+        let enqueued = self
             .store
-            .reference_agent_inventory(project_id)
-            .await
-            .map_err(storage_error)?;
-        let admissions = inventory
-            .iter()
-            .map(|(id, _)| self.admissions.agent(*id))
-            .collect::<Vec<_>>();
-        let guards = admissions
-            .iter()
-            .map(|entry| entry.gate.close())
-            .collect::<Vec<_>>();
-        self.store
             .enqueue_reference_application(
                 project_id,
                 snapshot,
@@ -193,30 +196,58 @@ impl ReferenceApplications {
                 mai_store::ReferenceApplyScope::AllPhysicalEnvironments,
             )
             .await
-            .map_err(storage_error)?;
-        let operations = self
-            .store
-            .reference_operations()
-            .await
-            .map_err(storage_error)?;
-        for operation in operations.into_iter().filter(|receipt| {
-            receipt.operation.project_id == project_id
-                && !matches!(
-                    receipt.operation.phase,
-                    ReferenceApplyPhase::Succeeded
-                        | ReferenceApplyPhase::Failed
-                        | ReferenceApplyPhase::Superseded
-                )
-        }) {
-            self.admissions
-                .agent(operation.operation.agent_id)
-                .block(current.revision);
+            .map_err(storage_error);
+        if let Err(error) = enqueued {
+            rollback_project_holds(current.revision, held).await;
+            return Err(error);
         }
-        drop(guards);
+        // 请求已持久化。取消现有 Turn 不等 Docker 并发额度，也不消耗待处理输入。
+        if request.policy == ReferenceApplyPolicy::StopAndApply {
+            for entry in held {
+                if let Some(thread) = entry.thread {
+                    entry.admission.stop_thread(&thread).await?;
+                }
+            }
+        }
         Ok(())
     }
 
-    /// 启动屏障：任何 orphan 清理、Thread 恢复和自动审查之前重建全部未满足的 gate。
+    // 调用方持项目短锁。这里等的是 PL 用户命令的收据，绝不等待 Turn、Docker 或 Agent 锁。
+    async fn hold_project_agents(
+        &self,
+        project_id: ProjectId,
+        revision: u64,
+        resident: impl Fn(AgentId) -> Option<ThreadHandle>,
+    ) -> Result<Vec<ProjectHold>> {
+        let inventory = self
+            .store
+            .reference_agent_inventory(project_id)
+            .await
+            .map_err(storage_error)?;
+        let mut held = Vec::new();
+        for (id, physical) in inventory {
+            if !physical {
+                continue;
+            }
+            let admission = self.admissions.agent(id);
+            let previous = admission.stage_block(revision);
+            let thread = resident(id);
+            held.push(ProjectHold {
+                admission: Arc::clone(&admission),
+                thread: thread.clone(),
+                previous,
+            });
+            if let Some(thread) = thread
+                && let Err(error) = admission.hold_thread(&thread).await
+            {
+                rollback_project_holds(revision, held).await;
+                return Err(error);
+            }
+        }
+        Ok(held)
+    }
+
+    /// 启动屏障：任何 orphan 清理、Thread 恢复和自动审查之前重建产品阻塞修订，后续 owner 发布前再取得原生保持。
     pub async fn restore_admission(&self) -> Result<()> {
         let mut latest = HashMap::new();
         for receipt in self
@@ -227,10 +258,28 @@ impl ReferenceApplications {
         {
             latest.insert(receipt.operation.agent_id, receipt);
         }
+        let mut revisions = HashMap::new();
         for receipt in latest.into_values() {
-            match receipt.operation.phase {
-                ReferenceApplyPhase::Succeeded | ReferenceApplyPhase::Superseded => {}
-                ReferenceApplyPhase::WaitingIdle
+            let operation = receipt.operation;
+            let revision = match revisions.get(&operation.project_id) {
+                Some(revision) => *revision,
+                None => {
+                    let revision = self
+                        .store
+                        .project_reference_configuration(operation.project_id)
+                        .await
+                        .map_err(storage_error)?
+                        .revision;
+                    revisions.insert(operation.project_id, revision);
+                    revision
+                }
+            };
+            match operation.phase {
+                ReferenceApplyPhase::Succeeded | ReferenceApplyPhase::Superseded
+                    if revision <= operation.target_revision => {}
+                ReferenceApplyPhase::Succeeded
+                | ReferenceApplyPhase::Superseded
+                | ReferenceApplyPhase::WaitingIdle
                 | ReferenceApplyPhase::Draining
                 | ReferenceApplyPhase::Snapshotting
                 | ReferenceApplyPhase::Creating
@@ -240,12 +289,31 @@ impl ReferenceApplications {
                 | ReferenceApplyPhase::CleanupPending
                 | ReferenceApplyPhase::Failed => {
                     self.admissions
-                        .agent(receipt.operation.agent_id)
-                        .block(receipt.operation.target_revision);
+                        .agent(operation.agent_id)
+                        .block(revision.max(operation.target_revision));
                 }
             }
         }
         Ok(())
+    }
+}
+
+struct ProjectHold {
+    admission: Arc<AgentAdmission>,
+    thread: Option<ThreadHandle>,
+    previous: Option<u64>,
+}
+
+async fn rollback_project_holds(revision: u64, held: Vec<ProjectHold>) {
+    for entry in held {
+        if entry.previous.is_none()
+            && let Some(thread) = entry.thread
+            && let Err(error) = entry.admission.release_thread(&thread).await
+        {
+            tracing::warn!(%error, "配置提交失败后 Thread 保持仍然有效");
+            continue;
+        }
+        entry.admission.restore_block(revision, entry.previous);
     }
 }
 

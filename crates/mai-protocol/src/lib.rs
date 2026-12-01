@@ -5,8 +5,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod accounts;
 mod agent_state;
+mod model_usage;
+pub use accounts::{
+    ACCOUNT_CATALOG_SCHEMA_VERSION, AccountCatalogSnapshot, AccountCredentialChanges,
+    AccountRequest, AccountSource, AccountSummary, AccountTemplateDescriptor, AccountTestRequest,
+    AccountTestResponse, AccountsConfigRequest, AccountsResponse, CredentialChange,
+    ModelCatalogDescriptor, ModelDescriptor, ModelReasoningDescriptor, PublicAccountConfig,
+    WebSearchResolutionDescriptor,
+};
+pub use model_usage::{RuntimeCostAmount, RuntimeUsageSnapshot};
 mod references;
+mod thread_events;
 pub use references::{
     ALIAS_PATTERN, AgentReferenceApplication, AppliedReference, AppliedReferenceSnapshot,
     ApplyProjectReferencesRequest, DEFAULT_MAX_BINDINGS_PER_PROJECT,
@@ -21,24 +32,24 @@ pub use references::{
     ReplaceProjectReferencesRequest, SourceProvenance, SourceProvenanceKind, SourceState,
     default_max_bindings_per_project,
 };
+pub use thread_events::{ThreadNotification, ThreadNotificationEnvelope, ThreadSubscriptionUpdate};
 
 pub use agent_state::{AgentResourceSnapshot, AgentResourceState};
-pub use pl_protocol::InferenceBillingRecord;
-pub use pl_protocol::{
-    ChatWindowChange, ChatWindowDirection, ChatWindowFocus, ChatWindowItem, ChatWindowLifecycle,
-    ChatWindowPriority, ChatWindowQuery, ChatWindowSnapshot, ChatWindowUpdate,
-    CredentialDescriptorDto, ErrorSeverity, McpAvailabilityDescriptor, McpHealthSnapshot,
-    McpServerDescriptor, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
-    ModelPricingDto, ModelReasoningDescriptor, PROVIDER_CATALOG_SCHEMA_VERSION,
-    ProviderCatalogSnapshot, ProviderConnectionModeDescriptor, ProviderPresetDescriptor,
-    ProviderServiceCapabilitiesDescriptor, RuntimeUsageSnapshot, THREAD_SCHEMA_VERSION, Thread,
-    ThreadAttachment, ThreadContentField, ThreadContextDisposition, ThreadFieldChange,
-    ThreadFieldUpdate, ThreadItem, ThreadItemKind, ThreadItemState, ThreadModeId,
-    ThreadNotification, ThreadNotificationEnvelope, ThreadRuntimeSnapshot, ThreadRuntimeUsage,
-    ThreadSnapshot, ThreadStatus, ThreadSubscriptionRequest, ThreadSubscriptionUpdate,
-    ThreadTextChannel, ThreadToolItem, ThreadToolOutput, ThreadToolState, ThreadTurnHistory,
-    ThreadTurnPage, TokenUsageSnapshot, Turn, TurnBillingRecord, TurnPhase, TurnState,
-    WebSearchProviderCapabilitiesDescriptor, WebSearchResolutionDescriptor,
+pub use pl_model::completion::InferenceBillingRecord;
+pub use pl_studio_runtime::TokenUsageSnapshot;
+pub use pl_studio_runtime::mode::ThreadModeId;
+pub use pl_studio_runtime::{
+    McpAvailabilityDescriptor, McpHealthSnapshot, McpServerDescriptor, ThreadAttachment,
+    ThreadContextDisposition, ThreadStatus, ThreadTextChannel, ThreadToolItem, ThreadToolOutput,
+    ThreadToolState, Turn, TurnPhase, TurnState,
+};
+mod thread_history;
+mod thread_state;
+pub use thread_history::{
+    ThreadItem, ThreadItemKind, ThreadItemState, ThreadTurnHistory, ThreadTurnPage,
+};
+pub use thread_state::{
+    THREAD_SCHEMA_VERSION, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot,
 };
 
 pub type AgentId = Uuid;
@@ -298,19 +309,17 @@ pub struct ProjectReviewEnvironmentWarning {
     pub observed_at: DateTime<Utc>,
 }
 
-impl From<pl_protocol::TurnFailure> for ProjectReviewFailure {
-    fn from(failure: pl_protocol::TurnFailure) -> Self {
+impl From<pl_studio_runtime::TurnFailure> for ProjectReviewFailure {
+    fn from(failure: pl_studio_runtime::TurnFailure) -> Self {
+        use pl_studio_runtime::TurnFailureCategory;
+
         let category = match failure.category {
-            pl_protocol::TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
-            pl_protocol::TurnFailureCategory::ProviderCapacity => {
-                ProjectReviewFailureCategory::ProviderCapacity
-            }
-            pl_protocol::TurnFailureCategory::Tool => ProjectReviewFailureCategory::Internal,
-            pl_protocol::TurnFailureCategory::Validation => {
-                ProjectReviewFailureCategory::Validation
-            }
-            pl_protocol::TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
-            pl_protocol::TurnFailureCategory::Internal => ProjectReviewFailureCategory::Internal,
+            TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
+            TurnFailureCategory::ProviderCapacity => ProjectReviewFailureCategory::ProviderCapacity,
+            TurnFailureCategory::Tool => ProjectReviewFailureCategory::Internal,
+            TurnFailureCategory::Validation => ProjectReviewFailureCategory::Validation,
+            TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
+            TurnFailureCategory::Internal => ProjectReviewFailureCategory::Internal,
         };
         Self {
             category,
@@ -814,16 +823,15 @@ pub struct ProjectReviewRunDetail {
     pub summary: ProjectReviewRunSummary,
     #[serde(default)]
     pub history: Option<ThreadTurnHistory>,
+    /// 最终 JSON 修复轮次，共用此 Run 的用量归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_history: Option<ThreadTurnHistory>,
 }
 
-/// 一次 review Thread attempt 的 PL 计费与缓存诊断事实。
-///
-/// `effect_sequence` 和 `status` 让调用方可以稳定续读分页，并区分同一 Turn 的重试、拒绝
-/// 和失败调用；计费字段由 `pl-model` receipt 解码，不从 Mai 的持久化表重建。
+/// Review 的单次供应商请求及其 PL 结算事实。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewInferenceBilling {
-    pub effect_sequence: u64,
     pub committed_at: i64,
     pub turn_id: TurnId,
     pub attempt_id: String,
@@ -835,16 +843,19 @@ pub struct ReviewInferenceBilling {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewInferenceStatus {
     Committed,
-    Rejected,
     Cancelled,
     Failed,
+    Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewInferenceBillingPage {
     pub records: Vec<ReviewInferenceBilling>,
-    pub next_before_sequence: Option<u64>,
+    pub legacy_attempts: Vec<pl_studio_runtime::history::HistoryLegacyAttemptAccounting>,
+    pub legacy_coverage: Option<pl_studio_runtime::history::HistoryLegacyAttemptCoverage>,
+    pub next_cursor: Option<String>,
+    pub incomplete_coverage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,6 +886,7 @@ pub struct ProjectDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAgentRequest {
     pub name: Option<String>,
+    #[serde(rename = "account_id")]
     pub provider_id: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
@@ -984,6 +996,7 @@ pub struct RequestPlanRevisionResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateAgentRequest {
+    #[serde(rename = "account_id")]
     pub provider_id: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
@@ -1315,88 +1328,6 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderConfig {
-    pub id: String,
-    /// Preset 只携带实例覆盖；custom 直接携带完整 PL provider 配置。
-    #[serde(flatten)]
-    pub source: ProviderConfigSource,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum ProviderConfigSource {
-    Preset {
-        preset_id: String,
-        name: String,
-        base_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token_env: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        http_headers: Option<std::collections::HashMap<String, String>>,
-    },
-    Custom {
-        /// Custom provider 的内容由 PL serde 与校验器直接解释。
-        config: pl_model::config::ProviderConfig,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderSummary {
-    pub id: String,
-    /// 脱敏后的 PL provider 配置。
-    pub config: pl_model::config::ProviderConfig,
-    /// PL 解析 bundled catalog 与 custom models 后的最终模型列表。
-    pub models: Vec<pl_model::model::ModelInfo>,
-    pub has_api_key: bool,
-    pub has_http_headers: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersResponse {
-    pub providers: Vec<ProviderSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersConfigRequest {
-    pub providers: Vec<ProviderConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProviderTestRequest {
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    #[serde(default = "default_true")]
-    pub deep: bool,
-}
-
-impl Default for ProviderTestRequest {
-    fn default() -> Self {
-        Self {
-            model: None,
-            reasoning_effort: None,
-            deep: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderTestResponse {
-    pub ok: bool,
-    pub provider_id: String,
-    pub provider_name: String,
-    pub transport: pl_model::model::ModelTransportProfile,
-    pub model: String,
-    pub base_url: String,
-    pub latency_ms: u64,
-    pub output_preview: String,
-    pub usage: Option<TokenUsageSnapshot>,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct McpServersConfigRequest {
     #[serde(default)]
@@ -1442,8 +1373,8 @@ pub enum AgentRole {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedAgentModelPreference {
-    pub provider_id: String,
-    pub provider_name: String,
+    pub account_id: String,
+    pub account_name: String,
     pub transport: pl_model::model::ModelTransportProfile,
     pub model: String,
     pub model_name: String,
@@ -2303,47 +2234,12 @@ mod tests {
     fn create_agent_request_accepts_missing_docker_image() {
         let request: CreateAgentRequest = serde_json::from_value(json!({
             "name": "agent",
-            "provider_id": "openai",
+            "account_id": "openai",
             "model": "gpt-5.5"
         }))
         .expect("request");
 
         assert_eq!(request.docker_image, None);
-    }
-
-    #[test]
-    fn provider_test_request_accepts_empty_body() {
-        let request: ProviderTestRequest = serde_json::from_value(json!({})).expect("request");
-
-        assert_eq!(request.model, None);
-        assert_eq!(request.reasoning_effort, None);
-        assert!(request.deep);
-    }
-
-    #[test]
-    fn preset_provider_request_contains_only_instance_overrides() {
-        let provider = ProviderConfig {
-            id: "openai-proxy".to_string(),
-            source: ProviderConfigSource::Preset {
-                preset_id: "openai".to_string(),
-                name: "OpenAI proxy".to_string(),
-                base_url: "https://proxy.example/v1".to_string(),
-                bearer_token: None,
-                bearer_token_env: Some("OPENAI_API_KEY".to_string()),
-                http_headers: None,
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(provider).expect("serialize provider"),
-            json!({
-                "id": "openai-proxy",
-                "source": "preset",
-                "preset_id": "openai",
-                "name": "OpenAI proxy",
-                "base_url": "https://proxy.example/v1",
-                "bearer_token_env": "OPENAI_API_KEY"
-            })
-        );
     }
 
     #[test]

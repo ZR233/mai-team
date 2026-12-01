@@ -64,11 +64,11 @@ describe("product event cache projection", () => {
 
   it("ignores future product events without invalidating unrelated caches", () => {
     const client = new QueryClient()
-    client.setQueryData(queryKeys.providers, { providers: [] })
+    client.setQueryData(queryKeys.accounts, { accounts: [] })
 
     applyProductEvent(client, event("future_product_event", { value: 1 }))
 
-    expect(client.getQueryState(queryKeys.providers)?.isInvalidated).toBe(false)
+    expect(client.getQueryState(queryKeys.accounts)?.isInvalidated).toBe(false)
   })
 
   it("invalidates only the affected project references for a references change", () => {

@@ -31,7 +31,7 @@ pub(crate) struct ProjectReviewRunsQuery {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ProjectReviewBillingQuery {
-    before_sequence: Option<u64>,
+    cursor: Option<String>,
     limit: Option<usize>,
 }
 
@@ -133,7 +133,7 @@ pub(crate) async fn list_project_review_run_billing(
     Ok(Json(
         state
             .runtime
-            .list_project_review_run_billing(id, run_id, query.before_sequence, limit)
+            .list_project_review_run_billing(id, run_id, query.cursor.as_deref(), limit)
             .await?,
     ))
 }

@@ -22,6 +22,15 @@ function succeeded(output: Partial<ThreadToolOutput> = {}): ThreadToolState {
 }
 
 describe("buildToolActivity 原生状态映射", () => {
+  it.each(["cancelled", "interrupted"] as const)("保留 %s 的已接收终态输出", (kind) => {
+    const output = { result: JSON.stringify({ stdout: "partial", exitCode: 0 }), exitCode: 0 }
+    const state: ThreadToolState = kind === "cancelled"
+      ? { kind, data: { cancelledAt: 1, reason: "stopped", output } }
+      : { kind, data: { interruptedAt: 1, reason: "stopped", output } }
+    const completed = buildToolActivity(toolCallItem(succeeded(output)))
+    expect(buildToolActivity(toolCallItem(state))).toEqual({ ...completed, outcome: "interrupted" })
+  })
+
   it("穷尽映射进行态与终态", () => {
     const active: ThreadToolState[] = [
       { kind: "queued", data: null },
@@ -76,6 +85,8 @@ describe("buildToolActivity 原生状态映射", () => {
 
     expect(failed.sections.at(-1)).toEqual({ kind: "text", title: "Error", text: "connection lost" })
     expect(denied.sections.at(-1)).toEqual({ kind: "text", title: "Denied", text: "outside workspace" })
-    expect(output.artifacts).toEqual([{ id: "artifact-1", label: "report.md" }])
+    expect(output.artifacts).toEqual([
+      { downloadUrl: "/agents/thread-1/tool-calls/call/artifacts/artifact-1", label: "report.md" },
+    ])
   })
 })

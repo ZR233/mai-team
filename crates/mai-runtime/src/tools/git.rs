@@ -68,26 +68,20 @@ pub(crate) async fn execute_git_tool(
         Arc::new(MaiGitCredentialProvider::Static {
             token: context.token.clone(),
         }),
+        kind.definition(),
     );
     let content = serde_json::to_string(&arguments)
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
     let input = pl_core::context::OpaquePayload::new("application/json", 1, content)
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    let call = pl_core::tool::opaque::CallContext {
-        grant: Default::default(),
-        context: Default::default(),
-        model_projection: None,
-        tasks: None,
-        thread_id: "test-thread".to_string(),
-        turn_id: "test-turn".to_string(),
+    let call = pl_tool::invocation::WorkspaceInvocation {
+        owner_id: "test-thread".to_string(),
         call_id: "test-call".to_string(),
+        grant: Default::default(),
+        tasks: None,
         cancellation: tokio_util::sync::CancellationToken::new(),
-        extensions: Arc::new(std::collections::BTreeMap::new()),
-        catalog: Arc::from(Vec::new()),
-        extension_sequence: 0,
-        history_fence: 0,
     };
-    pl_core::tool::opaque::Tool::execute(&tool, input, call)
+    pl_agent_tool::Tool::execute(&tool, input, call)
         .await
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
 }
@@ -123,26 +117,16 @@ impl NativeGitToolRuntime {
         kind: pl_tool::git::GitToolKind,
         authorization: ToolAuthorization,
     ) -> Result<Registration> {
-        let declaration =
-            pl_model::runtime::thread_tool_declaration(&kind.to_spec()).map_err(|error| {
-                RuntimeError::InvalidInput(format!(
-                    "failed to encode git tool `{}` declaration: {error}",
-                    kind.name()
-                ))
-            })?;
-        pl_tool::git::GitTool::new(
+        let definition = kind.definition();
+        let prepared = crate::turn::tool_sets::prepare(&definition)?;
+        Ok(pl_tool::git::GitTool::new(
             kind,
             self.config.clone(),
             self.backend.clone(),
             self.credential_provider.clone(),
+            definition,
         )
-        .registration(declaration, authorization)
-        .map_err(|error| {
-            RuntimeError::InvalidInput(format!(
-                "failed to register git tool `{}`: {error}",
-                kind.name()
-            ))
-        })
+        .registration(prepared, authorization))
     }
 }
 
@@ -338,15 +322,9 @@ mod tests {
     use chrono::Utc;
     use mai_protocol::{ProjectCloneStatus, ProjectStatus, ProjectSummary};
     use pretty_assertions::assert_eq;
-    use serde_json::Value;
 
     use super::*;
     use crate::projects::workspace;
-
-    /// 读取 pl-tool Git 工具返回的完整业务载荷文本。
-    fn output_text(output: &pl_core::tool::ToolOutput) -> String {
-        output.payload().content().to_string()
-    }
 
     #[tokio::test]
     async fn git_status_runs_inside_agent_clone() {
@@ -404,16 +382,17 @@ mod tests {
         .await
         .expect("execute info");
 
-        let payload: Value = serde_json::from_str(&output_text(&execution)).expect("json payload");
-        assert_eq!(payload["project_id"], json!(project_id));
         assert_eq!(
-            payload["repo_cache"],
-            json!(workspace::paths::project_repo_cache_path(
-                dir.path(),
-                project_id
-            ))
+            execution.data().expect("json payload"),
+            &json!({
+                "clone": clone_path,
+                "worktree": clone_path,
+                "metadata": {
+                    "project_id": project_id,
+                    "repo_cache": workspace::paths::project_repo_cache_path(dir.path(), project_id),
+                },
+            }),
         );
-        assert_eq!(payload["clone"], json!(clone_path));
     }
 
     #[tokio::test]
@@ -441,7 +420,7 @@ mod tests {
         .await
         .expect("execute workspace info");
 
-        let payload: Value = serde_json::from_str(&output_text(&execution)).expect("json payload");
+        let payload = execution.data().expect("json payload");
         assert_eq!(payload["clone"], json!(clone_path));
     }
 
@@ -668,7 +647,7 @@ mod tests {
         .await
         .expect("sync default branch");
 
-        let payload: Value = serde_json::from_str(&output_text(&execution)).expect("sync payload");
+        let payload = execution.data().expect("sync payload");
         assert_eq!(payload["preservedChanges"], json!(true));
         let git_log = read_git_log(dir.path());
         assert!(git_log.contains("stash push -u -m pl-core sync default branch"));

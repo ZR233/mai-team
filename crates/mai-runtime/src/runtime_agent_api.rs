@@ -1,32 +1,19 @@
 use super::*;
 
 impl AgentRuntime {
-    /// 等待一个 Thread 的提交水位达到 `revision` 且已经 durable。
-    ///
-    /// 只观察 canonical Thread 的 typed 持久化事实（提交水位与 durable 水位），不读取旧
-    /// store 的 thread runtime，也不解释任何 SQLite 原始表。
+    /// 等待指定已受理 revision 所需的 PL 历史事实落盘。
     pub(crate) async fn await_agent_durable(&self, agent_id: AgentId, revision: u64) -> Result<()> {
         let resident = self.ensure_thread(agent_id).await?;
-        if durable_through(&resident.handle.snapshot(), revision) {
-            return Ok(());
+        if resident.handle.snapshot().commit_sequence < revision {
+            return Err(RuntimeError::InvalidInput(format!(
+                "Thread `{agent_id}` has not accepted revision {revision}"
+            )));
         }
         resident
-            .handle
-            .flush()
+            .session
+            .flush_history()
             .await
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        let mut snapshots = resident.handle.subscribe();
-        loop {
-            let Some(snapshot) = snapshots.next().await else {
-                return Err(durable_wait_closed(agent_id, revision));
-            };
-            if durable_through(&snapshot, revision) {
-                return Ok(());
-            }
-            if snapshot.lifecycle == pl_core::thread::ThreadLifecycle::Closed {
-                return Err(durable_wait_closed(agent_id, revision));
-            }
-        }
+            .map_err(RuntimeError::SessionStore)
     }
 
     pub async fn update_agent(
@@ -81,8 +68,38 @@ impl AgentRuntime {
         agent_id: AgentId,
         call_id: String,
         artifact_id: String,
-    ) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
-        agents::tool_output_artifact(self, agent_id, call_id, artifact_id).await
+    ) -> Result<(ToolOutputArtifactInfo, Arc<[u8]>)> {
+        use pl_core::context::{ResourceReader, ResourceReference};
+        let trace = self
+            .canonical_tool_trace(agent_id, &call_id)
+            .await?
+            .ok_or(RuntimeError::ToolTraceNotFound { agent_id, call_id })?;
+        let artifact = trace
+            .detail
+            .output_artifacts
+            .into_iter()
+            .find(|artifact| artifact.id == artifact_id)
+            .ok_or_else(|| RuntimeError::InvalidInput("该工具调用没有此产物".to_owned()))?;
+        let reference = trace
+            .output
+            .as_ref()
+            .and_then(|output| {
+                output.output_artifacts().iter().find(|value| {
+                    value.get("id").and_then(serde_json::Value::as_str)
+                        == Some(artifact_id.as_str())
+                })
+            })
+            .ok_or_else(|| tool_artifact_integrity("已发布的工具产物缺少资源引用"))?;
+        let reference: ResourceReference =
+            serde_json::from_value(reference.clone()).map_err(tool_artifact_integrity)?;
+        let store = thread_resources::MaiResourceStore::new(
+            thread_resources::thread_resources_root(&self.artifact_files_root),
+        );
+        let bytes = store
+            .read(reference, CancellationToken::new())
+            .await
+            .map_err(tool_artifact_integrity)?;
+        Ok((artifact, bytes))
     }
 
     pub async fn agent_logs(
@@ -107,9 +124,26 @@ impl AgentRuntime {
         message: String,
         skill_mentions: Vec<String>,
     ) -> Result<TurnId> {
+        self.submit_message_input(
+            agent_id,
+            Uuid::new_v4().to_string(),
+            message,
+            skill_mentions,
+        )
+        .await
+    }
+
+    pub(crate) async fn submit_message_input(
+        self: &Arc<Self>,
+        agent_id: AgentId,
+        input_id: String,
+        message: String,
+        skill_mentions: Vec<String>,
+    ) -> Result<TurnId> {
         let agent = self.agent(agent_id).await?;
         let summary = agent.summary.read().await.clone();
-        if summary.resource.state != AgentResourceState::Ready {
+        let admission = self.references.admissions.agent(agent_id);
+        if summary.resource.state != AgentResourceState::Ready || admission.is_retired() {
             return Err(RuntimeError::ThreadNotFound(summary.id.to_string()));
         }
         let resident = self.ensure_thread(agent_id).await?;
@@ -117,11 +151,25 @@ impl AgentRuntime {
         if state.lifecycle != pl_core::thread::ThreadLifecycle::Open {
             return Err(RuntimeError::ThreadNotFound(summary.id.to_string()));
         }
-        let mut input = product_message_input(message.clone(), skill_mentions.clone())?;
-        let catalog = agent.skill_catalog.read().await.clone();
-        match catalog {
-            Some(catalog) => {
-                // 与 Thread 的 `skill_view` 使用同一冻结目录，直接调用 PL 的用户技能选择与加载。
+        let mut input = pl_studio_runtime::native_text_input(input_id, message.clone())
+            .map_err(RuntimeError::SessionStore)?;
+        let binding = resident.handle.runtime_binding();
+        let skills = binding
+            .with_binding::<super::runtime_reference_host::ReferenceToolBinding, _>(|current| {
+                current.and_then(|current| {
+                    current
+                        .skill_catalog
+                        .as_ref()
+                        .map(|catalog| (Arc::clone(catalog), current.authorization.clone()))
+                })
+            });
+        let skill_authorization = match skills {
+            Some((catalog, authorization)) => {
+                let catalog = catalog
+                    .discovery_sources()
+                    .discover(tokio_util::sync::CancellationToken::new())
+                    .await
+                    .map_err(RuntimeError::Model)?;
                 let loaded = catalog
                     .load_user_invocations_with_selections(
                         &message,
@@ -135,6 +183,9 @@ impl AgentRuntime {
                     input.context.push(pl_core::context::ContextContent::Text {
                         text: instruction.into(),
                     });
+                    Some(authorization)
+                } else {
+                    None
                 }
             }
             None if !skill_mentions.is_empty() => {
@@ -142,12 +193,47 @@ impl AgentRuntime {
                     "this Thread has no enabled Skill catalog".to_string(),
                 ));
             }
-            None => {}
+            None => None,
+        };
+        // 发现和读取可跨越换代；只在受理前与项目发布串行，避免接受旧代的指令。
+        let project_lock = skill_authorization
+            .as_ref()
+            .and(summary.project_id)
+            .map(|id| self.references.project_lock(id));
+        let publication = match &project_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if admission.is_retired() {
+            return Err(RuntimeError::ThreadNotFound(summary.id.to_string()));
+        }
+        if let Some(authorization) = skill_authorization
+            && (admission.pending_revision().is_some()
+                || !binding.with_binding::<super::runtime_reference_host::ReferenceToolBinding, _>(
+                    |current| {
+                        current.is_some_and(|current| {
+                            current.authorization.same_instance(&authorization)
+                                && authorization.is_active()
+                        })
+                    },
+                ))
+        {
+            return Err(mai_references::ReferenceError::new(
+                ReferenceErrorCode::EnvironmentSuperseded,
+                "读取 Skill 后执行环境已变更，请重新提交输入",
+            )
+            .into());
         }
         let accepted = resident
             .handle
-            .submit_input_and_continue(input, resident.input_driver)
+            .submit_input(input, Some(resident.input_driver))
             .await?;
+        drop(publication);
+        resident
+            .session
+            .flush()
+            .await
+            .map_err(RuntimeError::SessionStore)?;
         // 受理回执的身份就是 canonical InputRecord 的身份：Turn 只在后续执行时创建，
         // 因此这里返回输入身份而不是当时的空 turn id。
         Ok(accepted.input.id)
@@ -305,23 +391,6 @@ impl AgentRuntime {
         tasks::artifact_file_path(&self.artifact_files_root, info)
     }
 
-    pub fn tool_output_artifact_file_path(
-        &self,
-        agent_id: AgentId,
-        call_id: &str,
-        artifact_id: &str,
-        name: &str,
-    ) -> PathBuf {
-        let namespace = agent_id.to_string();
-        crate::turn::container::tool_output_artifact_file_path(
-            &self.artifact_files_root,
-            &namespace,
-            call_id,
-            artifact_id,
-            name,
-        )
-    }
-
     pub(super) async fn save_task_plan(
         self: &Arc<Self>,
         agent_id: AgentId,
@@ -381,15 +450,15 @@ impl AgentRuntime {
             .resolve(&role_id)
             .map_err(RuntimeError::Model)?;
         let parent_container_id = self.container_id(parent_agent_id).await?;
-        // 冻结 Profile 的 provider/model/effort 与系统指令在创建产品记录时就写入 child，
+        // 冻结 Profile 的账号、模型、推理强度和系统指令，在创建产品记录时写入 child。
         // child 的驻留 Thread 随后由产品创建流程统一装配。
         let resource = self
             .create_agent_resource_with_container_source(
                 AgentId::new_v4(),
                 CreateAgentRequest {
                     name,
-                    provider_id: Some(profile.provider_id.to_string()),
-                    model: Some(profile.model.slug.clone()),
+                    provider_id: Some(profile.account_id.to_string()),
+                    model: Some(profile.model.base.slug.clone()),
                     reasoning_effort: profile.effort.map(|effort| effort.as_str().to_string()),
                     docker_image: Some(parent_summary.docker_image.clone()),
                     parent_id: Some(parent_agent_id),
@@ -421,62 +490,83 @@ impl AgentRuntime {
         agent_id: AgentId,
         timeout: Duration,
     ) -> Result<AgentSummary> {
-        tokio::time::timeout(timeout, self.wait_thread_settled(agent_id, None))
+        tokio::time::timeout(timeout, self.wait_thread_settled(agent_id))
             .await
             .map_err(|_| RuntimeError::InvalidInput("waiting for agent timed out".to_string()))??;
         Ok(self.get_agent(agent_id).await?.summary)
     }
 
-    /// 等待一个 Thread 进入稳定状态并返回最近的终态 Turn。
-    ///
-    /// 稳定状态是“空闲”或“故障”：两者都表示当前已经没有可继续推进的执行，调用方必须
-    /// 从 typed 事实（例如最后一条终态 Turn）判断成败，而不是把故障当成仍在运行。取消令牌
-    /// 命中时返回 [`RuntimeError::TurnCancelled`]，不消费任何未返回的 Turn。
+    /// 等待这条输入的持久终态，允许同一 Thread 上的其他输入继续执行。
     pub(super) async fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &str,
         cancellation_token: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
-        self.agent(agent_id).await?;
-        self.ensure_thread(agent_id).await?;
-        self.wait_thread_settled(agent_id, Some(cancellation_token))
-            .await?;
-        let last_turn = self.last_terminal_turn(agent_id).await?;
-        Ok(ThreadWaitOutcome { last_turn })
+        let resident = self.ensure_thread(agent_id).await?;
+        let reader = resident.session.history();
+        let mut updates = resident.handle.subscribe();
+        let mut checked_sequence = None;
+        loop {
+            let state = tokio::select! {
+                state = updates.next() => state,
+                () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
+            }
+            .ok_or_else(|| RuntimeError::ThreadNotFound(agent_id.to_string()))?;
+            let status = thread_projection::status(&state);
+            let settled = matches!(status, ThreadStatus::Idle | ThreadStatus::Faulted);
+            let input_pending = state
+                .inputs
+                .iter()
+                .any(|record| record.input.id == input_id)
+                || state
+                    .turns
+                    .iter()
+                    .any(|turn| turn.input_id.as_deref() == Some(input_id));
+            if !settled && (input_pending || checked_sequence == Some(state.commit_sequence)) {
+                continue;
+            }
+            let snapshot = tokio::select! {
+                result = async {
+                    resident.session.flush_history().await.map_err(RuntimeError::SessionStore)?;
+                    projects::review::history::snapshot(&reader, agent_id, input_id).await
+                } => result?,
+                () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
+            };
+            checked_sequence = Some(state.commit_sequence);
+            if snapshot.history.is_some()
+                || snapshot.history_status == ProjectReviewHistoryStatus::NotStarted
+            {
+                return Ok(ThreadWaitOutcome {
+                    last_turn: snapshot.history.map(|history| history.turn),
+                });
+            }
+            if settled {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "Review 输入 {input_id} 缺少可确认的终态"
+                )));
+            }
+        }
     }
 
-    /// 订阅一个驻留 Thread，直到它空闲或故障；取消令牌命中则立即返回取消。
-    async fn wait_thread_settled(
-        &self,
-        agent_id: AgentId,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<pl_core::thread::ThreadSnapshot> {
+    /// 订阅一个驻留 Thread，直到它空闲或故障。
+    async fn wait_thread_settled(&self, agent_id: AgentId) -> Result<()> {
         let resident = self.ensure_thread(agent_id).await?;
         let mut snapshots = resident.handle.subscribe();
-        loop {
-            let next = match cancellation {
-                Some(token) => tokio::select! {
-                    snapshot = snapshots.next() => snapshot,
-                    () = token.cancelled() => return Err(RuntimeError::TurnCancelled),
-                },
-                None => snapshots.next().await,
-            };
-            let Some(snapshot) = next else {
-                return Err(RuntimeError::ThreadNotFound(agent_id.to_string()));
-            };
+        while let Some(snapshot) = snapshots.next().await {
             match thread_projection::status(&snapshot) {
-                ThreadStatus::Idle | ThreadStatus::Faulted => return Ok(snapshot),
-                ThreadStatus::Closed => {
+                ThreadStatus::Idle | ThreadStatus::Faulted => return Ok(()),
+                ThreadStatus::Closed | ThreadStatus::CloseFailed => {
                     return Err(RuntimeError::ThreadNotFound(agent_id.to_string()));
                 }
                 ThreadStatus::Queued
                 | ThreadStatus::Running
-                | ThreadStatus::WaitingTool
                 | ThreadStatus::WaitingInteraction
                 | ThreadStatus::Cancelling
                 | ThreadStatus::Closing => continue,
             }
         }
+        Err(RuntimeError::ThreadNotFound(agent_id.to_string()))
     }
 
     /// 把一个驻留 Thread 的 canonical 状态投影成产品摘要与权威首帧。
@@ -498,6 +588,12 @@ impl AgentRuntime {
     }
 }
 
+fn tool_artifact_integrity(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::History(pl_studio_runtime::history::HistoryError::Integrity(
+        format!("工具产物完整性校验失败：{error}"),
+    ))
+}
+
 /// 一次“等待到稳定”的 canonical 结果。
 ///
 /// 最近一条已提交的终态 Turn（core typed 投影，不从工具文本猜测）。
@@ -516,52 +612,6 @@ impl ThreadWaitOutcome {
     }
 }
 
-/// 产品消息在 [`pl_core::thread::input::ThreadInput`] 中的 payload 格式。
-///
-/// `context` 承载模型可见的用户文本，payload 只承载产品路由事实（技能提及）。消费这条
-/// payload 的 turn 准备路径由 Thread 装配所有权负责读取；它必须按格式与版本解码，不得
-/// 从非类型化 metadata 猜测。
-const PRODUCT_MESSAGE_FORMAT: &str = "mai.thread.message";
-const PRODUCT_MESSAGE_VERSION: u32 = 1;
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProductMessagePayload<'a> {
-    text: &'a str,
-    skill_mentions: &'a [String],
-}
-
-/// 由一条产品消息构造 canonical [`pl_core::thread::input::ThreadInput`]。
-///
-/// 输入身份由产品生成，正文同时进入模型可见 context；技能提及只进入 payload，不改变模型
-/// 可见文本。
-fn product_message_input(
-    message: String,
-    skill_mentions: Vec<String>,
-) -> Result<pl_core::thread::input::ThreadInput> {
-    let content = serde_json::to_string(&ProductMessagePayload {
-        text: &message,
-        skill_mentions: &skill_mentions,
-    })
-    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    let payload = pl_core::context::OpaquePayload::new(
-        PRODUCT_MESSAGE_FORMAT,
-        PRODUCT_MESSAGE_VERSION,
-        content,
-    )
-    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    Ok(pl_core::thread::input::ThreadInput {
-        id: Uuid::new_v4().to_string(),
-        payload,
-        context: vec![pl_core::context::ContextContent::Text {
-            text: message.into(),
-        }],
-    })
-}
-
-/// 用产品元数据与 canonical Thread 状态投影产品首帧。
-///
-/// 会话级位置取产品容器工作区；child 的冻结工作区收据优先于根 Agent 的项目默认路径。
 pub(crate) fn project_thread_snapshot(
     summary: &AgentSummary,
     state: &pl_core::thread::ThreadSnapshot,
@@ -573,21 +623,21 @@ pub(crate) fn project_thread_snapshot(
             let mode = match assignment.mode {
                 pl_protocol::AgentWorkspaceMode::Worktree
                 | pl_protocol::AgentWorkspaceMode::Review => {
-                    pl_protocol::ThreadWorkspaceMode::Worktree
+                    pl_studio_runtime::ThreadWorkspaceMode::Worktree
                 }
                 pl_protocol::AgentWorkspaceMode::Unrestricted
                 | pl_protocol::AgentWorkspaceMode::Directory => {
-                    pl_protocol::ThreadWorkspaceMode::Local
+                    pl_studio_runtime::ThreadWorkspaceMode::Local
                 }
             };
             (mode, assignment.root.clone())
         }
         None if summary.project_id.is_some() => (
-            pl_protocol::ThreadWorkspaceMode::Local,
+            pl_studio_runtime::ThreadWorkspaceMode::Local,
             crate::projects::workspace::AGENT_WORKSPACE_REPO_PATH.to_string(),
         ),
         None => (
-            pl_protocol::ThreadWorkspaceMode::Local,
+            pl_studio_runtime::ThreadWorkspaceMode::Local,
             "/workspace".to_string(),
         ),
     };
@@ -607,44 +657,45 @@ fn product_thread_mode(summary: &AgentSummary) -> ThreadModeId {
         return ThreadModeId::new(crate::skills::REVIEW_MODE_ID)
             .expect("mai Review Mode is a valid Thread ModeId");
     }
-    if summary.task_id.is_some() || summary.project_id.is_some() {
-        ThreadModeId::task()
-    } else {
-        ThreadModeId::simple()
-    }
+    ThreadModeId::auto()
 }
 
-/// 把 core 的 typed 累计用量投影成产品用量快照。
-fn canonical_usage(usage: &pl_core::thread::UsageSummary, updated_at: i64) -> RuntimeUsageSnapshot {
+/// 将 PL 累计用量投影到 Agent 与 Review 的共享产品结构。
+pub(crate) fn canonical_usage(
+    usage: &pl_core::thread::UsageSummary,
+    updated_at: i64,
+) -> RuntimeUsageSnapshot {
+    let binding = usage.binding.as_ref();
+    let totals = &usage.totals;
     RuntimeUsageSnapshot {
-        has_incomplete_usage: usage.has_incomplete_usage,
-        model: usage.model.clone(),
-        context_window: usage.context_window,
-        latest_context_tokens: usage.latest_context_tokens,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
-        cached_prompt_tokens: usage.cached_prompt_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        // 缓存未命中是有效缓存样本里未被命中的输入 token。
+        has_incomplete_usage: usage.has_incomplete_usage(),
+        model: binding.map_or_else(String::new, |binding| binding.model.clone()),
+        context_window: binding.and_then(|binding| binding.context_window),
+        latest_context_tokens: usage.context.tokens,
+        prompt_tokens: totals.prompt_tokens,
+        completion_tokens: totals.completion_tokens,
+        cached_prompt_tokens: totals.cached_prompt_tokens,
+        cache_write_tokens: totals.cache_write_tokens,
         cache_miss_tokens: usage
-            .cache_input_tokens
-            .saturating_sub(usage.cache_read_tokens),
-        reasoning_tokens: usage.reasoning_tokens,
-        inference_count: usage.inference_count,
-        total_tokens: usage.total_tokens,
-        estimated_costs: runtime_cost_amounts(&usage.estimated_costs),
-        estimated_cache_savings: runtime_cost_amounts(&usage.estimated_cache_savings),
-        has_unpriced_usage: usage.has_unpriced_usage,
+            .cache
+            .input_tokens
+            .saturating_sub(usage.cache.read_tokens),
+        reasoning_tokens: totals.reasoning_tokens,
+        inference_count: totals.inference_count,
+        total_tokens: totals.total_tokens,
+        estimated_costs: runtime_cost_amounts(&usage.pricing.estimated_costs),
+        estimated_cache_savings: runtime_cost_amounts(&usage.pricing.estimated_cache_savings),
+        has_unpriced_usage: usage.pricing.incomplete,
         updated_at,
     }
 }
 
 fn runtime_cost_amounts(
     costs: &[pl_core::thread::UsageCost],
-) -> Vec<pl_protocol::RuntimeCostAmount> {
+) -> Vec<mai_protocol::RuntimeCostAmount> {
     costs
         .iter()
-        .map(|cost| pl_protocol::RuntimeCostAmount {
+        .map(|cost| mai_protocol::RuntimeCostAmount {
             currency: cost.currency.clone(),
             amount: cost.amount,
         })
@@ -662,16 +713,4 @@ impl AgentRuntime {
             .next()
             .map(|history| history.turn))
     }
-}
-
-/// 提交水位已覆盖 `revision`，且挂载存储时 durable 水位也已追上。
-fn durable_through(snapshot: &pl_core::thread::ThreadSnapshot, revision: u64) -> bool {
-    snapshot.commit_sequence >= revision
-        && (!snapshot.persistence.attached || snapshot.persistence.durable_sequence >= revision)
-}
-
-fn durable_wait_closed(agent_id: AgentId, revision: u64) -> RuntimeError {
-    RuntimeError::InvalidInput(format!(
-        "Thread `{agent_id}` closed before revision {revision} became durable"
-    ))
 }
