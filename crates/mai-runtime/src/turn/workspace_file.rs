@@ -33,27 +33,19 @@ pub(crate) struct MaiWorkspaceFileBackend {
 }
 
 impl MaiWorkspaceFileBackend {
-    pub(crate) fn new(backend: Arc<MaiContainerBackend>, workspace: &AgentWorkspace) -> Self {
-        let mut read_roots = match workspace.boundary() {
-            WorkspaceBoundary::HostPermitted => vec![PathBuf::from("/")],
-            WorkspaceBoundary::Confined => vec![workspace.root().to_path_buf()],
-        };
+    pub(crate) fn new(
+        backend: Arc<MaiContainerBackend>,
+        workspace: &AgentWorkspace,
+        mut read_only_roots: Vec<PathBuf>,
+    ) -> Self {
         // 参考源是**额外只读根**：只加读取，不改写范围，也不改变 reviewer 的只读语义。
         // 只取租约里的 applied 快照，不重新查项目配置，因此读根与实际挂载的 generation 一致。
-        read_roots.extend(reference_read_roots(backend.lease()));
-        let writable_roots = match (workspace.boundary(), workspace.writable_paths()) {
-            (WorkspaceBoundary::HostPermitted, None) => vec![PathBuf::from("/")],
-            (_, Some(paths)) => paths.to_vec(),
-            (WorkspaceBoundary::Confined, None) => vec![workspace.root().to_path_buf()],
-        };
+        read_only_roots.extend(reference_read_roots(backend.lease()));
+        let policy = WorkspaceFilePolicy::from_workspace(workspace, read_only_roots);
         Self {
             backend: backend.clone(),
             inner: ContainerWorkspaceFileBackend::new(backend),
-            policy: WorkspaceFilePolicy::new(
-                workspace.root().to_path_buf(),
-                read_roots,
-                writable_roots,
-            ),
+            policy,
         }
     }
 
@@ -219,6 +211,21 @@ struct WorkspaceFilePolicy {
 }
 
 impl WorkspaceFilePolicy {
+    /// 从实际工作区及已冻结的只读挂载构造策略；额外读根绝不进入写许可。
+    fn from_workspace(workspace: &AgentWorkspace, read_only_roots: Vec<PathBuf>) -> Self {
+        let mut read_roots = match workspace.boundary() {
+            WorkspaceBoundary::HostPermitted => vec![PathBuf::from("/")],
+            WorkspaceBoundary::Confined => vec![workspace.root().to_path_buf()],
+        };
+        read_roots.extend(read_only_roots);
+        let writable_roots = match (workspace.boundary(), workspace.writable_paths()) {
+            (WorkspaceBoundary::HostPermitted, None) => vec![PathBuf::from("/")],
+            (_, Some(paths)) => paths.to_vec(),
+            (WorkspaceBoundary::Confined, None) => vec![workspace.root().to_path_buf()],
+        };
+        Self::new(workspace.root().to_path_buf(), read_roots, writable_roots)
+    }
+
     fn new(default_cwd: PathBuf, read_roots: Vec<PathBuf>, writable_roots: Vec<PathBuf>) -> Self {
         Self {
             write_policy: ContainerWritePolicy::within(default_cwd.clone(), writable_roots),
@@ -270,6 +277,43 @@ mod tests {
     use super::*;
     use crate::turn::container::ContainerWriteRefusal;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn confined_reviewer_receives_only_its_frozen_project_read_view() {
+        let workspace = AgentWorkspace::confined(
+            PathBuf::from("/workspace/repo"),
+            pl_tool::workspace::WorkspaceMutability::ReadOnly,
+        );
+        let policy = WorkspaceFilePolicy::from_workspace(&workspace, vec!["/project/repo".into()]);
+        assert_eq!(
+            policy
+                .resolve_read("/project/repo/AGENTS.md", None, "read_file")
+                .unwrap(),
+            "/project/repo/AGENTS.md"
+        );
+        assert!(
+            policy
+                .write_policy
+                .authorize(Path::new("/project/repo/AGENTS.md"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .resolve_read("/project/repo-other/secret", None, "read_file")
+                .is_err()
+        );
+        assert!(
+            policy
+                .authorize_read(Path::new("/etc/passwd"), "read_file")
+                .is_err()
+        );
+        let unmounted = WorkspaceFilePolicy::from_workspace(&workspace, vec![]);
+        assert!(
+            unmounted
+                .resolve_read("/project/repo/AGENTS.md", None, "read_file")
+                .is_err()
+        );
+    }
 
     fn policy() -> WorkspaceFilePolicy {
         WorkspaceFilePolicy::new(

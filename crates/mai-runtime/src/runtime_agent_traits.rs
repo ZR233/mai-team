@@ -206,6 +206,23 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         Ok(self.deps.store.list_tool_traces(agent_id, filter).await?)
     }
 
+    async fn load_tool_output_artifact(
+        &self,
+        agent_id: AgentId,
+        call_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<ToolOutputArtifactInfo>> {
+        if let Some(resident) = self.resident_thread(agent_id) {
+            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
+                .await?;
+        }
+        let store = self.session_history.open(agent_id).await?;
+        let result =
+            agents::find_tool_output_artifact(&store, agent_id, call_id, artifact_id).await;
+        store.release().await?;
+        result
+    }
+
     fn tool_output_artifact_file_path(
         &self,
         agent_id: AgentId,

@@ -31,13 +31,7 @@ pub(crate) use crate::turn::product_tool_schemas::definitions::{
     GithubApiRequest, GithubHttpMethod,
 };
 
-/// GitHub 产品动作的完整输出与模型可见投影。
-///
-/// 调用方保留原始响应文本，由产品工具在拥有 call identity 后决定是否落盘 artifact。
-pub(crate) struct GithubApiExecution {
-    pub(crate) full_output: String,
-    pub(crate) model_output: String,
-}
+pub(crate) use super::github_output::{GithubApiExecution, GithubOutputKind};
 
 /// 将 mai-team 产品动作注册到 pl-core Thread 的本地工具注册表。
 ///
@@ -205,7 +199,7 @@ impl MaiProductTools {
         let mut output_artifacts = Vec::new();
         if execution.full_output != execution.model_output {
             let artifact_id = uuid::Uuid::new_v4().to_string();
-            let name = "github-api-response.json";
+            let name = execution.artifact_name;
             let path = self.runtime.tool_output_artifact_file_path(
                 self.agent_id,
                 &context.call_id,
@@ -227,8 +221,10 @@ impl MaiProductTools {
             });
         }
 
+        let model_context = execution.model_context(&output_artifacts)?;
         let payload = GithubApiToolPayload {
-            output: execution.full_output,
+            // 完整响应已经落在附件里；历史 effect 仅保留预览与收据，避免长日志重复驻留。
+            output: execution.model_output,
             output_artifacts,
         };
         let encoded = serde_json::to_string(&payload).map_err(|error| {
@@ -240,7 +236,7 @@ impl MaiProductTools {
         Ok(ToolOutput::new(
             payload,
             vec![ContextContent::Text {
-                text: Arc::from(execution.model_output),
+                text: Arc::from(model_context),
             }],
         ))
     }

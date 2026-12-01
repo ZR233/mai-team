@@ -62,7 +62,23 @@ impl MaiThreadWorkspaceTools {
             Arc::clone(&runtime),
             Arc::clone(&lease),
         ));
-        let files = Arc::new(MaiWorkspaceFileBackend::new(container, &workspace));
+        let read_only_roots = if summary.review_run_id.is_some() {
+            let agent = runtime.agent(agent_id).await?;
+            let context = agent.review_context.read().await;
+            let context = context.as_ref().ok_or_else(|| {
+                RuntimeError::InvalidInput(
+                    "reviewer file tools require the frozen project repository view".to_owned(),
+                )
+            })?;
+            vec![PathBuf::from(&context.repository_view.container_path)]
+        } else {
+            Vec::new()
+        };
+        let files = Arc::new(MaiWorkspaceFileBackend::new(
+            container,
+            &workspace,
+            read_only_roots,
+        ));
         let commands = Arc::new(MaiCommandBackend::new(
             Arc::clone(&runtime),
             lease,

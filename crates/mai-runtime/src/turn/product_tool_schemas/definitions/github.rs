@@ -9,7 +9,7 @@ use super::{super::names::TOOL_GITHUB_API_REQUEST, input_schema};
 
 pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "Call the current Mai project's GitHub REST API through the managed gh sidecar. \
      Use this for PR review submission, issue comments, labels, and other GitHub reads or writes. \
-     GET requests support JSON responses only; binary download endpoints such as workflow log archives are not supported. \
+     GET supports JSON and GitHub Actions logs: `/repos/OWNER/REPO/actions/jobs/JOB_ID/logs` (plain text), `/actions/jobs/JOB_ID/steps/STEP_NUMBER/logs`, `/actions/runs/RUN_ID/logs` and `/actions/runs/RUN_ID/attempts/ATTEMPT/logs` (ZIP decoded as named text files). Logs are not JSON; omit fields. Full logs exceeding the model preview are saved as outputArtifacts; read them with read_tool_artifact using outputArtifacts[].call_id and outputArtifacts[].id, range=lines. Download and expanded text each have a 64MiB hard limit. \
      For pull request reviews, submit the final review in one single POST to `/repos/OWNER/REPO/pulls/PR/reviews` with `event`, non-empty `body`, and optional inline comments in the `comments` array; do not create pending reviews, submit `/reviews/ID/events`, or POST inline comments to `/pulls/PR/comments`. \
      Credentials are supplied server-side and are not available to the agent container.";
 

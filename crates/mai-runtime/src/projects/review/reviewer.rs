@@ -316,6 +316,15 @@ pub(crate) async fn resume_project_reviewer(
                 "reviewer is attached to a different review job".to_string(),
             ));
         }
+        // 工具装配依赖容器与 MCP generation；重启后必须先恢复这些物理资源。
+        ops.ensure_project_reviewer_container(
+            reviewer_id,
+            job_id,
+            context.target.clone(),
+            context.project_revision.clone(),
+            context.repository_view.clone(),
+        )
+        .await?;
         ops.ensure_project_reviewer_thread(reviewer_id).await?;
         return Ok(PreparedProjectReviewer {
             agent: ops.agent_summary(reviewer_id).await?,
@@ -331,7 +340,6 @@ pub(crate) async fn resume_project_reviewer(
         .await?;
     ops.attach_project_review_context(reviewer_id, Arc::clone(&context))
         .await?;
-    ops.ensure_project_reviewer_thread(reviewer_id).await?;
     ops.ensure_project_reviewer_container(
         reviewer_id,
         job_id,
@@ -340,6 +348,7 @@ pub(crate) async fn resume_project_reviewer(
         context.repository_view.clone(),
     )
     .await?;
+    ops.ensure_project_reviewer_thread(reviewer_id).await?;
     Ok(PreparedProjectReviewer {
         agent: ops.agent_summary(reviewer_id).await?,
         target,
@@ -804,7 +813,10 @@ mod tests {
 
         assert_eq!(reviewer_id, prepared.agent.id);
         assert_eq!(job_id, ops.context.run_id);
-        assert_eq!(*ops.operations.lock().await, vec!["ensure_thread"]);
+        assert_eq!(
+            *ops.operations.lock().await,
+            vec!["ensure_container", "ensure_thread"]
+        );
     }
 
     #[tokio::test]
@@ -833,8 +845,8 @@ mod tests {
             vec![
                 "create_context",
                 "attach_context",
-                "ensure_thread",
                 "ensure_container",
+                "ensure_thread",
             ]
         );
     }

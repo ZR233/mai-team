@@ -34,6 +34,14 @@ pub(crate) trait AgentObservabilityOps: Send + Sync {
         filter: ToolTraceFilter,
     ) -> impl Future<Output = Result<Vec<ToolTraceSummary>>> + Send;
 
+    /// 从 PL 的已提交工具结果读取附件收据，不能从旧诊断 trace 重建。
+    fn load_tool_output_artifact(
+        &self,
+        agent_id: AgentId,
+        call_id: &str,
+        artifact_id: &str,
+    ) -> impl Future<Output = Result<Option<ToolOutputArtifactInfo>>> + Send;
+
     fn tool_output_artifact_file_path(
         &self,
         agent_id: AgentId,
@@ -59,11 +67,10 @@ pub(crate) async fn tool_output_artifact(
     call_id: String,
     artifact_id: String,
 ) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
-    let trace = tool_trace(ops, agent_id, call_id.clone()).await?;
-    let artifact = trace
-        .output_artifacts
-        .into_iter()
-        .find(|artifact| artifact.id == artifact_id && artifact.call_id == call_id)
+    ops.agent(agent_id).await?;
+    let artifact = ops
+        .load_tool_output_artifact(agent_id, &call_id, &artifact_id)
+        .await?
         .ok_or_else(|| RuntimeError::InvalidInput("tool output artifact not found".to_string()))?;
     let path = ops.tool_output_artifact_file_path(
         artifact.agent_id,
