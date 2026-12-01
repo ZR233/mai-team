@@ -1,0 +1,18 @@
+[package]
+name = "mai-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zip = { version = "9.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[[example]]
+name = "read-actions-logs"
+path = "examples/read-actions-logs.rs"

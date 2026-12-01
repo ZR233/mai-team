@@ -2,6 +2,7 @@ pub(crate) mod command;
 mod command_process;
 pub(crate) mod container;
 pub(crate) mod core_adapter;
+mod github_output;
 pub(crate) mod product_tool_schemas;
 pub(crate) mod product_tools;
 mod tool_artifact;

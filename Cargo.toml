@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/mai-docker",
+    "crates/mai-github",
     "crates/mai-protocol",
     "crates/mai-references",
     "crates/mai-relay",
