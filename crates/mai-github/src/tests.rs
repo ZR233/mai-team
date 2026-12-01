@@ -63,14 +63,27 @@ async fn response(content_type: &str, body: Vec<u8>) -> reqwest::Response {
     );
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        socket.read(&mut request).await.unwrap();
+        request_headers(&mut socket).await;
         socket.write_all(header.as_bytes()).await.unwrap();
         let _ = socket.write_all(&body).await;
     });
     reqwest::get(format!("http://{address}/logs"))
         .await
         .unwrap()
+}
+
+async fn request_headers(stream: &mut tokio::net::TcpStream) -> String {
+    let mut headers = Vec::new();
+    loop {
+        let mut chunk = [0; 1024];
+        let count = stream.read(&mut chunk).await.unwrap();
+        assert!(count > 0, "测试请求的头部必须完整");
+        headers.extend_from_slice(&chunk[..count]);
+        assert!(headers.len() <= 16 * 1024, "测试请求头部超限");
+        if headers.windows(4).any(|end| end == b"\r\n\r\n") {
+            return String::from_utf8(headers).unwrap().to_ascii_lowercase();
+        }
+    }
 }
 
 #[tokio::test]
@@ -132,8 +145,7 @@ async fn chunked_download_cannot_bypass_the_byte_limit() {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 1024];
-        stream.read(&mut request).await.unwrap();
+        request_headers(&mut stream).await;
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n").await;
     });
     let response = reqwest::get(format!("http://{address}")).await.unwrap();
@@ -192,9 +204,7 @@ async fn signed_redirect_is_followed_without_forwarding_project_credentials() {
     let destination_address = destination.local_addr().unwrap();
     let source_task = tokio::spawn(async move {
         let (mut stream, _) = source.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let n = stream.read(&mut request).await.unwrap();
-        let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+        let request = request_headers(&mut stream).await;
         assert!(request.contains("authorization: bearer project-secret"));
         let header = format!(
             "HTTP/1.1 302 Found\r\nlocation: http://{destination_address}/signed?signature=private\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -203,9 +213,7 @@ async fn signed_redirect_is_followed_without_forwarding_project_credentials() {
     });
     let destination_task = tokio::spawn(async move {
         let (mut stream, _) = destination.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let n = stream.read(&mut request).await.unwrap();
-        let request = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+        let request = request_headers(&mut stream).await;
         assert!(!request.contains("authorization:"));
         stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 7\r\nconnection: close\r\n\r\nPASSED\n").await.unwrap();
     });
