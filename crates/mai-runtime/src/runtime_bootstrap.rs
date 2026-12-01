@@ -3,8 +3,8 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::session_history::SessionLease;
 use pl_core::context::ResourceAccess;
-use pl_core::persistence::SqliteSessionStore;
 use pl_core::thread::{
     ContextCapacity, ModelStepLimit, ThreadCheckpoint, cold::ColdStoreHandle,
     input::InputDriverOptions,
@@ -419,7 +419,7 @@ impl AgentRuntime {
     }
 
     /// 打开某个 Agent 独占的会话存储句柄。
-    async fn open_session_store(&self, product_agent_id: AgentId) -> Result<SqliteSessionStore> {
+    async fn open_session_store(&self, product_agent_id: AgentId) -> Result<SessionLease> {
         self.session_history
             .open(product_agent_id)
             .await
@@ -432,7 +432,7 @@ impl AgentRuntime {
         agent: Arc<AgentRecord>,
         thread_id: String,
         checkpoint: Option<ThreadCheckpoint>,
-        store: SqliteSessionStore,
+        store: SessionLease,
         seed: thread_host::ThreadSeed,
         mode: ThreadAssemblyMode,
     ) -> Result<thread_kernel::ResidentThread> {
@@ -530,7 +530,11 @@ impl AgentRuntime {
         self.thread_kernel
             .close(&product_agent_id.to_string())
             .await
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        self.session_history
+            .close_idle(product_agent_id)
+            .await
+            .map_err(RuntimeError::from)
     }
 
     async fn ensure_resident_thread(

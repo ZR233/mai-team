@@ -2129,6 +2129,7 @@ dependencies = [
  "mai-docker",
  "mai-protocol",
  "mai-references",
+ "mai-sessions",
  "mai-store",
  "percent-encoding",
  "pl-core",
@@ -2189,6 +2190,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "mai-sessions"
+version = "0.1.11"
+dependencies = [
+ "futures",
+ "mai-protocol",
+ "pl-core",
+ "pretty_assertions",
+ "rusqlite",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -14,7 +14,9 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
             .await?;
         }
         let store = self.session_history.open(reviewer_agent_id).await?;
-        projects::review::history::snapshot(&store, reviewer_agent_id, turn_id).await
+        let result = projects::review::history::snapshot(&store, reviewer_agent_id, turn_id).await;
+        store.release().await?;
+        result
     }
 }
 
