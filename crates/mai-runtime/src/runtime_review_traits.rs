@@ -373,10 +373,7 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     async fn ensure_project_reviewer_container(
         &self,
         agent_id: AgentId,
-        run_id: Uuid,
-        target: projects::review::target::ResolvedProjectReviewTarget,
-        project_revision: projects::workspace::ProjectRepositoryRevision,
-        repository_view: projects::review::context::ProjectRepositoryView,
+        context: Arc<projects::review::context::ProjectReviewContext>,
     ) -> Result<()> {
         let agent = AgentRuntime::agent(self.as_ref(), agent_id).await?;
         let project_id = agent.summary.read().await.project_id.ok_or_else(|| {
@@ -386,15 +383,7 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
             .agent_container_source_for_project(
                 agent_id,
                 Some(project_id),
-                agents::ContainerSource::ProjectReviewWorkspace {
-                    run_id,
-                    target: projects::workspace::ProjectRepositoryReviewTarget {
-                        pr: target.pr,
-                        head_sha: target.head_sha,
-                    },
-                    revision: project_revision,
-                    repository_view,
-                },
+                agents::ContainerSource::ProjectReviewWorkspace { context },
             )
             .await?;
         agents::ensure_agent_container_with_source(self.as_ref(), &agent, &source)

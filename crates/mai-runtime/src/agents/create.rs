@@ -7,10 +7,10 @@ use mai_protocol::{
 };
 use pl_protocol::AgentWorkspaceAssignmentSnapshot;
 use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use super::normalize_reasoning_effort;
 use crate::Result;
+use crate::projects::review::context::ProjectReviewContext;
 use crate::state::AgentRecord;
 
 /// Context supplied when creating an agent record.
@@ -19,8 +19,8 @@ pub(crate) struct CreateAgentRecordContext {
     pub(crate) task_id: Option<TaskId>,
     pub(crate) project_id: Option<ProjectId>,
     pub(crate) role: Option<AgentRole>,
-    /// 内部 Review Thread 身份，只能由 `ContainerSource::ProjectReviewWorkspace` 派生。
-    pub(crate) review_run_id: Option<Uuid>,
+    /// 新建 Review 的完整冻结事实；身份必须由此派生，不能先发布身份再附加上下文。
+    pub(crate) review_context: Option<Arc<ProjectReviewContext>>,
     /// 创建时冻结的产品 Profile 身份。
     pub(crate) profile_id: String,
     /// 创建时冻结的工作区分配；根 Agent 使用产品默认工作区。
@@ -88,7 +88,10 @@ pub(crate) async fn create_agent_record(
         task_id: context.task_id,
         project_id: context.project_id,
         role: context.role,
-        review_run_id: context.review_run_id,
+        review_run_id: context
+            .review_context
+            .as_ref()
+            .map(|context| context.run_id),
         profile_id: Some(context.profile_id),
         workspace: context.workspace,
         name,
@@ -114,7 +117,7 @@ pub(crate) async fn create_agent_record(
         container: RwLock::new(None),
         mcp: RwLock::new(None),
         active_mcp_servers: RwLock::new(Vec::new()),
-        review_context: RwLock::new(None),
+        review_context: RwLock::new(context.review_context),
         skill_catalog: RwLock::new(None),
         system_prompt,
     });
@@ -133,3 +136,7 @@ fn resolve_docker_image(default_image: &str, requested: Option<&str>) -> String 
         .unwrap_or(default_image)
         .to_string()
 }
+
+#[cfg(test)]
+#[path = "create_tests.rs"]
+mod tests;

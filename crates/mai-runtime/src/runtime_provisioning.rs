@@ -170,11 +170,10 @@ impl AgentRuntime {
             role,
             identity,
         } = creation;
-        // Review Thread 身份在创建前就必须进入产品事实：装配发生在
-        // review context 附加之前，后续恢复也不会再附加 context。
-        let review_run_id = container_source.review_run_id();
+        // 发布记录前同时冻结 Review 身份与上下文；容器、文件工具和 Thread 装配都依赖它。
+        let review_context = container_source.review_context();
         let profile_id = identity.profile_id.unwrap_or_else(|| {
-            if review_run_id.is_some() {
+            if review_context.is_some() {
                 "project-reviewer".to_string()
             } else {
                 role.unwrap_or_default().to_string()
@@ -188,7 +187,7 @@ impl AgentRuntime {
                 task_id,
                 project_id,
                 role,
-                review_run_id,
+                review_context,
                 profile_id,
                 workspace: identity.workspace,
             },
@@ -276,18 +275,19 @@ impl AgentRuntime {
             project_agent_workspace_volume(&summary.id.to_string(), &agent_id.to_string());
         let repo_path = projects::workspace::AGENT_WORKSPACE_REPO_PATH.to_string();
         Ok(match source {
-            agents::ContainerSource::ProjectReviewWorkspace {
-                run_id: _,
-                target,
-                revision,
-                repository_view,
-            } => {
+            agents::ContainerSource::ProjectReviewWorkspace { context } => {
                 let agent = self.agent(agent_id).await?;
-                if agent.summary.read().await.role != Some(AgentRole::Reviewer) {
+                let agent_summary = agent.summary.read().await;
+                if agent_summary.role != Some(AgentRole::Reviewer)
+                    || agent_summary.review_run_id != Some(context.run_id)
+                {
                     return Err(RuntimeError::InvalidInput(format!(
-                        "project repository snapshot cannot be mounted for non-reviewer agent `{agent_id}`"
+                        "project repository snapshot does not match reviewer identity `{agent_id}`"
                     )));
                 }
+                drop(agent_summary);
+                let revision = &context.project_revision;
+                let repository_view = &context.repository_view;
                 if repository_view.volume != project_cache_volume(&summary.id.to_string())
                     || repository_view.base_sha != revision.base_sha
                 {
@@ -301,14 +301,18 @@ impl AgentRuntime {
                         "project git account token is not configured".to_string(),
                     )
                 })?;
+                let target = projects::workspace::ProjectRepositoryReviewTarget {
+                    pr: context.target.pr,
+                    head_sha: context.target.head_sha.clone(),
+                };
                 self.sync_project_review_workspace_volume_from_repository(
-                    &summary, agent_id, &target, &revision, &token,
+                    &summary, agent_id, &target, revision, &token,
                 )
                 .await?;
                 agents::ContainerSource::ProjectWorkspace {
                     workspace_volume,
                     repo_path,
-                    repository_view: Some(repository_view),
+                    repository_view: Some(repository_view.clone()),
                 }
             }
             agents::ContainerSource::FreshImage => {
