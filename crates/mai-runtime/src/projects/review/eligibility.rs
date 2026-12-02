@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::selection::{
     CheckSignal, PullRequestCandidate, PullRequestReview, ReviewEligibilityDecision,
-    review_eligibility,
+    is_pending_ci_state, review_eligibility,
 };
 use crate::github::github_path_segment;
 use crate::{Result, RuntimeError};
@@ -135,12 +135,17 @@ pub(super) async fn pull_request_candidate(
     let detail = pull_request_detail(ops, project_id, owner, repo, pull_request.number).await?;
     let number = detail.number;
     let head_sha = detail.head_sha().or_else(|| pull_request.head_sha());
-    if detail.draft {
+    if detail.draft
+        || detail
+            .state
+            .as_deref()
+            .is_some_and(|state| !state.eq_ignore_ascii_case("open"))
+    {
         return Ok(PullRequestCandidate {
             number,
             author_login: detail.author_login(),
             state: detail.state.clone(),
-            draft: true,
+            draft: detail.draft,
             head_sha,
             latest_commit_at: None,
             reviews: Vec::new(),
@@ -148,26 +153,32 @@ pub(super) async fn pull_request_candidate(
             combined_status_state: None,
         });
     }
-    let reviews = pull_request_reviews(ops, project_id, owner, repo, number).await?;
-    let latest_commit_at = match head_sha.as_deref() {
-        Some(head_sha) => commit_time(ops, project_id, owner, repo, head_sha).await?,
-        None => None,
-    };
     let checks = match head_sha.as_deref() {
         Some(head_sha) => check_signals(ops, project_id, owner, repo, head_sha).await?,
         None => CandidateChecks::default(),
     };
-    Ok(PullRequestCandidate {
+    let ci_pending = checks.has_running_ci();
+    let mut candidate = PullRequestCandidate {
         number,
         author_login: detail.author_login(),
         state: detail.state.clone(),
         draft: false,
         head_sha,
-        latest_commit_at,
-        reviews,
+        latest_commit_at: None,
+        reviews: Vec::new(),
         check_signals: checks.signals,
         combined_status_state: checks.combined_status_state,
-    })
+    };
+    // 沿用 selector 的 CI 规则；待定时无需读取 reviews 和 commit。
+    if ci_pending {
+        return Ok(candidate);
+    }
+    candidate.reviews = pull_request_reviews(ops, project_id, owner, repo, number).await?;
+    candidate.latest_commit_at = match candidate.head_sha.as_deref() {
+        Some(head_sha) => commit_time(ops, project_id, owner, repo, head_sha).await?,
+        None => None,
+    };
+    Ok(candidate)
 }
 
 pub(super) async fn evaluate_project_review_pull_request(
@@ -272,6 +283,20 @@ async fn check_signals(
         "list check runs",
     )?
     .check_runs;
+    let mut checks = CandidateChecks {
+        signals: check_runs
+            .into_iter()
+            .map(|run| CheckSignal {
+                status: run.status,
+                conclusion: run.conclusion,
+            })
+            .collect(),
+        combined_status_state: None,
+    };
+    // Check run 已能证明 CI 未完成时，无需再查询 legacy status。
+    if checks.has_running_ci() {
+        return Ok(checks);
+    }
     let status_path = format!(
         "/repos/{owner}/{repo}/commits/{}/status",
         github_path_segment(head_sha)
@@ -280,21 +305,14 @@ async fn check_signals(
         ops.github_api_get_json(project_id, status_path).await?,
         "get combined status",
     )?;
-    let mut signals = check_runs
-        .into_iter()
-        .map(|run| CheckSignal {
-            status: run.status,
-            conclusion: run.conclusion,
-        })
-        .collect::<Vec<_>>();
-    signals.extend(combined_status.statuses.iter().map(|status| CheckSignal {
-        status: status.state.clone(),
-        conclusion: None,
-    }));
-    Ok(CandidateChecks {
-        signals,
-        combined_status_state: combined_status.state,
-    })
+    checks
+        .signals
+        .extend(combined_status.statuses.iter().map(|status| CheckSignal {
+            status: status.state.clone(),
+            conclusion: None,
+        }));
+    checks.combined_status_state = combined_status.state;
+    Ok(checks)
 }
 
 fn decode_github_json<T: for<'de> Deserialize<'de>>(value: Value, action: &str) -> Result<T> {
@@ -375,6 +393,14 @@ struct CandidateChecks {
     combined_status_state: Option<String>,
 }
 
+impl CandidateChecks {
+    fn has_running_ci(&self) -> bool {
+        self.signals
+            .iter()
+            .any(|signal| signal.status.as_deref().is_some_and(is_pending_ci_state))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct GithubCheckRunResponse {
     #[serde(default)]
@@ -405,6 +431,8 @@ struct GithubStatusContext {
 
 #[cfg(test)]
 mod tests {
+    mod requests;
+
     use mai_protocol::{
         ProjectCloneStatus, ProjectReviewOutcome, ProjectReviewStatus, ProjectStatus,
         ProjectSummary, now,
@@ -446,11 +474,10 @@ mod tests {
             path: String,
         ) -> crate::Result<Value> {
             let mut responses = self.responses.lock().await;
-            let Some((expected, response)) = responses.first().cloned() else {
+            let Some(index) = responses.iter().position(|(expected, _)| *expected == path) else {
                 panic!("unexpected GitHub API request: {path}");
             };
-            assert_eq!(expected, path);
-            responses.remove(0);
+            let (_, response) = responses.remove(index);
             Ok(response)
         }
     }
@@ -542,6 +569,14 @@ mod tests {
             (
                 "/repos/owner/repo/commits/head%2D8".to_string(),
                 json!("invalid"),
+            ),
+            (
+                "/repos/owner/repo/commits/head%2D8/check-runs?per_page=100".to_string(),
+                json!({"check_runs": []}),
+            ),
+            (
+                "/repos/owner/repo/commits/head%2D8/status".to_string(),
+                json!({"statuses": []}),
             ),
         ]);
 

@@ -509,15 +509,13 @@ impl MaiStore {
                 transaction.commit()?;
                 return Ok(ProjectReviewCiPendingSkipResult::LostLease);
             }
+            // 已存在的 watch 保留其 head 和到期时间，包括限流冷却。
             transaction.execute(
                 "INSERT INTO project_review_ci_watches (
                     id, project_id, pr, head_sha, delivery_id, reason,
                     next_check_at, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                    next_check_at = excluded.next_check_at,
-                    updated_at = excluded.updated_at
-                 WHERE project_review_ci_watches.head_sha = excluded.head_sha",
+                 ON CONFLICT(id) DO NOTHING",
                 params![
                     format!("{}:{}", existing.project_id, existing.pr),
                     existing.project_id,

@@ -2648,64 +2648,66 @@ async fn watched_signal_does_not_replace_newer_delivery_on_same_head() {
 }
 
 #[tokio::test]
-async fn old_job_preflight_cannot_overwrite_new_head_watch() {
-    let (_dir, store) = store().await;
-    let project_id = Uuid::new_v4();
-    let old_job = store
-        .enqueue_project_review_job(test_review_job(
-            project_id,
-            1520,
-            "old-head",
-            Some("old-delivery"),
-        ))
-        .await
-        .expect("enqueue old job");
-    let now = Utc::now();
-    store
-        .claim_due_project_review_job(
-            project_id,
-            "worker-1".to_string(),
-            now,
-            now + chrono::TimeDelta::seconds(60),
-        )
-        .await
-        .expect("claim old job")
-        .expect("old job due");
-    let new_watch = ProjectReviewCiWatch {
-        project_id,
-        pr: 1520,
-        head_sha: "new-head".to_string(),
-        delivery_id: Some("new-delivery".to_string()),
-        reason: "new synchronize".to_string(),
-        next_check_at: now,
-        created_at: now,
-        updated_at: now,
-    };
-    store
-        .upsert_project_review_ci_watch(new_watch.clone())
-        .await
-        .expect("persist new head watch");
-
-    assert_eq!(
-        ProjectReviewCiPendingSkipResult::Skipped,
+async fn job_preflight_preserves_existing_ci_watch_generation_and_cooldown() {
+    for head_sha in ["old-head", "new-head"] {
+        let (_dir, store) = store().await;
+        let project_id = Uuid::new_v4();
+        let old_job = store
+            .enqueue_project_review_job(test_review_job(
+                project_id,
+                1520,
+                "old-head",
+                Some("old-delivery"),
+            ))
+            .await
+            .expect("enqueue old job");
+        let now = Utc::now();
         store
-            .skip_claimed_project_review_job_for_ci_pending(
-                old_job.job.id,
+            .claim_due_project_review_job(
+                project_id,
                 "worker-1".to_string(),
-                Some("old-delivery".to_string()),
-                now + chrono::TimeDelta::seconds(1),
-                now + chrono::TimeDelta::seconds(61),
+                now,
+                now + chrono::TimeDelta::seconds(60),
             )
             .await
-            .expect("skip old job")
-    );
-    assert_eq!(
-        Some(new_watch),
+            .expect("claim old job")
+            .expect("old job due");
+        let new_watch = ProjectReviewCiWatch {
+            project_id,
+            pr: 1520,
+            head_sha: head_sha.to_string(),
+            delivery_id: Some("new-delivery".to_string()),
+            reason: "new synchronize".to_string(),
+            next_check_at: now + chrono::TimeDelta::hours(1),
+            created_at: now,
+            updated_at: now,
+        };
         store
-            .load_project_review_ci_watch(project_id, 1520)
+            .upsert_project_review_ci_watch(new_watch.clone())
             .await
-            .expect("load preserved new head watch")
-    );
+            .expect("persist new head watch");
+
+        assert_eq!(
+            ProjectReviewCiPendingSkipResult::Skipped,
+            store
+                .skip_claimed_project_review_job_for_ci_pending(
+                    old_job.job.id,
+                    "worker-1".to_string(),
+                    Some("old-delivery".to_string()),
+                    now + chrono::TimeDelta::seconds(1),
+                    now + chrono::TimeDelta::seconds(61),
+                )
+                .await
+                .expect("skip old job")
+        );
+        assert_eq!(
+            Some(new_watch),
+            store
+                .load_project_review_ci_watch(project_id, 1520)
+                .await
+                .expect("load preserved watch and cooldown")
+        );
+    }
 }
 
 #[tokio::test]

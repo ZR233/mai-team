@@ -92,7 +92,7 @@ fn has_running_ci(candidate: &PullRequestCandidate) -> bool {
         .any(|signal| signal.status.as_deref().is_some_and(is_pending_ci_state))
 }
 
-fn is_pending_ci_state(value: &str) -> bool {
+pub(super) fn is_pending_ci_state(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "queued" | "requested" | "waiting" | "pending" | "in_progress"
