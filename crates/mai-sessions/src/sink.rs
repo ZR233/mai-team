@@ -94,6 +94,10 @@ impl HistoryWriter {
         self.progress.lock().expect("History 写端进度")
     }
 
+    pub fn durable_sequence(&self) -> u64 {
+        self.progress().durable
+    }
+
     pub fn follow(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let writer = Arc::downgrade(self);
         let changed = Arc::clone(&self.changed);

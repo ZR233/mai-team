@@ -7,16 +7,10 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
         turn_id: Option<&str>,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
-            self.await_agent_durable(
-                reviewer_agent_id,
-                resident.handle.snapshot().commit_sequence,
-            )
-            .await?;
+            crate::session_history::flush_resident_history(&resident).await?;
         }
-        let store = self.session_history.open(reviewer_agent_id).await?;
-        let result = projects::review::history::snapshot(&store, reviewer_agent_id, turn_id).await;
-        store.release().await?;
-        result
+        let reader = self.session_history.read(reviewer_agent_id).await?;
+        projects::review::history::snapshot(&reader, turn_id).await
     }
 }
 
@@ -416,23 +410,12 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     }
 
     async fn last_turn_response(&self, agent_id: AgentId) -> Result<Option<String>> {
-        // 最终回复是 typed history 里最后一条 Final 文本 Item，不在 store 或旧 AgentSnapshot 里。
-        let page = self
-            .thread_turns(
-                agent_id.to_string(),
-                None,
-                REVIEWER_FINAL_RESPONSE_TURN_LIMIT,
-            )
-            .await?;
-        Ok(page
-            .turns
-            .iter()
-            .find_map(|history| last_final_text(&history.items)))
+        Ok(self
+            .completed_thread_turn(agent_id, None)
+            .await?
+            .and_then(|history| last_final_text(&history.items)))
     }
 }
-
-/// 读取 reviewer 最终回复最多回看的已提交 Thread effect 数。
-const REVIEWER_FINAL_RESPONSE_TURN_LIMIT: usize = 64;
 
 /// 返回一条已提交 Turn history 中最后一条 Final 文本。
 fn last_final_text(items: &[mai_protocol::ThreadItem]) -> Option<String> {
@@ -517,8 +500,8 @@ impl projects::review::discovery::ProjectReviewDiscoveryOps for Arc<AgentRuntime
 
 #[cfg(test)]
 mod tests {
+    use mai_protocol::{ThreadContentLifecycle, ThreadTextItem};
     use mai_protocol::{ThreadItem, ThreadItemState, ThreadTextChannel};
-    use pl_protocol::{ThreadContentLifecycle, ThreadTextItem};
     use pretty_assertions::assert_eq;
 
     use super::last_final_text;
@@ -929,23 +912,19 @@ fn reviewer_inactivity_timeout(state: &any_agent::thread::ThreadSnapshot) -> std
         .tasks
         .values()
         .filter(|task| task.status == any_agent::thread::task::TaskStatus::Running)
-        .filter(|task| task.tool_id == pl_tool::exec::TOOL_EXEC)
-        .find_map(|task| running_tool_timeout_seconds(state, &task.call_id));
+        .filter(|task| task.tool_id == "exec")
+        .filter_map(|task| task.invocation.as_ref())
+        .filter_map(|call| {
+            serde_json::from_str::<pl_tool_command::exec::ExecInput>(call.arguments.content()).ok()
+        })
+        .filter_map(|args| args.timeout_seconds)
+        .max();
     if let Some(declared_timeout) = declared_timeout {
         timeout = timeout.max(std::time::Duration::from_secs(
             declared_timeout.saturating_add(TOOL_TIMEOUT_GRACE_SECS),
         ));
     }
     timeout
-}
-
-/// 在仍驻留的 attempt 输出里找到指定 call 的声明超时秒数。
-fn running_tool_timeout_seconds(
-    _state: &any_agent::thread::ThreadSnapshot,
-    _call_id: &str,
-) -> Option<u64> {
-    // pl-core 的驻留快照不再保留已提交模型输出；工具超时参数由执行任务的产品配置负责。
-    None
 }
 
 impl projects::review::ci_watch::ProjectReviewCiWatchOps for Arc<AgentRuntime> {

@@ -95,10 +95,17 @@ impl SessionLease {
         tokio::spawn(async move {
             let binding = writer.binding.lock().await;
             let binding = binding.as_ref().ok_or(SessionStoreError::Inactive)?;
+            let through = binding.host.snapshot().commit_sequence;
             binding.history.drain(Drain::Retry).await?;
-            if !binding.owner_closed {
+            while !binding.owner_closed && binding.history.durable_sequence() < through {
+                let before = binding.history.durable_sequence();
                 binding.host.retry_history_admission().await?;
                 binding.history.drain(Drain::Retry).await?;
+                if binding.history.durable_sequence() == before {
+                    return Err(SessionStoreError::Invalid(format!(
+                        "SDK 历史只确认到 {before}，尚未覆盖已发布水位 {through}"
+                    )));
+                }
             }
             Ok(())
         })

@@ -20,7 +20,15 @@ const FORMAT: SqliteFormat = SqliteFormat {
         turn_id TEXT,
         record BLOB NOT NULL
     );
-    CREATE INDEX ledger_agent_cursor ON ledger(agent_id, cursor);",
+    CREATE INDEX ledger_agent_cursor ON ledger(agent_id, cursor);
+    CREATE TABLE turn_inputs (
+        agent_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        input_id TEXT NOT NULL,
+        PRIMARY KEY (agent_id, turn_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX ledger_agent_turn_cursor ON ledger(agent_id, turn_id, cursor);
+    CREATE INDEX turn_inputs_by_input ON turn_inputs(agent_id, input_id, turn_id);",
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,9 +49,10 @@ pub struct BillingQuery {
 }
 
 /// 一个业务 Agent 的倒序账本窗口。`before` 为排他上界。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BillingBefore {
     pub agent_id: AgentId,
+    pub input_id: String,
     pub before: Option<u64>,
     pub limit: usize,
 }
@@ -60,14 +69,28 @@ impl Default for BillingQuery {
 
 pub(super) fn record(
     paths: &Paths,
+    turn_input: Option<(&str, &str)>,
     records: &[(Option<&str>, InferenceBillingRecord)],
 ) -> Result<()> {
-    if records.is_empty() {
+    if records.is_empty() && turn_input.is_none() {
         return Ok(());
     }
     let mut db = FORMAT.create(&paths.ledger())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let identity = paths.id.to_string();
+    if let Some((turn_id, input_id)) = turn_input {
+        let changed = tx.execute(
+            "INSERT INTO turn_inputs VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id, turn_id) DO UPDATE SET input_id=excluded.input_id
+             WHERE turn_inputs.input_id=excluded.input_id",
+            params![identity, turn_id, input_id],
+        )?;
+        if changed == 0 {
+            return Err(SessionStoreError::Invalid(format!(
+                "SDK 轮次 {turn_id} 的输入归属发生变化"
+            )));
+        }
+    }
     for (turn_id, record) in records {
         let original = tx
             .query_row(
@@ -134,13 +157,16 @@ pub(super) fn before(layout: &Path, query: BillingBefore) -> Result<Vec<BillingE
         return Ok(Vec::new());
     };
     let mut statement = db.prepare(
-        "SELECT cursor, agent_id, inference_id, turn_id, record FROM ledger
-         WHERE agent_id=?1 AND (?2 IS NULL OR cursor<?2) ORDER BY cursor DESC LIMIT ?3",
+        "SELECT l.cursor, l.agent_id, l.inference_id, l.turn_id, l.record FROM ledger l
+         JOIN turn_inputs t ON t.agent_id=l.agent_id AND t.turn_id=l.turn_id
+         WHERE l.agent_id=?1 AND t.input_id=?2 AND (?3 IS NULL OR l.cursor<?3)
+         ORDER BY l.cursor DESC LIMIT ?4",
     )?;
     let mut rows = statement.query(params![
         query.agent_id.to_string(),
+        query.input_id,
         query.before.map(sqlite_cursor).transpose()?,
-        query.limit.clamp(1, 1000) as i64,
+        query.limit.clamp(1, 1001) as i64,
     ])?;
     decode_entries(&mut rows)
 }

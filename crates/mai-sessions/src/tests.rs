@@ -520,4 +520,31 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
             record: receipt
         }]
     );
+    assert_eq!(
+        stores
+            .billing_before(crate::BillingBefore {
+                agent_id: id,
+                input_id: "input".into(),
+                before: None,
+                limit: 1,
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.cursor)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert!(
+        stores
+            .billing_before(crate::BillingBefore {
+                agent_id: id,
+                input_id: "in".into(),
+                before: None,
+                limit: 1,
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

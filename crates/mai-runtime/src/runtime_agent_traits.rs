@@ -213,14 +213,10 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         artifact_id: &str,
     ) -> Result<Option<ToolOutputArtifactInfo>> {
         if let Some(resident) = self.resident_thread(agent_id) {
-            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
-                .await?;
+            crate::session_history::flush_resident_history(&resident).await?;
         }
-        let store = self.session_history.open(agent_id).await?;
-        let result =
-            agents::find_tool_output_artifact(&store, agent_id, call_id, artifact_id).await;
-        store.release().await?;
-        result
+        let reader = self.session_history.read(agent_id).await?;
+        agents::find_tool_output_artifact(&reader, agent_id, call_id, artifact_id).await
     }
 
     fn tool_output_artifact_file_path(

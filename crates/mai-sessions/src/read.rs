@@ -26,6 +26,11 @@ pub(super) struct ReadGuard {
 }
 
 impl SessionReadLease {
+    /// 返回该读租约固定的产品 Agent 身份。
+    pub fn agent_id(&self) -> uuid::Uuid {
+        self.paths.id
+    }
+
     /// 从独立的短期读租约读取已保存 Current。
     pub async fn load_state(&self) -> Result<Option<AgentState>> {
         self.run(CurrentWriter::load).await

@@ -16,8 +16,9 @@ use mai_protocol::{
     AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
 };
 use mai_protocol::{
-    CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount, ThreadModeId,
-    ThreadStorageExecution, ThreadStorageState, ThreadWorkspaceMode, UserQuestion,
+    CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount,
+    RuntimeUsageSnapshot, ThreadModeId, ThreadStorageExecution, ThreadStorageState,
+    ThreadWorkspaceMode, UserQuestion,
 };
 
 use super::{ProjectionError, turns::project_active_turn};
@@ -199,45 +200,46 @@ pub(crate) fn project_runtime(
         .values()
         .filter(|record| record.payload.format() == "pl.tool.skill-view")
         .map(|record| {
-            pl_tool::skill::saved_skill_name(&record.payload)
+            crate::skills::saved_skill_name(&record.payload)
                 .map_err(|error| ProjectionError::Skill(error.to_string()))
         })
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?
         .into_iter()
         .collect();
+    let usage = project_usage_snapshot(summary, updated_at);
     Ok(ThreadRuntimeSnapshot {
         live_usage: None,
         thread_id: thread_id.to_owned(),
         model_route: None,
         usage: ThreadRuntimeUsage {
-            has_incomplete_usage: summary.has_incomplete_usage,
-            model: summary.model.clone(),
-            context_window: summary.context_window,
-            latest_context_tokens: summary.latest_context_tokens,
-            prompt_tokens: summary.prompt_tokens,
-            completion_tokens: summary.completion_tokens,
-            cached_prompt_tokens: summary.cached_prompt_tokens,
-            cache_write_tokens: summary.cache_write_tokens,
-            reasoning_tokens: summary.reasoning_tokens,
-            inference_count: summary.inference_count,
-            total_tokens: summary.total_tokens,
+            has_incomplete_usage: usage.has_incomplete_usage,
+            model: usage.model,
+            context_window: usage.context_window,
+            latest_context_tokens: usage.latest_context_tokens,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_prompt_tokens: usage.cached_prompt_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            inference_count: usage.inference_count,
+            total_tokens: usage.total_tokens,
             cache_usage: CacheUsageSummary {
-                input_tokens: summary.cache_input_tokens,
-                cache_read_tokens: summary.cache_read_tokens,
-                hit_rate: (summary.cache_input_tokens > 0)
-                    .then(|| summary.cache_read_tokens as f64 / summary.cache_input_tokens as f64),
-                has_incomplete_usage: summary.cache_incomplete,
+                input_tokens: summary.cache.input_tokens,
+                cache_read_tokens: summary.cache.read_tokens,
+                hit_rate: (summary.cache.input_tokens > 0)
+                    .then(|| summary.cache.read_tokens as f64 / summary.cache.input_tokens as f64),
+                has_incomplete_usage: summary.cache.incomplete,
             },
-            estimated_costs: runtime_costs(&summary.estimated_costs),
-            estimated_cache_savings: runtime_costs(&summary.estimated_cache_savings),
-            has_unpriced_usage: summary.has_unpriced_usage,
+            estimated_costs: usage.estimated_costs,
+            estimated_cache_savings: usage.estimated_cache_savings,
+            has_unpriced_usage: usage.has_unpriced_usage,
             prompt_generation: None,
             prompt_cache_policy: None,
             prefix_changed_reason: None,
             updated_at,
         },
-        turn_completion_tokens: summary.turn_completion_tokens,
-        turn_decode_millis: summary.turn_decode_millis,
+        turn_completion_tokens: summary.throughput.completion_tokens,
+        turn_decode_millis: summary.throughput.response_millis,
         // Skill 激活由 pl-tool 保存的 typed extension 投影；其它活动摘要仍各自独立。
         todo: None,
         active_skills,
@@ -325,6 +327,42 @@ fn storage_fault(fault: StorageFaultKind) -> HistoryFault {
         StorageFaultKind::NoProgress => HistoryFault::NoProgress,
         StorageFaultKind::CheckpointFailed => HistoryFault::CheckpointFailed,
         StorageFaultKind::BlobFailed => HistoryFault::BlobFailed,
+    }
+}
+
+/// Review 与 Agent 详情共享 SDK 累计摘要的字段定义。
+pub(crate) fn project_usage_snapshot(
+    summary: &UsageSummary,
+    updated_at: i64,
+) -> RuntimeUsageSnapshot {
+    let totals = &summary.totals;
+    RuntimeUsageSnapshot {
+        has_incomplete_usage: summary.has_incomplete_usage(),
+        model: summary
+            .binding
+            .as_ref()
+            .map(|binding| binding.model.clone())
+            .unwrap_or_default(),
+        context_window: summary
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.context_window),
+        latest_context_tokens: summary.context.tokens,
+        prompt_tokens: totals.prompt_tokens,
+        completion_tokens: totals.completion_tokens,
+        cached_prompt_tokens: totals.cached_prompt_tokens,
+        cache_write_tokens: totals.cache_write_tokens,
+        cache_miss_tokens: summary
+            .cache
+            .input_tokens
+            .saturating_sub(summary.cache.read_tokens),
+        reasoning_tokens: totals.reasoning_tokens,
+        inference_count: totals.inference_count,
+        total_tokens: totals.total_tokens,
+        estimated_costs: runtime_costs(&summary.pricing.estimated_costs),
+        estimated_cache_savings: runtime_costs(&summary.pricing.estimated_cache_savings),
+        has_unpriced_usage: summary.pricing.incomplete,
+        updated_at,
     }
 }
 

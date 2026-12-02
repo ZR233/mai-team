@@ -30,7 +30,8 @@ use any_agent::context::{ContextContent, ContextRecord, ContextSource};
 use any_agent::thread::{
     AttemptOutcome, AttemptStatus, ContextReplacementReason, RequestAttempt, ThreadEffectBatch,
     TurnRecord, TurnState as CoreTurnState,
-    input::{InputChange, InputDelivery, InputRecord, InputState},
+    current::RuntimeEpoch,
+    input::{InputChange, InputRecord, InputState},
     journal::{AttemptUpdate, ContextChange},
     task::TaskRecord,
 };
@@ -40,6 +41,7 @@ use mai_protocol::{
     ThreadTurnItem,
 };
 use mai_protocol::{ThreadContextDisposition, ThreadTurnHistory, Turn};
+use mai_sessions::HistoryEvent;
 
 use super::effect_items::{
     completion_item_id, context_text, delivery_state, raw_payload, response_text_id, running_tool,
@@ -68,7 +70,26 @@ const RANK_TEXT: u8 = u8::MAX;
 /// 任一终态 Turn 无法投影时报错，不返回被截断或占位的 history。
 pub(crate) fn project_turn_history_from_effects(
     thread_id: &str,
-    effects: &[ThreadEffectBatch],
+    effects: &[HistoryEvent],
+) -> Result<Vec<ThreadTurnHistory>, ProjectionError> {
+    project_history(thread_id, effects, None)
+}
+
+/// 指定终态的查询已覆盖它的起始，或已读到会话起点。
+pub(crate) fn project_completed_turn(
+    thread_id: &str,
+    effects: &[HistoryEvent],
+    turn_id: &str,
+) -> Result<Option<ThreadTurnHistory>, ProjectionError> {
+    Ok(project_history(thread_id, effects, Some(turn_id))?
+        .into_iter()
+        .next())
+}
+
+fn project_history(
+    thread_id: &str,
+    effects: &[HistoryEvent],
+    selected: Option<&str>,
 ) -> Result<Vec<ThreadTurnHistory>, ProjectionError> {
     let accumulators = collect_turns(thread_id, effects);
     let ordered = ordered_effects(effects);
@@ -76,7 +97,12 @@ pub(crate) fn project_turn_history_from_effects(
     // 只为同时见到起始与终态的 Turn 生成 history。
     let mut terminal: Vec<(u64, String, TurnAccumulator)> = Vec::new();
     for (turn_id, accumulator) in accumulators {
-        if accumulator.terminal.is_none() || !accumulator.started {
+        if accumulator.terminal.is_none()
+            || match selected {
+                Some(selected) => selected != turn_id,
+                None => !accumulator.started,
+            }
+        {
             continue;
         }
         terminal.push((accumulator.terminal_sequence, turn_id, accumulator));
@@ -96,7 +122,7 @@ pub(crate) fn project_turn_history_from_effects(
             &snapshot,
             &record,
             accumulator.attempt_failure.as_deref(),
-            committed_at,
+            accumulator.started_at.unwrap_or(committed_at),
             committed_at,
             sequence,
         )?;
@@ -120,7 +146,7 @@ pub(crate) fn project_turn_history_from_effects(
 /// 当前模型流尚未提交的正文不属于 durable history，由实时活动状态单独呈现。
 pub(crate) fn project_active_turn_items_from_effects(
     thread_id: &str,
-    effects: &[ThreadEffectBatch],
+    effects: &[HistoryEvent],
     turn_id: &str,
 ) -> Vec<ThreadItem> {
     let mut accumulators = collect_turns(thread_id, effects);
@@ -134,21 +160,39 @@ pub(crate) fn project_active_turn_items_from_effects(
     turn.items
 }
 
-fn ordered_effects(effects: &[ThreadEffectBatch]) -> Vec<&ThreadEffectBatch> {
-    let mut ordered: Vec<_> = effects.iter().collect();
+// 产品序号取自持久外层游标，SDK 的原始本代序号始终保留在 effect 内。
+struct SequencedEffect<'a> {
+    sequence: u64,
+    runtime_epoch: RuntimeEpoch,
+    effect: &'a ThreadEffectBatch,
+}
+
+impl std::ops::Deref for SequencedEffect<'_> {
+    type Target = ThreadEffectBatch;
+    fn deref(&self) -> &Self::Target {
+        self.effect
+    }
+}
+
+fn ordered_effects(effects: &[HistoryEvent]) -> Vec<SequencedEffect<'_>> {
+    let mut ordered: Vec<_> = effects
+        .iter()
+        .map(|event| SequencedEffect {
+            sequence: event.cursor,
+            runtime_epoch: event.runtime_epoch,
+            effect: &event.export.effect,
+        })
+        .collect();
     ordered.sort_by_key(|effect| effect.sequence);
     ordered
 }
 
-fn collect_turns(
-    thread_id: &str,
-    effects: &[ThreadEffectBatch],
-) -> BTreeMap<String, TurnAccumulator> {
+fn collect_turns(thread_id: &str, effects: &[HistoryEvent]) -> BTreeMap<String, TurnAccumulator> {
     let ordered = ordered_effects(effects);
     let identities = collect_identities(&ordered);
     let mut accumulators = BTreeMap::new();
     for effect in &ordered {
-        route_effect(thread_id, effect, &identities, &mut accumulators);
+        route_effect(thread_id, &effect, &identities, &mut accumulators);
     }
     // 只有 Turn 没有 User context 记录时才用 canonical input 兜底。
     for (turn_id, accumulator) in accumulators.iter_mut() {
@@ -168,15 +212,15 @@ fn collect_turns(
 }
 
 /// 一个 Turn 终态 effect 的提交序号；用于分页游标（排他上界）。
-pub(crate) fn turn_terminal_sequence(effects: &[ThreadEffectBatch], turn_id: &str) -> Option<u64> {
+pub(crate) fn turn_terminal_sequence(effects: &[HistoryEvent], turn_id: &str) -> Option<u64> {
     effects
         .iter()
-        .filter(|effect| {
-            effect.turn.as_ref().is_some_and(|record| {
+        .filter(|event| {
+            event.export.effect.turn.as_ref().is_some_and(|record| {
                 record.turn_id == turn_id && record.state != CoreTurnState::Running
             })
         })
-        .map(|effect| effect.sequence)
+        .map(|event| event.cursor)
         .max()
 }
 
@@ -187,6 +231,7 @@ struct TurnAccumulator {
     revision: u64,
     at: i64,
     started: bool,
+    started_at: Option<i64>,
     terminal: Option<TurnRecord>,
     terminal_sequence: u64,
     terminal_committed_at: i64,
@@ -208,6 +253,7 @@ impl TurnAccumulator {
             revision: 0,
             at: 0,
             started: false,
+            started_at: None,
             terminal: None,
             terminal_sequence: 0,
             terminal_committed_at: 0,
@@ -306,16 +352,22 @@ impl TurnAccumulator {
         {
             return;
         }
-        let Ok(Some(mut activation)) = pl_tool::skill::saved_skill_activation(
-            delivery.output.payload(),
-            self.turn_id.clone(),
-            mai_protocol::SkillActivationCause::Tool {
-                tool_call_id: delivery.call_id.clone(),
-            },
-        ) else {
+        let Some(saved) = crate::skills::saved_skill_activation(delivery.output.data()) else {
             return;
         };
-        activation.activated_at = self.at;
+        let activation = mai_protocol::SkillActivation {
+            name: saved.name,
+            source: saved.source,
+            provider_id: saved.provider_id,
+            resource_base: mai_protocol::SkillActivationResourceBase::Directory {
+                path: saved.directory.to_string_lossy().into_owned(),
+            },
+            turn_id: self.turn_id.clone(),
+            cause: mai_protocol::SkillActivationCause::Tool {
+                tool_call_id: delivery.call_id.clone(),
+            },
+            activated_at: self.at,
+        };
         let item = self.item(
             skill_item_id(&delivery.call_id),
             ThreadItemState::Skill(ThreadSkillItem::new(activation)),
@@ -330,15 +382,17 @@ impl TurnAccumulator {
         {
             return;
         }
-        let Ok(Some(message)) = pl_tool::finish_turn::saved_message(delivery.output.payload())
-        else {
+        if delivery.tool_id != any_agent::control::finish_turn::TOOL_FINISH_TURN {
+            return;
+        }
+        let Some(message) = delivery.output.data().and_then(serde_json::Value::as_str) else {
             return;
         };
         let item = self.item(
             completion_item_id(&delivery.call_id),
             ThreadItemState::Text(ThreadTextItem::new(
                 ThreadTextChannel::Final,
-                message,
+                message.to_owned(),
                 Vec::new(),
                 ThreadContentLifecycle::completed(self.at),
             )),
@@ -475,7 +529,8 @@ impl TurnAccumulator {
 
 /// 归并所需的归属索引：input→turn、call→turn，以及按 turn 归档的 canonical input（兜底正文）。
 struct Identities {
-    call_turn: BTreeMap<String, String>,
+    call_turn: BTreeMap<RuntimeEpoch, BTreeMap<String, String>>,
+    exec_task_calls: BTreeMap<RuntimeEpoch, BTreeMap<String, String>>,
     accepted_by_turn: BTreeMap<String, Vec<AcceptedInput>>,
 }
 
@@ -487,15 +542,20 @@ struct AcceptedInput {
 }
 
 /// 预扫一遍 effect，建立 input→turn 与 call→turn 的归属索引。
-fn collect_identities(effects: &[&ThreadEffectBatch]) -> Identities {
+fn collect_identities(effects: &[SequencedEffect<'_>]) -> Identities {
     let mut input_turn = BTreeMap::new();
     // 先收集 input 的 Turn 归属：Transition 与已带消费状态的 Accepted。
     for effect in effects {
+        if let Some(record) = &effect.turn
+            && let Some(input) = &record.input_id
+        {
+            input_turn.insert(input.clone(), record.turn_id.clone());
+        }
         for change in effect.inputs.iter() {
             let (id, turn) = match change {
                 InputChange::Accepted(record) => (
                     record.input.id.clone(),
-                    input_record_turn(record).map(str::to_owned),
+                    input_state_turn(&record.state).map(str::to_owned),
                 ),
                 InputChange::Transition { id, state, .. } => {
                     (id.clone(), input_state_turn(state).map(str::to_owned))
@@ -525,17 +585,27 @@ fn collect_identities(effects: &[&ThreadEffectBatch]) -> Identities {
         }
     }
     let mut call_turn = BTreeMap::new();
+    let mut exec_task_calls = BTreeMap::new();
     for effect in effects {
+        let calls = call_turn
+            .entry(effect.runtime_epoch)
+            .or_insert_with(BTreeMap::new);
         if let Some(attempt) = effect.attempt.as_ref()
             && let AttemptOutcome::Committed(output) | AttemptOutcome::Rejected { output, .. } =
                 &attempt.outcome
         {
             for call in &output.tool_calls {
-                call_turn.insert(call.call_id.clone(), attempt.turn_id.clone());
+                calls.insert(call.call_id.clone(), attempt.turn_id.clone());
             }
         }
         for task in effect.tasks.iter() {
-            call_turn.insert(task.call_id.clone(), task.turn_id.clone());
+            calls.insert(task.call_id.clone(), task.turn_id.clone());
+            if task.tool_id == "exec" {
+                exec_task_calls
+                    .entry(effect.runtime_epoch)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(task.id.clone(), task.call_id.clone());
+            }
         }
         if let Some(change) = effect.context.as_ref() {
             for record in context_records(change) {
@@ -543,16 +613,21 @@ fn collect_identities(effects: &[&ThreadEffectBatch]) -> Identities {
                     continue;
                 };
                 for call in &record.tool_calls {
-                    call_turn.insert(call.call_id.clone(), turn_id.clone());
+                    calls
+                        .entry(call.call_id.clone())
+                        .or_insert_with(|| turn_id.clone());
                 }
                 if let ContextSource::ToolResult { call_id, .. } = &record.source {
-                    call_turn.insert(call_id.clone(), turn_id.clone());
+                    calls
+                        .entry(call_id.clone())
+                        .or_insert_with(|| turn_id.clone());
                 }
             }
         }
     }
     Identities {
         call_turn,
+        exec_task_calls,
         accepted_by_turn,
     }
 }
@@ -560,7 +635,7 @@ fn collect_identities(effects: &[&ThreadEffectBatch]) -> Identities {
 /// 把一条 effect 携带的 typed 事实路由到对应的 Turn 累加器。
 fn route_effect(
     thread_id: &str,
-    effect: &ThreadEffectBatch,
+    effect: &SequencedEffect<'_>,
     identities: &Identities,
     accumulators: &mut BTreeMap<String, TurnAccumulator>,
 ) {
@@ -574,6 +649,7 @@ fn route_effect(
         );
         if record.state == CoreTurnState::Running {
             accumulator.started = true;
+            accumulator.started_at.get_or_insert(effect.committed_at);
         } else {
             accumulator.terminal = Some(record.clone());
             accumulator.terminal_sequence = effect.sequence;
@@ -649,7 +725,11 @@ fn route_effect(
     }
 
     for delivery in effect.deliveries.iter() {
-        let Some(turn_id) = identities.call_turn.get(&delivery.call_id) else {
+        let Some(turn_id) = identities
+            .call_turn
+            .get(&effect.runtime_epoch)
+            .and_then(|calls| calls.get(&delivery.call_id))
+        else {
             continue;
         };
         let accumulator = accumulator(
@@ -666,7 +746,12 @@ fn route_effect(
             &delivery.call_id,
             &delivery.tool_id,
             "",
-            delivery_state(delivery, at),
+            delivery_state(
+                delivery,
+                at,
+                thread_id,
+                identities.exec_task_calls.get(&effect.runtime_epoch),
+            ),
             RANK_DELIVERY,
         );
     }
@@ -757,7 +842,7 @@ fn context_records(change: &ContextChange) -> &[ContextRecord] {
 }
 
 /// 归并所有 Rewind replacement：确实移除了某 Turn context 记录的 Turn 标记为回退。
-fn rolled_back_turns(effects: &[&ThreadEffectBatch]) -> BTreeSet<String> {
+fn rolled_back_turns(effects: &[SequencedEffect<'_>]) -> BTreeSet<String> {
     let mut removed = BTreeSet::new();
     for effect in effects {
         for replacement in effect.replacements.iter() {
@@ -782,16 +867,6 @@ fn rolled_back_turns(effects: &[&ThreadEffectBatch]) -> BTreeSet<String> {
     removed
 }
 
-fn input_record_turn(record: &InputRecord) -> Option<&str> {
-    if let Some(turn) = input_state_turn(&record.state) {
-        return Some(turn);
-    }
-    match &record.delivery {
-        InputDelivery::CurrentTurn { turn_id } => Some(turn_id.as_str()),
-        InputDelivery::NextTurn => None,
-    }
-}
-
 fn input_state_turn(state: &InputState) -> Option<&str> {
     match state {
         InputState::Consumed { turn_id, .. } => Some(turn_id.as_str()),
@@ -805,7 +880,7 @@ mod tests {
 
     use any_agent::context::{ContextContent, ContextRecord, ContextSnapshot, OpaquePayload};
     use any_agent::model::{ModelStepOutput, ModelToolCall, ModelUsage};
-    use any_agent::thread::input::{InputDelivery, ThreadInput};
+    use any_agent::thread::input::{InputPurpose, ThreadInput};
     use any_agent::thread::journal::AttemptUpdate;
     use any_agent::thread::{
         ContextReplacement, ContextReplacementReason, RequestAttempt, ToolDelivery, ToolOutcome,
@@ -832,9 +907,9 @@ mod tests {
     fn input(id: &str, value: &str) -> InputRecord {
         InputRecord {
             accepted_sequence: 1,
-            delivery: InputDelivery::NextTurn,
             input: ThreadInput {
                 id: id.to_owned(),
+                purpose: InputPurpose::Queued,
                 payload: OpaquePayload::text(value),
                 context: vec![text(value)],
             },
@@ -848,6 +923,10 @@ mod tests {
         InputChange::Transition {
             id: id.to_owned(),
             revision: 2,
+            ordinal: 1,
+            context_record_id: None,
+            replaced_turn_id: None,
+            injected_mid_turn: false,
             state: InputState::Consumed {
                 turn_id: turn.to_owned(),
                 attempt_id: format!("{turn}:0"),
@@ -862,6 +941,7 @@ mod tests {
             source: ContextSource::User,
             content: vec![text(value)],
             tool_calls: Vec::new(),
+            tool_data: Default::default(),
         }
     }
 
@@ -881,6 +961,7 @@ mod tests {
                 vec![text(value)]
             },
             tool_calls: calls,
+            tool_data: Default::default(),
         }
     }
 
@@ -893,6 +974,8 @@ mod tests {
             call_id: call_id.to_owned(),
             tool_id: tool_id.to_owned(),
             arguments: OpaquePayload::text(arguments),
+            presentation_contract: None,
+            rejection: None,
         }
     }
 
@@ -916,6 +999,7 @@ mod tests {
                 base_context_revision: 1,
                 content: output,
                 tool_calls: calls,
+                turn_action: Default::default(),
                 private_context: None,
                 usage: ModelUsage::default(),
             }),
@@ -982,20 +1066,56 @@ mod tests {
                 target: any_agent::thread::ToolDeliveryTarget::CallResult,
                 call_id: call_id.to_owned(),
                 tool_id: "exec".to_owned(),
-                output: any_agent::tool::ToolOutput::new(
-                    OpaquePayload::text(result),
-                    vec![text(result)],
-                ),
+                output: any_agent::tool::ToolOutput::text(result.to_owned()),
                 delivered_context: vec![text(result)],
                 outcome,
+                cancellation_cause: None,
             }]
             .into(),
             ..ThreadEffectBatch::default()
         }
     }
 
+    fn events(effects: &[ThreadEffectBatch]) -> Vec<HistoryEvent> {
+        let runtime_epoch = any_agent::thread::current::RuntimeEpoch::new();
+        effects
+            .iter()
+            .map(|effect| HistoryEvent {
+                cursor: effect.sequence,
+                runtime_epoch,
+                export: Arc::new(any_agent::thread::HistoryExport {
+                    effect: Arc::new(effect.clone()),
+                    state: any_agent::thread::ThreadSnapshot {
+                        commit_sequence: effect.sequence,
+                        ..Default::default()
+                    },
+                    output_claim: None,
+                }),
+            })
+            .collect()
+    }
+
     fn project(effects: &[ThreadEffectBatch]) -> Vec<ThreadTurnHistory> {
-        project_turn_history_from_effects(THREAD, effects).expect("project histories")
+        project_turn_history_from_effects(THREAD, &events(effects)).unwrap()
+    }
+
+    #[test]
+    fn product_turn_order_uses_persistent_cursor_when_sdk_sequences_restart() {
+        let mut first = events(&[start_effect(1, "old"), terminal_effect(2, "old")]);
+        let mut restored = events(&[start_effect(1, "new"), terminal_effect(2, "new")]);
+        for event in &mut restored {
+            event.cursor += 2;
+        }
+        first.extend(restored);
+        let turns = project_turn_history_from_effects(THREAD, &first).unwrap();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|history| (history.turn.id.as_str(), history.turn.revision))
+                .collect::<Vec<_>>(),
+            [("new", 4), ("old", 2)]
+        );
+        assert_eq!(first[3].export.effect.sequence, 2);
     }
 
     #[test]
@@ -1012,7 +1132,7 @@ mod tests {
         ];
 
         assert_eq!(project(&effects).len(), 0);
-        let items = project_active_turn_items_from_effects(THREAD, &effects, "turn-1");
+        let items = project_active_turn_items_from_effects(THREAD, &events(&effects), "turn-1");
         let texts = items
             .iter()
             .filter_map(ThreadItem::text)
@@ -1020,7 +1140,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(texts, vec!["please review", "checking files"]);
         assert_eq!(
-            project_active_turn_items_from_effects(THREAD, &effects[1..], "turn-1"),
+            project_active_turn_items_from_effects(THREAD, &events(&effects[1..]), "turn-1"),
             Vec::new()
         );
     }
@@ -1141,15 +1261,6 @@ mod tests {
     #[test]
     fn finish_turn_receipt_is_projected_as_final_text() {
         let message = r#"{"outcome":"review_submitted","pr":2491}"#;
-        let payload = OpaquePayload::new(
-            "pl.tool.finish-turn",
-            1,
-            serde_json::to_string(&pl_tool::finish_turn::FinishTurnInput {
-                message: message.to_owned(),
-            })
-            .expect("serialize finish_turn receipt"),
-        )
-        .expect("valid finish_turn receipt");
         let effects = vec![
             start_effect(1, "turn-1"),
             concat_effect(
@@ -1169,10 +1280,11 @@ mod tests {
                     target: any_agent::thread::ToolDeliveryTarget::CallResult,
                     call_id: "finish-call".to_owned(),
                     tool_id: "finish_turn".to_owned(),
-                    output: any_agent::tool::ToolOutput::new(payload, vec![text(message)])
-                        .ending_turn(),
+                    output: any_agent::control::finish_turn::report_output(message.to_owned())
+                        .unwrap(),
                     delivered_context: vec![text(message)],
                     outcome: ToolOutcome::Succeeded,
+                    cancellation_cause: None,
                 }]
                 .into(),
                 ..ThreadEffectBatch::default()
@@ -1189,38 +1301,32 @@ mod tests {
 
     #[test]
     fn successful_skill_view_is_projected_into_turn_history() {
-        let skill_payload = OpaquePayload::new(
-            "pl.tool.skill-view",
-            1,
-            json!({
-                "success": true,
-                "skill": {
-                    "name": "rust-code-quality",
-                    "description": "Rust review rules",
-                    "category": null,
-                    "platforms": [],
-                    "source": "project",
-                    "providerId": "mai-filesystem-skills",
-                    "invocation": {
-                        "modelInvocable": true,
-                        "userInvocable": true
-                    },
-                    "resourceBase": {
-                        "kind": "directory",
-                        "path": "/project/repo/.agents/skills/rust-code-quality"
-                    }
+        let skill_payload = json!({
+            "success": true,
+            "skill": {
+                "name": "rust-code-quality",
+                "description": "Rust review rules",
+                "category": null,
+                "platforms": [],
+                "source": "project",
+                "providerId": "mai-filesystem-skills",
+                "invocation": {
+                    "modelInvocable": true,
+                    "userInvocable": true
                 },
-                "filePath": "SKILL.md",
                 "resourceBase": {
                     "kind": "directory",
                     "path": "/project/repo/.agents/skills/rust-code-quality"
-                },
-                "resourceHint": "Use filePath to read support resources on demand.",
-                "content": "Review Rust code."
-            })
-            .to_string(),
-        )
-        .expect("valid typed Skill receipt");
+                }
+            },
+            "filePath": "SKILL.md",
+            "resourceBase": {
+                "kind": "directory",
+                "path": "/project/repo/.agents/skills/rust-code-quality"
+            },
+            "resourceHint": "Use filePath to read support resources on demand.",
+            "content": "Review Rust code."
+        });
         let effects = vec![
             start_effect(1, "turn-1"),
             concat_effect(
@@ -1244,12 +1350,13 @@ mod tests {
                     target: any_agent::thread::ToolDeliveryTarget::CallResult,
                     call_id: "skill-call-1".to_owned(),
                     tool_id: "skill_view".to_owned(),
-                    output: any_agent::tool::ToolOutput::new(
+                    output: any_agent::tool::ToolOutput::from_data(
                         skill_payload,
                         vec![text("Skill: rust-code-quality")],
                     ),
                     delivered_context: vec![text("Skill: rust-code-quality")],
                     outcome: ToolOutcome::Succeeded,
+                    cancellation_cause: None,
                 }]
                 .into(),
                 ..ThreadEffectBatch::default()
@@ -1262,7 +1369,7 @@ mod tests {
             .items
             .iter()
             .find_map(|item| match item.state() {
-                ThreadItemState::Skill(skill) => Some(skill.activation()),
+                ThreadItemState::Skill(skill) => Some(&skill.activation),
                 ThreadItemState::Raw(_)
                 | ThreadItemState::Text(_)
                 | ThreadItemState::Thinking(_)
@@ -1433,7 +1540,10 @@ mod tests {
             "未覆盖起始 effect 的 Turn 不能输出"
         );
         // 分页游标是最旧一个完整 Turn 的终态序号。
-        assert_eq!(turn_terminal_sequence(&first_page, "turn-1"), Some(2));
+        assert_eq!(
+            turn_terminal_sequence(&events(&first_page), "turn-1"),
+            Some(2)
+        );
 
         // 第二页：把 turn-2 的起始 effect 读回后，两轮都完整。
         let two_pages = vec![
@@ -1456,8 +1566,11 @@ mod tests {
     #[test]
     fn terminal_sequence_is_the_exclusive_page_upper_bound() {
         let effects = vec![start_effect(1, "turn-1"), terminal_effect(2, "turn-1")];
-        assert_eq!(turn_terminal_sequence(&effects, "turn-1"), Some(2));
-        assert_eq!(turn_terminal_sequence(&effects, "turn-missing"), None);
+        assert_eq!(turn_terminal_sequence(&events(&effects), "turn-1"), Some(2));
+        assert_eq!(
+            turn_terminal_sequence(&events(&effects), "turn-missing"),
+            None
+        );
     }
 
     #[test]
@@ -1475,6 +1588,7 @@ mod tests {
             outcome: AttemptOutcome::Failed(Arc::new(any_agent::model::ModelError {
                 details: None,
                 kind: any_agent::model::ModelFailureKind::Unavailable,
+                context_recovery: None,
                 usage: Box::new(ModelUsage::default()),
                 source: None,
             })),

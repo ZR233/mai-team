@@ -199,20 +199,47 @@ fn failure(
     description: &str,
 ) -> TurnFailure {
     if let Some(error) = attempt_failure {
-        return match pl_model::runtime::model_failure_receipt(error) {
+        return match any_agent::model::model_failure_receipt(error) {
             Ok(Some(receipt)) => match receipt.provider_failure {
-                Some(failure) => TurnFailure {
-                    category: if failure.kind == mai_protocol::ProviderFailureKind::Capacity {
-                        TurnFailureCategory::ProviderCapacity
-                    } else {
-                        TurnFailureCategory::Provider
-                    },
-                    provider_kind: Some(failure.kind),
-                    code: failure.code,
-                    http_status: failure.http_status,
-                    message: failure.message,
-                    retry: failure.retry,
-                },
+                Some(failure) => {
+                    use any_agent::model::{
+                        ProviderFailureKind as SdkKind, RetryDisposition as SdkRetry,
+                    };
+                    use mai_protocol::{ProviderFailureKind as Kind, RetryDisposition};
+                    let kind = match failure.kind {
+                        SdkKind::Authentication => Kind::Authentication,
+                        SdkKind::Authorization => Kind::Authorization,
+                        SdkKind::Quota
+                        | SdkKind::RateLimit
+                        | SdkKind::ServiceBusy
+                        | SdkKind::ContextLimit
+                        | SdkKind::OutputLimit => Kind::Capacity,
+                        SdkKind::InvalidRequest => Kind::Configuration,
+                        SdkKind::ContentBlocked | SdkKind::Protocol => Kind::Protocol,
+                        SdkKind::Transport => Kind::Transport,
+                        SdkKind::Unknown => Kind::Unknown,
+                    };
+                    let retry = match failure.retry {
+                        SdkRetry::Retryable { retry_after_ms } => {
+                            RetryDisposition::Retryable { retry_after_ms }
+                        }
+                        SdkRetry::Permanent | SdkRetry::WaitUnrepresentable => {
+                            RetryDisposition::Permanent
+                        }
+                    };
+                    TurnFailure {
+                        category: if kind == Kind::Capacity {
+                            TurnFailureCategory::ProviderCapacity
+                        } else {
+                            TurnFailureCategory::Provider
+                        },
+                        provider_kind: Some(kind),
+                        code: failure.code,
+                        http_status: failure.http_status,
+                        message: failure.message,
+                        retry,
+                    }
+                }
                 None => TurnFailure::permanent(
                     TurnFailureCategory::Provider,
                     if receipt.message.is_empty() {

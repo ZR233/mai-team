@@ -136,7 +136,12 @@ pub(super) fn append(
         })
         .collect::<Vec<_>>();
     // 账本独立提交。历史 I/O 失败后重试同一 export 时，账本按原 inference_id 幂等核验。
-    billing::record(paths, &records)?;
+    let turn_input = effect.turn.as_ref().and_then(|turn| {
+        turn.input_id
+            .as_deref()
+            .map(|input| (turn.turn_id.as_str(), input))
+    });
+    billing::record(paths, turn_input, &records)?;
     let mut db = FORMAT.write(&paths.archive())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let through = watermark(&tx)?;

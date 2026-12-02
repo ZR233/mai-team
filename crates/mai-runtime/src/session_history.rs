@@ -2,12 +2,14 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use any_agent::model::InferenceAttemptOutcome;
 use mai_protocol::{
     AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus, TurnId,
 };
 use mai_sessions::{BillingBefore, HistoryEvent, HistoryQuery, SessionStoreError, SessionStores};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
-use serde_json::Value;
+
+use crate::{Result as RuntimeResult, agent_registry::ResidentAgent};
 
 #[derive(Debug)]
 pub(crate) struct SessionHistory {
@@ -40,15 +42,6 @@ impl SessionHistory {
         self.stores.read(id).await
     }
 
-    pub(crate) async fn effects(
-        &self,
-        id: AgentId,
-        window: EffectWindow,
-    ) -> Result<EffectPage, SessionStoreError> {
-        let reader = self.read(id).await?;
-        effects_before(&reader, window).await
-    }
-
     /// 分页消费原始 SDK 结算记录。Review 输入和其 SDK 轮次的关联由产品拥有。
     pub(crate) async fn billing(
         &self,
@@ -62,21 +55,17 @@ impl SessionHistory {
             .stores
             .billing_before(BillingBefore {
                 agent_id: id,
+                input_id: input.clone(),
                 before: before_sequence,
-                limit,
+                limit: limit + 1,
             })
             .await?;
-        let next_before_sequence = (entries.len() == limit)
-            .then(|| entries.last().map(|entry| entry.cursor))
-            .flatten();
+        let next_before_sequence = (entries.len() > limit).then(|| entries[limit - 1].cursor);
         let mut records = Vec::new();
-        for entry in entries {
-            let Some(turn_id) = entry
+        for entry in entries.into_iter().take(limit) {
+            let turn_id = entry
                 .turn_id
-                .filter(|turn| attempt_belongs_to_input(turn, input))
-            else {
-                continue;
-            };
+                .ok_or_else(|| SessionStoreError::Invalid("已关联输入的结算缺少原轮次".into()))?;
             let source = entry.record;
             let attempt_id = source
                 .attempt
@@ -100,14 +89,10 @@ impl SessionHistory {
             if let Some(effort) = fields.remove("effort") {
                 fields.insert("reasoningEffort".into(), effort);
             }
-            let attempt = fields
-                .get("attempt")
-                .and_then(|attempt| attempt.get("outcome"))
-                .and_then(Value::as_str);
-            let status = match attempt {
-                Some("failed") => ReviewInferenceStatus::Failed,
-                Some("cancelled") => ReviewInferenceStatus::Cancelled,
-                _ => ReviewInferenceStatus::Committed,
+            let status = match source.attempt.map(|attempt| attempt.outcome) {
+                Some(InferenceAttemptOutcome::Failed) => ReviewInferenceStatus::Failed,
+                Some(InferenceAttemptOutcome::Cancelled) => ReviewInferenceStatus::Cancelled,
+                Some(InferenceAttemptOutcome::Succeeded) | None => ReviewInferenceStatus::Committed,
             };
             records.push(ReviewInferenceBilling {
                 effect_sequence: entry.cursor,
@@ -167,8 +152,15 @@ pub(crate) async fn effects_before(
     })
 }
 
-fn attempt_belongs_to_input(turn: &str, input: &str) -> bool {
-    turn.strip_prefix("input:")
-        .and_then(|remainder| remainder.strip_prefix(input))
-        .is_some_and(|suffix| suffix.starts_with(':'))
+/// 排空同一个已取得的运行代。会话读 API 可以在冷态直接读取。
+pub(crate) async fn flush_resident_history(resident: &ResidentAgent) -> RuntimeResult<()> {
+    if let Some(storage) = &resident.storage {
+        match storage.flush_history().await {
+            Err(SessionStoreError::Inactive)
+                if resident.handle.snapshot().lifecycle
+                    == any_agent::thread::ThreadLifecycle::Closed => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
