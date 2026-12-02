@@ -34,6 +34,7 @@ pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf8
 pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 
 pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }

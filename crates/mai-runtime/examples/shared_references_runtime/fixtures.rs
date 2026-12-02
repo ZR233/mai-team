@@ -1,7 +1,6 @@
 //! 前一领域驱动 seed 的夹具身份：固定 UUIDv5 命名空间、项目、Agent 与参考源别名。
 //!
-//! 驱动只**读取**这些事实：不重建夹具、不改写夹具记录（`lifecycle` 例外：它在 Runtime
-//! 启动前给父 Agent 冻结一个被授权 Profile，见 `lifecycle.rs`），也不删除任何既有资源。
+//! 驱动复用这些固定身份，以真实 Runtime 和物理环境验证参考行为。
 
 use std::sync::Arc;
 
@@ -38,11 +37,8 @@ impl ProjectKind {
     }
 }
 
-/// project A 的 Maintainer：本驱动默认的可信父 Agent（有真实环境且已 Ready）。
+/// project A 的 Maintainer：使用已登记项目归属及 Ready 物理环境。
 pub const AGENT_MAINTAINER: &str = "a-maintainer";
-
-/// project A 的既有 child（真实环境）。
-pub const AGENT_CHILD: &str = "a-child";
 
 /// project B 的 Executor：没有任何 project A 参考源。
 pub const AGENT_B_EXECUTOR: &str = "b-executor";

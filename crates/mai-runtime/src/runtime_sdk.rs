@@ -44,7 +44,12 @@ impl AgentRuntime {
     }
 
     pub(crate) async fn close_thread(&self, id: AgentId) -> Result<()> {
+        let admission = self.references.admissions.agent(id);
+        let host = admission.sdk_host();
         self.agent_registry.close(id).await?;
+        if let Some(host) = host {
+            admission.detach_sdk(&host).await;
+        }
         self.session_history.close_idle(id).await?;
         Ok(())
     }
@@ -88,7 +93,7 @@ impl AgentRuntime {
         }
         let admission = self.references.admissions.agent(id);
         let _lifecycle = admission.lifecycle.lock().await;
-        let (agent, projection) = if let Some(route) = route {
+        let (agent, projection, clear_reference_fact) = if let Some(route) = route {
             let lease = self
                 .references
                 .leases
@@ -121,10 +126,13 @@ impl AgentRuntime {
             for registration in registrations {
                 builder = builder.register_tool(registration);
             }
-            if let Some(manifest) =
-                mai_references::render_model_manifest(&lease.shared_references())
-            {
-                builder = builder.runtime_fact("mai.references", manifest);
+            let manifest = mai_references::render_model_manifest(&lease.shared_references());
+            let clear_reference_fact = restoring && manifest.is_none();
+            if let Some(manifest) = manifest {
+                builder = builder.runtime_fact(
+                    crate::runtime_reference_context::REFERENCE_FACT_SOURCE,
+                    manifest,
+                );
             }
             let agent = match saved {
                 Some(state) => builder.restore(state).await,
@@ -140,12 +148,12 @@ impl AgentRuntime {
                 }
             }
             .map_err(|error| failed_sdk_build(error, input_driver))?;
-            (agent, Some(projection))
+            (agent, Some(projection), clear_reference_fact)
         } else {
             let state = saved.ok_or_else(|| RuntimeError::ThreadNotFound(id.to_string()))?;
             let agent = Agent::restore_without_model(state)
                 .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-            (agent, None)
+            (agent, None, false)
         };
         let resident = ResidentAgent {
             handle: agent.host().clone(),
@@ -168,22 +176,27 @@ impl AgentRuntime {
                 .expect("新 Agent 的会话租约")
                 .attach(&resident.handle)
                 .await?;
-            if let Some(projection) = projection {
-                projection.publish(&product).await;
-            }
-            if restoring && model_ready && admission.pending_revision().is_none() {
+            if clear_reference_fact {
                 resident
                     .handle
-                    .drive_pending(input_driver)
-                    .await
-                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                    .queue_runtime_facts(vec![
+                        crate::runtime_reference_context::reference_runtime_fact(None),
+                    ])
+                    .await?;
+            }
+            admission.attach_sdk(&resident.handle).await?;
+            if let Some(projection) = projection {
+                projection.publish(&product).await;
             }
             Ok::<(), RuntimeError>(())
         }
         .await;
         if let Err(error) = setup {
             let cleanup = match resident.close().await {
-                Ok(()) => None,
+                Ok(()) => {
+                    admission.detach_sdk(&resident.handle).await;
+                    None
+                }
                 Err(cleanup_error) => {
                     tracing::error!(%id, error = %cleanup_error, "装配失败后的 Agent 等待关闭重试");
                     Some(resident)

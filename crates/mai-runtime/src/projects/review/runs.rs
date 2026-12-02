@@ -29,53 +29,6 @@ pub(crate) struct ReviewRunSnapshot {
     pub(crate) history_status: mai_protocol::ProjectReviewHistoryStatus,
 }
 
-/// 把 PL core 的 canonical 累计用量投影成 review Run 摘要使用的产品用量快照。
-///
-/// 每个字段都是 Thread 累计摘要的绝对总量；review 不按 Turn 或 timeline 事件重新累加。
-/// 这里的映射与 `runtime_agent_api::canonical_usage` 相同；两处应合并为一个共享投影，避免核对
-/// 口径时出现漂移。
-pub(crate) fn runtime_usage_snapshot(
-    usage: &any_agent::thread::UsageSummary,
-    updated_at: i64,
-) -> RuntimeUsageSnapshot {
-    RuntimeUsageSnapshot {
-        has_incomplete_usage: usage.has_incomplete_usage,
-        model: usage.model.clone(),
-        context_window: usage.context_window,
-        latest_context_tokens: usage.latest_context_tokens,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
-        cached_prompt_tokens: usage.cached_prompt_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        // 缓存未命中是有效缓存样本里未被命中的输入 token。
-        cache_miss_tokens: usage
-            .cache_input_tokens
-            .saturating_sub(usage.cache_read_tokens),
-        reasoning_tokens: usage.reasoning_tokens,
-        inference_count: usage.inference_count,
-        total_tokens: usage.total_tokens,
-        estimated_costs: usage
-            .estimated_costs
-            .iter()
-            .map(runtime_cost_amount)
-            .collect(),
-        estimated_cache_savings: usage
-            .estimated_cache_savings
-            .iter()
-            .map(runtime_cost_amount)
-            .collect(),
-        has_unpriced_usage: usage.has_unpriced_usage,
-        updated_at,
-    }
-}
-
-fn runtime_cost_amount(cost: &any_agent::thread::UsageCost) -> mai_protocol::RuntimeCostAmount {
-    mai_protocol::RuntimeCostAmount {
-        currency: cost.currency.clone(),
-        amount: cost.amount,
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct FinishReviewRun {
     pub(crate) run_id: Uuid,
@@ -1008,56 +961,6 @@ mod tests {
                 .await
                 .expect("cleanup claim")
                 .is_some()
-        );
-    }
-
-    #[test]
-    fn runtime_usage_projects_canonical_thread_totals() {
-        let usage = any_agent::thread::UsageSummary {
-            has_incomplete_usage: true,
-            model: "test-model".to_string(),
-            context_window: Some(200_000),
-            inference_count: 3,
-            prompt_tokens: 101,
-            completion_tokens: 31,
-            cached_prompt_tokens: 23,
-            cache_write_tokens: 7,
-            reasoning_tokens: 11,
-            total_tokens: 150,
-            cache_input_tokens: 100,
-            cache_read_tokens: 20,
-            latest_context_tokens: 88,
-            has_unpriced_usage: true,
-            estimated_costs: vec![any_agent::thread::UsageCost {
-                currency: "USD".to_string(),
-                amount: 1.5,
-            }],
-            ..any_agent::thread::UsageSummary::default()
-        };
-
-        assert_eq!(
-            RuntimeUsageSnapshot {
-                has_incomplete_usage: true,
-                model: "test-model".to_string(),
-                context_window: Some(200_000),
-                latest_context_tokens: 88,
-                prompt_tokens: 101,
-                completion_tokens: 31,
-                cached_prompt_tokens: 23,
-                cache_write_tokens: 7,
-                cache_miss_tokens: 80,
-                reasoning_tokens: 11,
-                inference_count: 3,
-                total_tokens: 150,
-                estimated_costs: vec![mai_protocol::RuntimeCostAmount {
-                    currency: "USD".to_string(),
-                    amount: 1.5,
-                }],
-                estimated_cache_savings: Vec::new(),
-                has_unpriced_usage: true,
-                updated_at: 42,
-            },
-            runtime_usage_snapshot(&usage, 42)
         );
     }
 }

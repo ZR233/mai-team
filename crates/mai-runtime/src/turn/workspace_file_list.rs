@@ -6,7 +6,7 @@ impl MaiWorkspaceFileBackend {
     pub(super) async fn list_files(
         &self,
         request: WorkspaceFileListRequest,
-    ) -> pl_protocol::Result<WorkspaceFileListResult> {
+    ) -> std::result::Result<WorkspaceFileListResult, PureError> {
         let path = self
             .resolve_read(&request.path, request.cwd.as_deref())
             .await?;

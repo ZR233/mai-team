@@ -3,7 +3,7 @@
 //! 与 `mai-references` 领域驱动（`shared_references_probe`）的分工：
 //! - 领域驱动只驱动 `ReferenceApplications` + Docker 状态机，不启动模型 turn；
 //! - 本驱动启动真实 `AgentRuntime`，装配真实 PL 工具与真实容器，用**真实工具执行**
-//!   （read_file/list_files/apply_patch/exec/spawn_agent…）和真实 turn/lease 行为
+//!   （read_file/list_files/apply_patch/exec…）和真实 turn/lease 行为
 //!   判定 W8 的 Runtime 侧验收点。判定证据来自：
 //!   1. canonical Thread 的真实工具调用（`AgentRuntime::thread_turns`）；
 //!   2. 真实 turn 状态与物理容器事实（`get_agent` / Docker inspect）；
@@ -19,7 +19,7 @@
 //! ```text
 //! DOCKER_HOST=unix:///run/mai-reference-acceptance-docker/docker.sock \
 //!   cargo run -p mai-runtime --example shared_references_runtime -- \
-//!   [--root <path>] [--gate-mode idle|stop|full] [--phase spawn|resume|full] \
+//!   [--root <path>] [--gate-mode idle|stop|full] [--phase prepare|resume|full] \
 //!   [--digest fixture|all] [--turn-timeout-secs <n>] [--operation-timeout-secs <n>] \
 //!   <config|tools|gate|lifecycle|channels|projects|injection>
 //! ```
@@ -28,8 +28,6 @@
 mod applied;
 #[path = "shared_references_runtime/channels.rs"]
 mod channels;
-#[path = "shared_references_runtime/collaboration.rs"]
-mod collaboration;
 #[path = "shared_references_runtime/error.rs"]
 mod error;
 #[path = "shared_references_runtime/evidence.rs"]

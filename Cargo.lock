@@ -2144,6 +2144,7 @@ dependencies = [
 name = "mai-references"
 version = "0.1.11"
 dependencies = [
+ "any-agent",
  "chrono",
  "libc",
  "mai-docker",
@@ -2232,6 +2233,7 @@ dependencies = [
  "mai-sessions",
  "mai-store",
  "percent-encoding",
+ "pl-output",
  "pl-patch",
  "pl-skill-core",
  "pl-tool-command",

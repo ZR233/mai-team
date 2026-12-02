@@ -1,6 +1,7 @@
 //! JSON 文本读取采用 typed author；原始 patch 直接进入 SDK 的 grammar 工具。
 
 use super::{MaiWorkspaceAccess, files::WorkspaceFileReader, read};
+use any_agent::{Tool, ToolDefinition, TypedTool};
 use any_agent::{
     context::OpaquePayload,
     tool::{
@@ -8,7 +9,6 @@ use any_agent::{
         opaque::{CallContext, ToolError},
     },
 };
-use pl_agent_tool::{Tool, ToolDefinition, typed::TypedTool};
 use pl_tool_filesystem::apply_patch::{ApplyPatchTool, PatchContext, PatchExecutor};
 use std::sync::Arc;
 

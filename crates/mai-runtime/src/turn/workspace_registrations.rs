@@ -18,7 +18,7 @@ pub(crate) use access::{MaiWorkspaceAccess, WorkspaceReadScope};
 pub(crate) use command::{CommandCapabilities, CommandCaptureArchive};
 
 use any_agent::{
-    binding::{BindingError, ToolCallPolicy, prepare_registration},
+    binding::{BindingError, ToolCallPolicy, prepare_registration, program_schema},
     tool::opaque::{Registration, RuntimeTool},
 };
 use std::sync::Arc;
@@ -54,27 +54,26 @@ where
     B: files::WorkspaceFileReader + pl_tool_filesystem::apply_patch::PatchExecutor,
 {
     let read = any_agent::binding::prepare_native_tool::<file_tools::ReadBinding<B>>()?
-        .with_output_schema(pl_agent_tool::typed::output_schema_for::<
-            read::ReadFileOutput,
-        >())?;
+        .with_output_schema(program_schema::<read::ReadFileOutput>())?;
     let read = RuntimeTool::new(read.attach(file_tools::ReadBinding::new(
         backend.clone(),
         workspace.clone(),
     )));
     let list = any_agent::binding::prepare_native_tool::<file_tools::ListBinding<B>>()?
-        .with_output_schema(pl_agent_tool::typed::output_schema_for::<
-            read::ListFilesOutput,
-        >())?;
+        .with_output_schema(program_schema::<read::ListFilesOutput>())?;
     let list = RuntimeTool::new(list.attach(file_tools::ListBinding::new(
         backend.clone(),
         workspace.clone(),
     )));
-    let patch = RuntimeTool::new(file_tools::PatchBinding::new(backend, workspace.clone()));
-    Ok(vec![
+    let mut tools = vec![
         registration(read, &workspace)?,
         registration(list, &workspace)?,
-        registration(patch, &workspace)?.foreground_coexisting(),
-    ])
+    ];
+    if !workspace.is_readonly() {
+        let patch = RuntimeTool::new(file_tools::PatchBinding::new(backend, workspace.clone()));
+        tools.push(registration(patch, &workspace)?.foreground_coexisting());
+    }
+    Ok(tools)
 }
 
 fn registration(

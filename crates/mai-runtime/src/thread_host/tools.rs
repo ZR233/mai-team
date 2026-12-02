@@ -72,13 +72,14 @@ pub(crate) async fn assemble_thread_tools(
 
     let config = runtime.mai_config.read().await.clone();
     let workspace =
-        MaiThreadWorkspaceTools::new(Arc::clone(&runtime), Arc::clone(&lease), &summary).await?;
+        MaiThreadWorkspaceTools::new(Arc::clone(&runtime), &agent, &summary, Arc::clone(&lease))
+            .await?;
     let mut registrations = workspace.command_registrations()?;
     registrations.extend(workspace.workspace_file_registrations()?);
     if let Some(git) =
         native_git_tool_runtime(Arc::clone(&runtime), &agent, Arc::clone(&lease)).await?
     {
-        registrations.extend(git.registrations(workspace.authorization())?);
+        registrations.extend(git.registrations(workspace.access())?);
     }
     let skill_catalog = skill_catalog(&runtime, &agent, lease.container_id(), &config).await?;
     if let Some(catalog) = &skill_catalog {

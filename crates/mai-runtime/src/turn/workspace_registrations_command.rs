@@ -1,5 +1,6 @@
 //! 每次 CallContext 绑定独立 exec 身份，stdin capability 则共享 Thread 的真实进程所有者。
 
+use any_agent::{Tool, ToolDefinition};
 use any_agent::{
     context::{ContextContent, OpaquePayload, ResourceReference},
     thread::{
@@ -11,7 +12,7 @@ use any_agent::{
         opaque::{CallContext, ToolError},
     },
 };
-use pl_agent_tool::{Tool, ToolDefinition};
+use futures::future::Either;
 use pl_tool_command::{
     exec::{ExecContext, ExecError, ExecOutcome, ExecTool},
     process::{CommandCaptureStream, ProcessExecutor, ProcessInput},
@@ -99,7 +100,12 @@ impl<B: CommandCapabilities, A: CommandCaptureArchive> Tool for ExecBinding<B, A
         let task = tokio::spawn(async move {
             // 无效输入不得改变工作区游标或创建进程。
             pl_tool_command::exec::parse_and_validate_exec_input(&raw).map_err(input_error)?;
-            let _write = workspace.write(&cancellation).await?;
+            let _lock = if workspace.is_readonly() {
+                // 审查工作区由容器只读挂载，保留用于查询和诊断的命令入口。
+                Either::Left(workspace.read(&cancellation).await?)
+            } else {
+                Either::Right(workspace.write(&cancellation).await?)
+            };
             let result = ExecTool::new(definition)
                 .execute(
                     raw,
@@ -167,9 +173,7 @@ impl<B: CommandCapabilities, A: CommandCaptureArchive> Tool for ExecBinding<B, A
                         reference: reference.clone(),
                     }),
             );
-            let output = ToolOutput::new(
-                pl_agent_tool::ToolResult::from_data(data, content).with_details(details),
-            );
+            let output = ToolOutput::from_data(data, content).with_details(details);
             if let Some(error) = archive_error {
                 return Err(error.with_output(output));
             }
@@ -217,8 +221,17 @@ pub(super) struct StdinBinding<B> {
 
 impl<B> StdinBinding<B> {
     pub(super) fn new(backend: B, workspace: MaiWorkspaceAccess) -> Self {
+        let definition = pl_tool_command::write_stdin::write_stdin_definition();
+        let mut schema = definition
+            .output_schema()
+            .expect("stdin SDK 结果 schema")
+            .clone();
+        schema["oneOf"][0]["properties"]["outputArtifacts"] =
+            serde_json::json!({"type": "array", "items": {"type": "object"}});
         Self {
-            definition: pl_tool_command::write_stdin::write_stdin_definition(),
+            definition: definition
+                .with_output_schema(schema)
+                .expect("stdin 产物扩展是有效 JSON schema"),
             backend,
             workspace,
         }
@@ -255,11 +268,17 @@ impl<B: CommandCapabilities> Tool for StdinBinding<B> {
                 StdinError::Process(error) => ToolError::new(error),
                 StdinError::Cancelled => ToolError::new(ThreadError::Cancelled),
             })?;
-        let output = ToolOutput::new(
-            result
-                .result(Some(&receipt(&context)))
-                .map_content(|text| ContextContent::Text { text: text.into() }),
-        );
+        let sdk_output = result.result(Some(&receipt(&context)));
+        let output = match &result {
+            StdinResult::Observed { snapshot, .. } if !snapshot.output_artifacts.is_empty() => {
+                let mut data = sdk_output.data().expect("SDK stdin 观察包含结果").clone();
+                data["outputArtifacts"] = serde_json::json!(snapshot.output_artifacts);
+                ToolOutput::json(data)
+            }
+            StdinResult::Terminal { .. } | StdinResult::Observed { .. } => ToolOutput::new(
+                sdk_output.map_content(|text| ContextContent::Text { text: text.into() }),
+            ),
+        };
         match result {
             StdinResult::Terminal { .. } => Ok(output),
             StdinResult::Observed { outcome, .. } => match outcome {

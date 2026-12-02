@@ -20,6 +20,7 @@ mai-protocol = { path = "../mai-protocol", version = "0.1.11" }
 mai-store = { path = "../mai-store", version = "0.1.11" }
 mai-sessions = { path = "../mai-sessions", version = "0.1.11" }
 percent-encoding.workspace = true
+pl-output.workspace = true
 pl-patch.workspace = true
 pl-skill-core.workspace = true
 pl-tool-command.workspace = true

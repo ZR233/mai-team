@@ -8,7 +8,7 @@ use pl_tool_filesystem::{WriteBackend, WriteMode, WriteRequest};
 
 impl WriteBackend for MaiWorkspaceFileBackend {
     type Error = PureError;
-    async fn write_text(&self, request: WriteRequest) -> pl_protocol::Result<()> {
+    async fn write_text(&self, request: WriteRequest) -> std::result::Result<(), PureError> {
         let path = self
             .resolve_write(&request.path, request.cwd.as_deref())
             .await?;

@@ -1,7 +1,7 @@
 //! Mai 容器文件能力：只接受冻结许可，在词法和容器物理解析后各检查一次。
 
+use any_agent::model::PureError;
 use mai_docker::shell_quote_word;
-use pl_protocol::PureError;
 use pl_tool_filesystem::{FileStat, StatBackend, StatRequest};
 use std::{
     path::{Path, PathBuf},
@@ -56,7 +56,11 @@ impl MaiWorkspaceFileBackend {
         }
     }
 
-    async fn resolve_read(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<String> {
+    async fn resolve_read(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<String, PureError> {
         let lexical = self.policy.resolve_read(path, cwd)?;
         let output = self
             .backend
@@ -73,7 +77,11 @@ impl MaiWorkspaceFileBackend {
         self.policy.authorize_read(&resolved)
     }
 
-    async fn resolve_write(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<String> {
+    async fn resolve_write(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<String, PureError> {
         self.backend
             .authorize_container_write(&self.policy.write_policy, cwd, path)
             .await
@@ -83,7 +91,7 @@ impl MaiWorkspaceFileBackend {
     pub(crate) async fn read_bytes(
         &self,
         request: WorkspaceFileReadBytesRequest,
-    ) -> pl_protocol::Result<Vec<u8>> {
+    ) -> std::result::Result<Vec<u8>, PureError> {
         let path = self
             .resolve_read(&request.path, request.cwd.as_deref())
             .await?;
@@ -114,7 +122,11 @@ impl MaiWorkspaceFileBackend {
         Ok(bytes)
     }
 
-    async fn remove_file(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<()> {
+    async fn remove_file(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<(), PureError> {
         let path = self.resolve_write(path, cwd).await?;
         let output = self
             .backend
@@ -131,7 +143,10 @@ impl MaiWorkspaceFileBackend {
 impl StatBackend for MaiWorkspaceFileBackend {
     type Error = PureError;
 
-    async fn stat_optional(&self, request: StatRequest) -> pl_protocol::Result<Option<FileStat>> {
+    async fn stat_optional(
+        &self,
+        request: StatRequest,
+    ) -> std::result::Result<Option<FileStat>, PureError> {
         let path = self
             .resolve_read(&request.path, request.cwd.as_deref())
             .await?;
@@ -177,7 +192,10 @@ impl WorkspaceFileReader for MaiWorkspaceFileBackend {
         &self.default_cwd
     }
 
-    async fn read_text(&self, request: WorkspaceFileReadRequest) -> pl_protocol::Result<String> {
+    async fn read_text(
+        &self,
+        request: WorkspaceFileReadRequest,
+    ) -> std::result::Result<String, PureError> {
         let bytes = self
             .read_bytes(WorkspaceFileReadBytesRequest {
                 path: request.path,
@@ -191,7 +209,7 @@ impl WorkspaceFileReader for MaiWorkspaceFileBackend {
     async fn list(
         &self,
         request: WorkspaceFileListRequest,
-    ) -> pl_protocol::Result<WorkspaceFileListResult> {
+    ) -> std::result::Result<WorkspaceFileListResult, PureError> {
         self.list_files(request).await
     }
 }
@@ -220,13 +238,17 @@ impl WorkspaceFilePolicy {
         }
     }
 
-    fn resolve_read(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<String> {
+    fn resolve_read(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<String, PureError> {
         let path = normalize_container_path(&self.default_cwd, cwd, path)
             .map_err(|error| file_error("read_file", error))?;
         self.authorize_read(&path)
     }
 
-    fn authorize_read(&self, path: &Path) -> pl_protocol::Result<String> {
+    fn authorize_read(&self, path: &Path) -> std::result::Result<String, PureError> {
         if self
             .read_roots
             .iter()

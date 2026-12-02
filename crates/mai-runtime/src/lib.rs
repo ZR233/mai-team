@@ -238,33 +238,6 @@ fn shell_quote_word(word: &str) -> String {
     shell_words::quote(word).into_owned()
 }
 
-struct ResolvedAgentModel {
-    preference: AgentModelPreference,
-    effective: ResolvedAgentModelPreference,
-}
-
-fn resolved_agent_model(selection: &any_agent::model::ResolvedModelRoute) -> ResolvedAgentModel {
-    let effective = config::resolved_model_preference(selection);
-    let preference = AgentModelPreference {
-        provider: effective.provider_id.clone(),
-        model: effective.model.clone(),
-        effort: effective.reasoning_effort.clone(),
-    };
-    ResolvedAgentModel {
-        preference,
-        effective,
-    }
-}
-
-fn role_preference(config: &AgentConfigRequest, role: AgentRole) -> Option<&AgentModelPreference> {
-    match role {
-        AgentRole::Planner => config.planner.as_ref(),
-        AgentRole::Explorer => config.explorer.as_ref(),
-        AgentRole::Executor => config.executor.as_ref(),
-        AgentRole::Reviewer => config.reviewer.as_ref(),
-    }
-}
-
 fn agent_role_label(role: AgentRole) -> &'static str {
     match role {
         AgentRole::Planner => "planner",

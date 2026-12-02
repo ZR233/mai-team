@@ -1,28 +1,20 @@
 # any-agent 离线副本升级与接口交接
 
-本入口实施 Mai #50 的数据保护事务。已核对的真实输入为配置 schema 10、产品 SQLite schema 38，
-以及旧 `sessions` 目录。实现和自动测试只操作本地合成 fixture，不访问 runner、真实配置或凭据。
+本入口对 Mai `config.toml` schema 10 和产品 SQLite schema 38 的私有副本执行升级。
+源目录可以同时包含旧会话和资源。仅迁移产品数据时，可用真实配置和在线 SQLite backup
+制作独立源目录。该方式升级产品库和配置，旧会话仍留在源部署目录。
 
 ## 配置转换接口
 
-配置负责人在 `mai_runtime::config` 导出以下同步接口：
+`mai_runtime` 提供同步转换与校验接口。
 
 ```rust
-pub fn migrate_any_agent_config(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> anyhow::Result<()>;
+pub fn migrate_config_document(source: &str) -> Result<Option<String>>;
+pub fn validate_config_document(source: &str) -> Result<()>;
 ```
 
-`source` 指向暂存归档中的旧 `config.toml` 副本；源配置版本必须为 10。函数只能读取该输入，
-将完整的新配置写入尚不存在的 `destination`，并验证其新 schema、模型路由及产品设置。
-新配置 `schema_version` 必须大于 10。保留用户配置和凭据引用，不访问环境中的实际账号，
-也不替用户默认选择 provider。错误返回给事务编排器，不能以默认配置覆盖失败输入。
-编排器负责最终文件权限、同步、目录发布和恢复现场。若转换端采用自己的错误类型，
-调用端通过 `Into<anyhow::Error>` 转换即可，CLI 已接好该转换。
-
-`mai_server::maintenance::migrate_any_agent_data` 接收相同参数形状的 `FnOnce`，
-生产 CLI 直接调用上述配置接口；测试注入只处理 fixture 的闭包，生产没有配置替代实现。
+CLI 读取暂存归档中的旧配置字符串，调用转换和校验接口，再将新配置写入私有目标文件。
+凭据值和引用随配置保留，错误信息省略可能含敏感内容的配置片段。账号在线可用性由部署验收验证。
 
 ## 受影响数据与产品契约
 

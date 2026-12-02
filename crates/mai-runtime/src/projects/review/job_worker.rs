@@ -565,24 +565,21 @@ fn model_runtime_failure(
             ProjectReviewFailureCategory::Provider,
             failure.code.clone(),
             failure.http_status,
-            failure.retry.clone(),
+            match failure.retry {
+                any_agent::model::RetryDisposition::Retryable { retry_after_ms } => {
+                    retryable_disposition(retry_after_ms)
+                }
+                any_agent::model::RetryDisposition::Permanent
+                | any_agent::model::RetryDisposition::WaitUnrepresentable => {
+                    mai_protocol::RetryDisposition::Permanent
+                }
+            },
         ),
         any_agent::model::PureError::ProviderCapacity { .. } => (
             ProjectReviewFailureCategory::ProviderCapacity,
             Some("provider_capacity".to_string()),
             None,
             retryable_disposition(None),
-        ),
-        any_agent::model::PureError::TransientModelTransport {
-            retry_after_ms,
-            code,
-            http_status,
-            ..
-        } => (
-            ProjectReviewFailureCategory::Provider,
-            code.clone(),
-            *http_status,
-            retryable_disposition(*retry_after_ms),
         ),
         any_agent::model::PureError::Io(_) | any_agent::model::PureError::HttpError(_) => (
             ProjectReviewFailureCategory::Provider,
@@ -843,20 +840,23 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_structured_provider_capacity_retry() {
-        let error = RuntimeError::Model(any_agent::model::PureError::TransientModelTransport {
-            message: "server is overloaded".to_string(),
-            retry_after_ms: Some(12_000),
-            code: Some("server_is_overloaded".to_string()),
-            http_status: Some(503),
-        });
+        let mut failure = any_agent::model::ProviderFailure::new(
+            any_agent::model::ProviderFailureKind::ServiceBusy,
+            "server is overloaded",
+            any_agent::model::RetryDisposition::Retryable {
+                retry_after_ms: Some(12_000),
+            },
+        );
+        failure.code = Some("server_is_overloaded".to_owned());
+        failure.http_status = Some(503);
+        let error = RuntimeError::Model(failure.into());
 
         assert_eq!(
             ProjectReviewFailure {
                 category: ProjectReviewFailureCategory::Provider,
                 code: Some("server_is_overloaded".to_string()),
                 http_status: Some(503),
-                message: "model error: transient model transport error: server is overloaded"
-                    .to_string(),
+                message: "model error: LLM provider error: server is overloaded".to_string(),
                 retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(12_000),
                 },

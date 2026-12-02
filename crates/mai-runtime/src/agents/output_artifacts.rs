@@ -44,7 +44,7 @@ pub(crate) async fn find(
         for event in &page.effects {
             let effect = &event.export.effect;
             for task in effect.tasks.iter().filter(|task| {
-                task.tool_id == "exec" && (task.call_id == call_id || task.id == call_id)
+                task.tool_id == "exec_command" && (task.call_id == call_id || task.id == call_id)
             }) {
                 targets
                     .entry(event.runtime_epoch)
@@ -158,7 +158,7 @@ mod tests {
         let mut calls = Vec::new();
         let mut registrations = Vec::new();
         for (call, tool, result) in [
-            ("origin", "exec", json!({"stdout":"start"})),
+            ("origin", "exec_command", json!({"stdout":"start"})),
             (
                 "poll",
                 "write_stdin",

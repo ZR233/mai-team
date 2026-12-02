@@ -273,10 +273,7 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     }
 
     async fn reviewer_model(&self) -> Result<AgentModelPreference> {
-        Ok(self
-            .resolve_role_agent_model(AgentRole::Reviewer)
-            .await?
-            .preference)
+        Ok(self.resolve_role_agent_model(AgentRole::Reviewer).await?)
     }
 
     fn project_reviewer_agents(

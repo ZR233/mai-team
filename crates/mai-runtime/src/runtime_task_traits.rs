@@ -163,10 +163,7 @@ impl tasks::TaskArtifactOps for AgentRuntime {
 
 impl tasks::TaskCreateOps for Arc<AgentRuntime> {
     async fn planner_model(&self) -> Result<AgentModelPreference> {
-        Ok(self
-            .resolve_role_agent_model(AgentRole::Planner)
-            .await?
-            .preference)
+        Ok(self.resolve_role_agent_model(AgentRole::Planner).await?)
     }
 
     async fn create_task_planner_agent(
@@ -234,7 +231,7 @@ impl tasks::TaskCreateOps for Arc<AgentRuntime> {
 impl tasks::EnvironmentOps for Arc<AgentRuntime> {
     async fn environment_model(&self) -> Result<Option<AgentModelPreference>> {
         match self.resolve_role_agent_model(AgentRole::Planner).await {
-            Ok(model) => Ok(Some(model.preference)),
+            Ok(model) => Ok(Some(model)),
             Err(RuntimeError::Store(mai_store::StoreError::InvalidConfig(_))) => Ok(None),
             Err(err) => Err(err),
         }

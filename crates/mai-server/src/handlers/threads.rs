@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use serde::Deserialize;
@@ -22,6 +22,11 @@ const MAX_TURN_PAGE_SIZE: usize = 200;
 pub(crate) struct ThreadTurnsQuery {
     cursor: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ThreadEventsQuery {
+    after: Option<u64>,
 }
 
 pub(crate) async fn get_thread(
@@ -80,10 +85,18 @@ pub(crate) async fn send_message(
 pub(crate) async fn events(
     State(state): State<Arc<AppState>>,
     Path(thread_id): Path<String>,
+    Query(query): Query<ThreadEventsQuery>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
     tracing::debug!(%thread_id, "Thread SSE connection opened");
+    let after = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("history:"))
+        .and_then(|value| value.parse().ok())
+        .or(query.after);
     let stream = ThreadEventStreamService::new(Arc::clone(&state.runtime))
-        .stream(thread_id)
+        .stream(thread_id, after)
         .await?;
     let stream = stop_on_shutdown(stream, state.shutdown.clone());
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))

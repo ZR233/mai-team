@@ -46,7 +46,7 @@ mod tests {
                 ThreadInput {
                     id: "queued".into(),
                     purpose: any_agent::thread::input::InputPurpose::Queued,
-                    payload: OpaquePayload::new("text/plain", 1, "queued".into()).unwrap(),
+                    payload: OpaquePayload::new("text/plain", 1, "queued").unwrap(),
                     context: vec![],
                 },
                 None,
@@ -58,7 +58,7 @@ mod tests {
                 ThreadInput {
                     id: "keep".into(),
                     purpose: any_agent::thread::input::InputPurpose::Queued,
-                    payload: OpaquePayload::new("text/plain", 1, "keep".into()).unwrap(),
+                    payload: OpaquePayload::new("text/plain", 1, "keep").unwrap(),
                     context: vec![],
                 },
                 None,

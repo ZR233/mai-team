@@ -15,7 +15,6 @@ mod output_artifacts;
 pub(crate) mod profiles;
 mod purge;
 mod recovery;
-mod update;
 
 pub(crate) use container::{
     AgentContainerOps, AgentContainerStartRequest, AgentContainerStatusChange,
@@ -36,7 +35,6 @@ pub(crate) use recovery::{
     AgentResourceRecoveryOps, AgentResourceRecoveryRequest, PreparedAgentWorkspace,
     agent_resource_recovery_retry_request, recover_agent_resources,
 };
-pub(crate) use update::{AgentUpdateOps, update_agent};
 
 /// 关闭产品资源时所需的最小端口；framework 生命周期由 PL 独占。
 ///

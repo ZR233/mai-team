@@ -46,7 +46,7 @@ pub fn boundary_notes(config: &DriverConfig) -> Vec<String> {
     }
     if !config.system_agents_root.is_dir() {
         notes.push(format!(
-            "system agent profile 目录不存在：{}；spawn_agent 需要它来解析被授权 Profile",
+            "system agent profile 目录不存在：{}；Agent 装配将使用可用 Profile",
             config.system_agents_root.display()
         ));
     }

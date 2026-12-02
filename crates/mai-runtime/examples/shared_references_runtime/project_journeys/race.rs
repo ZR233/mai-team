@@ -1,468 +1,212 @@
-//! T29：在真实项目上并发触发引用应用、协作 spawn 与子树删除。
-//!
-//! 本场景只作用于 T18 创建的临时项目，并始终在退出前还原原始引用配置。
-//! child/grandchild 只能由已注册的 `spawn_agent` 工具产生；删除、引用替换与应用都走
-//! `AgentRuntime` 公开入口。当前主集成树没有公开 `recover_agent`，因此该竞争面显式记录
-//! boundary，不用 `get_agent`、重建 Runtime 或直写存储伪装恢复。
+//! T29：临时项目的普通 Maintainer 在活动轮次中保留旧租约，排队输入从新绑定读取。
 
-#[path = "race/concurrency.rs"]
-mod concurrency;
 #[path = "race/invariants.rs"]
 mod invariants;
 #[path = "race/references.rs"]
 mod references;
 #[path = "race/support.rs"]
 mod support;
-#[path = "race/verification.rs"]
-mod verification;
 
 use mai_protocol::ProjectReferenceConfiguration;
 use serde_json::json;
-use std::time::Instant;
 
 use crate::error::{Result, error};
 use crate::evidence::Evidence;
+use crate::fixtures;
 use crate::host::RuntimeHost;
-use crate::probe;
+use crate::probe::{self, Probe, ProbeCall, Watch};
 
 use super::support::ProjectHandles;
-use concurrency::CreatedAgents;
 
-/// T29 场景入口。主体失败时仍尝试清理已创建子树并还原项目引用。
+/// 检查活动轮、应用收据及两个轮次各自的真实工具结果。失败后仍尝试还原原配置。
 pub async fn scenario(
     host: &RuntimeHost,
     handles: &ProjectHandles,
     evidence: &mut Evidence,
 ) -> Result<()> {
     let original = references::configuration(host, handles.project).await?;
-    evidence.fact("t29.original_configuration", json!(&original));
-    verification::record_recover_api_boundary(evidence);
-
     let fixed_before = invariants::fixed_project_snapshot(host).await?;
+    evidence.fact("t29.original_configuration", json!(&original));
     evidence.fact("t29.fixed_projects_before", json!(&fixed_before));
 
-    let mut created = CreatedAgents::default();
-    let executed = execute(host, handles, &original, &mut created, evidence).await;
-    let cleaned = cleanup_created(host, &created, evidence).await;
-    let restored_revision = references::restore(host, handles, &original, evidence).await;
-    let restored = restored_revision.clone().map(|_| ());
-    let expected_revision = restored_revision.unwrap_or(original.revision);
-    let verified = verification::final_state(
-        host,
-        handles,
-        &original,
-        expected_revision,
-        &created,
-        &fixed_before,
-        evidence,
-    )
-    .await;
-
+    let executed = exercise_switch(host, handles, &original, evidence).await;
+    let restored = references::restore(host, handles, &original, evidence).await;
     evidence.fact(
         "t29.outcomes",
         json!({
             "execute": format!("{executed:?}"),
-            "cleanup": format!("{cleaned:?}"),
             "restore": format!("{restored:?}"),
-            "verify": format!("{verified:?}"),
         }),
     );
-    executed?;
-    cleaned?;
     restored?;
-    verified?;
-    evidence.pass(
-        "t29.feasible_concurrency_completed",
-        "真实 spawn/apply/delete 竞争已收敛，原引用和固定 A/B 项目事实保持不变",
+    let restored_config = references::configuration(host, handles.project).await?;
+    let fixed_after = invariants::fixed_project_snapshot(host).await?;
+    evidence.fact("t29.fixed_projects_after", json!(&fixed_after));
+    evidence.check(
+        "t29.original_configuration_restored",
+        restored_config.bindings == original.bindings,
+        "临时项目的原始参考配置已还原",
+        format!("还原后的绑定与原配置不符：{:?}", restored_config.bindings),
     );
-    Ok(())
+    evidence.check(
+        "t29.fixed_projects_unchanged",
+        fixed_before == fixed_after,
+        "固定 A/B 项目的配置、绑定和容器身份保持一致",
+        "临时项目的应用影响了固定 A/B 项目",
+    );
+    executed
 }
 
-/// 主体流程。`created` 记录已经确认存在的产品 child，便于失败路径统一清理。
-async fn execute(
+async fn exercise_switch(
     host: &RuntimeHost,
     handles: &ProjectHandles,
     original: &ProjectReferenceConfiguration,
-    created: &mut CreatedAgents,
     evidence: &mut Evidence,
 ) -> Result<()> {
-    let tag = probe::run_tag();
-    let first_alias = format!(
-        "private-fixture-t29-a-{}",
-        tag.rsplit('-').next().expect("验收 tag 包含随机后缀")
-    );
-    let first_target = crate::fixtures::container_path(&first_alias);
-    let first_bindings =
-        references::retarget(original, crate::fixtures::ALIAS_PRIVATE, &first_alias)?;
-    let maintainer = support::bounded(
-        host,
-        "t29_maintainer_summary",
-        host.agent(handles.maintainer),
-    )
-    .await?;
-    evidence.fact(
-        "t29.maintainer_profile",
-        json!({
-            "profile_id": maintainer.profile_id,
-            "project_id": maintainer.project_id,
-        }),
-    );
-    if maintainer.project_id != Some(handles.project) {
+    let agent = handles.maintainer;
+    let summary = support::bounded(host, "t29_maintainer_summary", host.agent(agent)).await?;
+    if summary.project_id != Some(handles.project) {
         return Err(error(
-            "t29_maintainer_project_invalid",
-            "临时项目 Maintainer 的可信 project_id 不匹配",
+            "t29_maintainer_project_mismatch",
+            "Maintainer 未归属 T18 创建的临时项目",
         ));
     }
-    if maintainer.profile_id.as_deref() != Some("project-maintainer") {
-        return Err(error(
-            "t29_maintainer_profile_invalid",
-            "临时项目 Maintainer 没有冻结 project-maintainer Profile，spawn_agent 不能放行",
-        ));
-    }
-
-    // 第一段：Maintainer 的活动 Turn 先取得旧执行租约；CAS 保存新目标并申请 WhenIdle
-    // 应用后，provider 延迟结束才执行真实 spawn_agent。
-    let child_initial = probe::Probe::new(
-        format!("t29-child-initial-{tag}"),
-        vec![probe::ProbeCall::new(
-            "read_file",
-            json!({ "path": format!("{first_target}/README.md") }),
-        )],
-    );
-    let parent_spawn = probe::Probe::new(
-        format!("t29-spawn-child-{tag}"),
-        vec![probe::ProbeCall::new(
-            "spawn_agent",
-            json!({
-                "profileId": support::EXECUTOR_PROFILE,
-                "taskSummary": "T29 race child",
-                "message": child_initial.message()?,
-            }),
-        )],
-    )
-    .with_provider_delay(support::PROVIDER_DELAY_SECS);
-
-    let parent_window_started = Instant::now();
-    let parent_input = support::bounded(
+    let before = support::bounded(
         host,
-        "t29_parent_turn_submit",
-        probe::send(host, handles.maintainer, &parent_spawn),
+        "t29_original_binding",
+        host.store.reference_binding(agent),
     )
-    .await?;
-    let active = probe::watch(
-        host,
-        handles.maintainer,
-        &parent_input,
-        probe::Watch::Active,
-        support::turn_limit(host),
-    )
-    .await?;
-    evidence.pass(
-        "t29.parent_turn_active_before_reference_change",
-        format!(
-            "Maintainer Turn {} 已进入 running（state={}）后才开始替换引用",
-            active
-                .turn
-                .as_ref()
-                .map(|turn| turn.id.clone())
-                .unwrap_or_default(),
-            active.state
-        ),
-    );
-    if parent_window_started.elapsed()
-        >= std::time::Duration::from_secs(support::PROVIDER_DELAY_SECS)
-    {
-        return Err(error(
-            "t29_reference_change_missed_provider_window",
-            "第一段提交/观察未能在 provider 延迟窗口内进入 running，不能证明 CAS/apply 与活动 Turn 并发",
-        ));
-    }
-
-    let first =
-        references::save_and_apply(host, handles.project, original.revision, first_bindings)
-            .await?;
-    if parent_window_started.elapsed()
-        >= std::time::Duration::from_secs(support::PROVIDER_DELAY_SECS)
-    {
-        return Err(error(
-            "t29_reference_save_missed_provider_window",
-            "第一段 CAS/apply 申请未在 provider 发出 spawn_agent 前完成，child 初次目标不可证明",
-        ));
-    }
-    evidence.fact(
-        "t29.first_reference_request",
-        json!({
-            "configuration": &first.configuration,
-            "initial_status": &first.initial_status,
-        }),
-    );
-    let parent_watched = probe::watch(
-        host,
-        handles.maintainer,
-        &parent_input,
-        probe::Watch::Terminal,
-        support::turn_limit(host),
-    )
-    .await?;
-    let parent_outcome = support::bounded(
-        host,
-        "t29_parent_spawn_collect",
-        probe::collect(
-            host,
-            handles.maintainer,
-            &parent_spawn,
-            &parent_input,
-            parent_watched,
-        ),
-    )
-    .await?;
-    evidence.fact("t29.parent_spawn_turn", json!(&parent_outcome));
-    verification::assert_spawn_success(
-        evidence,
-        "t29.parent_spawn_agent_tool",
-        &parent_outcome,
-        "真实 spawn_agent 已在活动 Turn 后执行",
-    )?;
-
-    let child = support::agent_id_from_receipt(
-        parent_outcome
-            .call(0)
-            .map(|call| call.output.as_str())
-            .unwrap_or_default(),
-    )
-    .ok_or_else(|| error("t29_child_receipt_missing", "spawn_agent 回执缺少 agentId"))?;
-    created.child = Some(child);
-    verification::record_spawned_agent(
-        host,
-        handles,
-        child,
-        handles.maintainer,
-        &first_alias,
-        "child",
-        evidence,
-    )
-    .await?;
-    let child_read = support::bounded(
-        host,
-        "t29_child_initial_collect",
-        probe::collect_latest(host, child, &child_initial, support::turn_limit(host)),
-    )
-    .await?;
-    evidence.fact("t29.child_initial_read", json!(&child_read));
-    verification::assert_initial_read(
-        evidence,
-        "t29.child_initial_tool_read",
-        &child_read,
-        &first_target,
-    )?;
-    references::wait_applied(
-        host,
-        handles.project,
-        first.configuration.revision,
-        evidence,
-    )
-    .await?;
-    verification::assert_single_owner(
-        host,
-        handles,
-        child,
-        first.configuration.revision,
-        &first_target,
-        "t29.child",
-        evidence,
-    )
-    .await?;
-
-    // 第二段：先证明 child 能通过自己的合法 executor Profile 真实 spawn grandchild，
-    // 再让一个新的 child Turn 被 provider hold，同时执行子树删除与第二个引用应用。
-    let grandchild_initial = probe::Probe::new(
-        format!("t29-grandchild-initial-{tag}"),
-        vec![probe::ProbeCall::new(
-            "read_file",
-            json!({ "path": format!("{first_target}/src/fixture.c") }),
-        )],
-    );
-    let child_spawn = probe::Probe::new(
-        format!("t29-spawn-grandchild-{tag}"),
-        vec![probe::ProbeCall::new(
-            "spawn_agent",
-            json!({
-                "profileId": support::EXECUTOR_PROFILE,
-                "taskSummary": "T29 race grandchild",
-                "message": grandchild_initial.message()?,
-            }),
-        )],
-    );
-    let child_spawn_outcome = support::bounded(
-        host,
-        "t29_grandchild_spawn_turn",
-        probe::run(host, child, &child_spawn, support::turn_limit(host)),
-    )
-    .await?;
-    evidence.fact("t29.child_spawn_turn", json!(&child_spawn_outcome));
-    verification::assert_spawn_success(
-        evidence,
-        "t29.child_spawn_agent_tool",
-        &child_spawn_outcome,
-        "child 的合法 executor Profile 真实生成了 grandchild",
-    )?;
-    let grandchild = support::agent_id_from_receipt(
-        child_spawn_outcome
-            .call(0)
-            .map(|call| call.output.as_str())
-            .unwrap_or_default(),
-    )
+    .await?
     .ok_or_else(|| {
         error(
-            "t29_grandchild_receipt_missing",
-            "grandchild spawn_agent 回执缺少 agentId",
+            "t29_original_binding_missing",
+            "Maintainer 缺少已发布的原始参考绑定",
         )
     })?;
-    created.grandchild = Some(grandchild);
-    verification::record_spawned_agent(
-        host,
-        handles,
-        grandchild,
-        child,
-        &first_alias,
-        "grandchild",
-        evidence,
-    )
-    .await?;
-    let grandchild_read = support::bounded(
-        host,
-        "t29_grandchild_initial_collect",
-        probe::collect_latest(
-            host,
-            grandchild,
-            &grandchild_initial,
-            support::turn_limit(host),
-        ),
-    )
-    .await?;
-    evidence.fact("t29.grandchild_initial_read", json!(&grandchild_read));
-    verification::assert_initial_read(
-        evidence,
-        "t29.grandchild_initial_tool_read",
-        &grandchild_read,
-        &first_target,
-    )?;
-
-    let held = probe::Probe::new(
-        format!("t29-child-held-{tag}"),
-        vec![probe::ProbeCall::new(
-            "read_file",
-            json!({ "path": format!("{first_target}/README.md") }),
-        )],
+    let tag = probe::run_tag();
+    let old_alias = fixtures::ALIAS_PRIVATE;
+    let new_alias = "private-fixture-t29";
+    let paths = [old_alias, new_alias]
+        .map(|alias| format!("{}/README.md", fixtures::container_path(alias)));
+    let target_bindings = references::retarget(original, old_alias, new_alias)?;
+    let old = Probe::new(
+        format!("t29-active-{tag}"),
+        paths
+            .iter()
+            .map(|path| ProbeCall::new("read_file", json!({ "path": path })))
+            .collect(),
     )
     .with_provider_delay(support::PROVIDER_DELAY_SECS);
-    let child_window_started = Instant::now();
-    let child_input = support::bounded(
-        host,
-        "t29_child_turn_submit",
-        probe::send(host, child, &held),
-    )
-    .await?;
-    let child_active = probe::watch(
-        host,
-        child,
-        &child_input,
-        probe::Watch::Active,
-        support::turn_limit(host),
-    )
-    .await?;
-    evidence.pass(
-        "t29.child_turn_active_before_delete_and_apply",
-        format!(
-            "child Turn 已进入 running（{}）后同时触发删除与应用",
-            child_active.state
-        ),
+    let queued = Probe::new(
+        format!("t29-queued-{tag}"),
+        paths
+            .iter()
+            .map(|path| ProbeCall::new("read_file", json!({ "path": path })))
+            .collect(),
     );
-    if child_window_started.elapsed()
-        >= std::time::Duration::from_secs(support::PROVIDER_DELAY_SECS)
-    {
+
+    let active_input =
+        support::bounded(host, "t29_submit_active", probe::send(host, agent, &old)).await?;
+    let limit = support::turn_limit(host);
+    probe::watch(host, agent, &active_input, Watch::Active, limit).await?;
+    let saved =
+        references::save_and_apply(host, handles.project, original.revision, target_bindings)
+            .await?;
+    evidence.fact("t29.apply_requested", json!(&saved));
+    let queued_input =
+        support::bounded(host, "t29_submit_queued", probe::send(host, agent, &queued)).await?;
+    let active_state = support::bounded(
+        host,
+        "t29_active_state",
+        probe::snapshot(host, agent, &active_input),
+    )
+    .await?;
+    let queued_state = support::bounded(
+        host,
+        "t29_queued_state",
+        probe::snapshot(host, agent, &queued_input),
+    )
+    .await?;
+    if active_state.state != "running" {
         return Err(error(
-            "t29_delete_apply_missed_provider_window",
-            "第二段提交/观察未能在 provider 延迟窗口内进入 running，不能证明删除与应用并发",
+            "t29_activity_window_closed",
+            "受理排队输入前，旧轮次已离开活动窗口",
         ));
     }
-
-    let second_alias = format!(
-        "private-fixture-t29-b-{}",
-        tag.rsplit('-').next().expect("验收 tag 包含随机后缀")
+    evidence.check(
+        "t29.queued_waits_during_old_execution",
+        matches!(queued_state.state.as_str(), "queued" | "not_started"),
+        "旧轮次活动期间已受理的新输入仍在等待",
+        format!("旧轮次活动期间排队输入状态为 {}", queued_state.state),
     );
-    let second_target = crate::fixtures::container_path(&second_alias);
-    let second_bindings = references::retarget(&first.configuration, &first_alias, &second_alias)?;
-    let race = concurrency::delete_apply_and_watch(
-        host,
-        handles.project,
-        first.configuration.revision,
-        second_bindings,
-        child,
-        &child_input,
-        support::operation_limit(host),
-    )
-    .await;
-    evidence.fact("t29.delete_apply_race", json!(&race));
-    race.deleted_result()?;
-    let second = race.reference_result()?;
+
+    let old_terminal = probe::watch(host, agent, &active_input, Watch::Terminal, limit).await?;
+    let old_read = probe::collect(host, agent, &old, &active_input, old_terminal).await?;
+    evidence.fact("t29.old_lease_read", json!(&old_read));
+    evidence.check(
+        "t29.active_turn_reads_old_lease",
+        old_read.turn_state == "completed"
+            && old_read
+                .call(0)
+                .is_some_and(|call| call.success == Some(true))
+            && old_read
+                .call(1)
+                .is_some_and(|call| call.success == Some(false)),
+        "旧轮次在原挂载中读到旧别名，新别名仍不可读",
+        format!("旧轮次没有保留原参考视图：{:?}", old_read.calls),
+    );
+
     references::wait_applied(
         host,
         handles.project,
-        second.configuration.revision,
+        saved.configuration.revision,
         evidence,
     )
     .await?;
-    verification::assert_deleted_turn(evidence, &race.watch, "t29.child_delete_race_terminal")?;
-    evidence.fact(
-        "t29.second_target",
-        json!({
-            "alias": second_alias,
-            "target": second_target,
-            "revision": second.configuration.revision,
-        }),
-    );
-    Ok(())
-}
-
-/// 失败路径也只通过 Runtime 删除已确认创建的子树，不直写存储。
-async fn cleanup_created(
-    host: &RuntimeHost,
-    created: &CreatedAgents,
-    evidence: &mut Evidence,
-) -> Result<()> {
-    let agents =
-        support::bounded_value(host, "t29_cleanup_agent_list", host.runtime.list_agents()).await;
-    let agents = agents?;
-    let child_exists = created
-        .child
-        .is_some_and(|child| agents.iter().any(|summary| summary.id == child));
-    let target = if child_exists {
-        created.child
-    } else {
-        created
-            .grandchild
-            .filter(|grandchild| agents.iter().any(|summary| summary.id == *grandchild))
-    };
-    let Some(target) = target else {
-        evidence.fact(
-            "t29.cleanup_already_deleted",
-            json!({
-                "child": created.child,
-                "grandchild": created.grandchild,
-            }),
-        );
-        return Ok(());
-    };
-    support::bounded(
+    let after = support::bounded(host, "t29_new_binding", host.store.reference_binding(agent))
+        .await?
+        .ok_or_else(|| {
+            error(
+                "t29_new_binding_missing",
+                "Maintainer 缺少已发布的新参考绑定",
+            )
+        })?;
+    let mounts = support::bounded(
         host,
-        "t29_failure_cleanup",
-        host.runtime.delete_agent(target),
+        "t29_new_reference_targets",
+        host.reference_targets(agent),
     )
     .await?;
-    evidence.pass(
-        "t29.failure_cleanup",
-        format!("失败路径已通过 Runtime 删除残留子树根 {target}"),
+    evidence.fact(
+        "t29.bindings",
+        json!({ "before": &before, "after": &after, "mounts": &mounts }),
+    );
+    evidence.check(
+        "t29.physical_generation_switched",
+        before.container_id != after.container_id
+            && before.generation != after.generation
+            && after.applied_revision == saved.configuration.revision
+            && mounts.contains(&fixtures::container_path(new_alias))
+            && !mounts.contains(&fixtures::container_path(old_alias)),
+        "真实容器已换代，并发布新修订的参考挂载",
+        format!("应用后容器身份、generation、修订或挂载不匹配：{mounts:?}"),
+    );
+
+    let queued_terminal = probe::watch(host, agent, &queued_input, Watch::Terminal, limit).await?;
+    let new_read = probe::collect(host, agent, &queued, &queued_input, queued_terminal).await?;
+    evidence.fact("t29.new_lease_read", json!(&new_read));
+    evidence.check(
+        "t29.queued_turn_reads_new_lease",
+        new_read.turn_state == "completed"
+            && new_read.turn_id != old_read.turn_id
+            && new_read
+                .call(0)
+                .is_some_and(|call| call.success == Some(false))
+            && new_read
+                .call(1)
+                .is_some_and(|call| call.success == Some(true)),
+        "另一轮实际读取新别名，旧别名已不可读",
+        format!("排队输入没有从新参考视图读取：{:?}", new_read.calls),
     );
     Ok(())
 }

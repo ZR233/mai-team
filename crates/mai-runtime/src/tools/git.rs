@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use any_agent::binding::{CallContext, OpaquePayload, ToolError, ToolOutput};
 use any_agent::context::ContextContent;
-use any_agent::tool::opaque::{Registration, RuntimeTool, ToolAuthorization};
+use any_agent::tool::opaque::{Registration, RuntimeTool};
 use any_agent::{Tool, ToolDefinition};
 use std::fmt;
 use std::future::Future;
@@ -23,8 +23,6 @@ use pl_tool_git::{
     GitOutput, GitPolicy, GitRunner, GitWorkspaceConfig,
 };
 use pl_tool_git::{branch, commit, diff, fetch, push, status, sync_default_branch, workspace_info};
-#[cfg(test)]
-use serde_json::Value;
 use serde_json::json;
 #[cfg(test)]
 use tokio::process::Command;
@@ -61,10 +59,17 @@ pub(crate) struct NativeGitToolRuntime {
 impl NativeGitToolRuntime {
     pub(crate) fn registrations(
         &self,
-        authorization: ToolAuthorization,
+        workspace: crate::turn::workspace_registrations::MaiWorkspaceAccess,
     ) -> Result<Vec<Registration>> {
         git_tools(&self.config, &self.backend, &self.credential_provider)
             .into_iter()
+            .filter(|(definition, _)| {
+                !workspace.is_readonly()
+                    || matches!(
+                        definition.name(),
+                        status::NAME | diff::NAME | workspace_info::NAME
+                    )
+            })
             .map(|(definition, tool)| {
                 let name = definition.name();
                 let programmatic = matches!(name, status::NAME | diff::NAME | workspace_info::NAME);
@@ -72,7 +77,7 @@ impl NativeGitToolRuntime {
                     .map(|prepared| {
                         prepared
                             .attach(tool)
-                            .with_authorization(authorization.clone())
+                            .with_authorization(workspace.authorization())
                     })
                     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
             })

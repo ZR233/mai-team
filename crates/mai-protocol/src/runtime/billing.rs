@@ -153,6 +153,7 @@ pub enum UnpricedReason {
 )]
 pub enum PricingOutcome {
     Disabled,
+    NoCharge,
     Unpriced {
         reason: UnpricedReason,
     },

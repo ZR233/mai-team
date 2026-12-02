@@ -1,7 +1,7 @@
 use super::*;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 impl AgentRuntime {
     /// 等待 Runtime 进入不可继续的 fail-stop 状态。

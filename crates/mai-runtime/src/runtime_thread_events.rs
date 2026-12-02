@@ -63,7 +63,9 @@ impl fmt::Debug for MaiThreadEventSubscription {
 #[derive(Debug, Default)]
 struct SubscriptionState {
     previous: Option<ThreadSnapshot>,
-    pending: std::collections::VecDeque<ThreadSubscriptionUpdate>,
+    pending: std::collections::VecDeque<(ThreadSubscriptionUpdate, u64)>,
+    /// 已完整投递的历史提交。一个提交生成的通知全部发出后才推进。
+    delivered: u64,
     /// 已投递通知的水位；首帧后等于权威快照的 revision。
     revision: u64,
     /// 广播生命周期标识；一次订阅内固定。
@@ -74,7 +76,15 @@ impl MaiThreadEventSubscription {
     /// 接收同一 Thread 的 authoritative snapshot 或 typed notification。
     pub async fn recv(&mut self) -> Option<ThreadSubscriptionUpdate> {
         loop {
-            if let Some(update) = self.state.pending.pop_front() {
+            if let Some((update, cursor)) = self.state.pending.pop_front() {
+                if self
+                    .state
+                    .pending
+                    .front()
+                    .is_none_or(|(_, next)| *next != cursor)
+                {
+                    self.state.delivered = cursor;
+                }
                 return Some(update);
             }
             if self.lifecycle.is_cancelled() {
@@ -116,12 +126,22 @@ impl MaiThreadEventSubscription {
         &self.thread_id
     }
 
+    /// 同时已交付客户端和已写进历史存储的水位，可用于断线重连。
+    pub fn delivered_durable_cursor(&self) -> Option<u64> {
+        let storage = self.storage.as_ref()?;
+        let local = self.host.snapshot().persistence.durable_sequence;
+        let committed = storage.history_base().checked_add(local)?;
+        let delivered = self.state.delivered.min(committed);
+        (delivered > 0).then_some(delivered)
+    }
+
     fn first_frame(&mut self, snapshot: ThreadSnapshot) -> Option<ThreadSubscriptionUpdate> {
         if let Err(error) = self.validator.validate_snapshot(&self.thread_id, &snapshot) {
             tracing::warn!(thread_id = %self.thread_id, %error, "无效的会话首帧");
             return None;
         }
         self.state.revision = snapshot.revision;
+        self.state.delivered = snapshot.revision;
         self.state.previous = Some(snapshot.clone());
         Some(ThreadSubscriptionUpdate::Snapshot {
             snapshot: Box::new(snapshot),
@@ -246,10 +266,15 @@ impl MaiThreadEventSubscription {
         let previous = self.state.previous.replace(snapshot).expect("已经投递快照");
         let next = self.state.previous.as_ref().expect("刚安装快照");
         let notifications = project_notifications(&previous, next, terminal);
-        self.enqueue(&self.thread_id.clone(), notifications)
+        self.enqueue(&self.thread_id.clone(), next.revision, notifications)
     }
 
-    fn enqueue(&mut self, thread_id: &str, notifications: Vec<ThreadNotification>) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        thread_id: &str,
+        cursor: u64,
+        notifications: Vec<ThreadNotification>,
+    ) -> Result<()> {
         for notification in notifications {
             let revision = self.state.revision.saturating_add(1);
             let envelope = ThreadNotificationEnvelope::new(
@@ -262,11 +287,12 @@ impl MaiThreadEventSubscription {
             );
             self.validator.validate_notification(thread_id, &envelope)?;
             self.state.revision = revision;
-            self.state
-                .pending
-                .push_back(ThreadSubscriptionUpdate::Notification {
+            self.state.pending.push_back((
+                ThreadSubscriptionUpdate::Notification {
                     notification: Box::new(envelope),
-                });
+                },
+                cursor,
+            ));
         }
         Ok(())
     }

@@ -17,7 +17,7 @@ use crate::mcp::{ContainerMcpRuntime, ContainerMcpSettings};
 use crate::thread_host::{ThreadToolAssembly, ThreadToolRequest, ToolProjection};
 use sdk::{ReferenceRuntimeCandidate, install_reference_runtime, wait_for_reference_idle};
 
-pub(crate) struct PreparedReferenceEnvironment {
+pub struct PreparedReferenceEnvironment {
     agent: Arc<AgentRecord>,
     lease: Arc<AgentEnvironmentLease>,
     container: ContainerHandle,

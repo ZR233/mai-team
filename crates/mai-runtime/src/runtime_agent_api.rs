@@ -434,7 +434,10 @@ impl AgentRuntime {
         self.ensure_thread(agent_id).await?;
         self.wait_thread_settled(agent_id, Some(cancellation_token))
             .await?;
-        let last_turn = self.last_terminal_turn(agent_id).await?;
+        let last_turn = self
+            .completed_thread_turn(agent_id, None)
+            .await?
+            .map(|history| history.turn);
         Ok(ThreadWaitOutcome { last_turn })
     }
 
@@ -482,8 +485,14 @@ impl AgentRuntime {
         state: &any_agent::thread::ThreadSnapshot,
     ) -> Result<(AgentSummary, ThreadSnapshot)> {
         let mut summary = agent.summary.read().await.clone();
-        summary.usage = canonical_usage(&state.usage_summary, summary.updated_at.timestamp());
-        summary.last_turn = self.last_terminal_turn(summary.id).await?;
+        summary.usage = thread_projection::project_usage_snapshot(
+            &state.usage_summary,
+            summary.updated_at.timestamp(),
+        );
+        summary.last_turn = self
+            .completed_thread_turn(summary.id, None)
+            .await?
+            .map(|history| history.turn);
         let active_mcp_servers = agent.active_mcp_servers.read().await;
         let thread = project_thread_snapshot(&summary, state, &active_mcp_servers)?;
         summary.runtime = Some(thread.clone());
@@ -605,59 +614,6 @@ fn product_thread_mode(summary: &AgentSummary) -> ThreadModeId {
         ThreadModeId::task()
     } else {
         ThreadModeId::simple()
-    }
-}
-
-/// 把 core 的 typed 累计用量投影成产品用量快照。
-fn canonical_usage(
-    usage: &any_agent::thread::UsageSummary,
-    updated_at: i64,
-) -> RuntimeUsageSnapshot {
-    RuntimeUsageSnapshot {
-        has_incomplete_usage: usage.has_incomplete_usage,
-        model: usage.model.clone(),
-        context_window: usage.context_window,
-        latest_context_tokens: usage.latest_context_tokens,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
-        cached_prompt_tokens: usage.cached_prompt_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        // 缓存未命中是有效缓存样本里未被命中的输入 token。
-        cache_miss_tokens: usage
-            .cache_input_tokens
-            .saturating_sub(usage.cache_read_tokens),
-        reasoning_tokens: usage.reasoning_tokens,
-        inference_count: usage.inference_count,
-        total_tokens: usage.total_tokens,
-        estimated_costs: runtime_cost_amounts(&usage.estimated_costs),
-        estimated_cache_savings: runtime_cost_amounts(&usage.estimated_cache_savings),
-        has_unpriced_usage: usage.has_unpriced_usage,
-        updated_at,
-    }
-}
-
-fn runtime_cost_amounts(
-    costs: &[any_agent::thread::UsageCost],
-) -> Vec<mai_protocol::RuntimeCostAmount> {
-    costs
-        .iter()
-        .map(|cost| mai_protocol::RuntimeCostAmount {
-            currency: cost.currency.clone(),
-            amount: cost.amount,
-        })
-        .collect()
-}
-
-impl AgentRuntime {
-    /// 从 pl-core 的 typed 持久化历史读取最近一条完整终态 Turn。
-    pub(crate) async fn last_terminal_turn(&self, agent_id: AgentId) -> Result<Option<Turn>> {
-        Ok(self
-            .thread_turns(agent_id.to_string(), None, 1)
-            .await?
-            .turns
-            .into_iter()
-            .next()
-            .map(|history| history.turn))
     }
 }
 

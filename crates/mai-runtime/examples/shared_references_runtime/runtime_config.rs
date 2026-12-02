@@ -62,8 +62,8 @@ pub const USAGE: &str = "\
             非 A 项目读取失败、宿主原件摘要前后一致，并记录工具清单事实
   gate      活动 turn 期间保存下一修订（WhenIdle），再覆盖 StopAndApply 取消行为，
             验证旧 turn 租约固定、排队 turn 必须等到应用完成，最后收敛且还原夹具配置
-  lifecycle 用真实 spawn_agent 从可信 projectA parent 产生 child 再 grandchild，
-            证明新 children 继承 project A 且 refs 可读；关闭后重建 Runtime 复用同一物理容器
+  lifecycle 使用 project A 的 Maintainer 读取只读参考，关闭后重建 Runtime，
+            验证原读取仍在持久历史中、物理容器复用、新轮仍可读取
   channels-limits  单独复核真实命令输出与落盘硬上限
   channels  验证上传、stdin、后台命令与输出上限使用固定租约
   projects  创建自带引用的项目，验证数据保留、自动审查与删除清理
@@ -72,7 +72,7 @@ pub const USAGE: &str = "\
 选项：
   --root <path>                 验收根；只接受固定验收根，其它取值一律拒绝
   --gate-mode <mode>            idle（只测 WhenIdle）| stop（只测 StopAndApply）| full（缺省）
-  --phase <phase>               lifecycle: spawn | resume | full（缺省）
+  --phase <phase>               lifecycle: prepare | resume | full（缺省）
   --digest <scope>              fixture（缺省，只摘要夹具源）| all（同时摘要 Linux 快照）
   --turn-timeout-secs <n>      单次 turn 等待上限（缺省 600）
   --operation-timeout-secs <n> 单次参考换代收敛上限（缺省 900）
@@ -111,7 +111,9 @@ impl Command {
             "injection" => Ok(Self::Injection),
             other => Err(error(
                 "unknown_command",
-                format!("未知命令 `{other}`；只支持 config/tools/gate/lifecycle"),
+                format!(
+                    "未知命令 `{other}`；只支持 config/tools/gate/lifecycle/channels/channels-limits/projects/injection"
+                ),
             )),
         }
     }
@@ -166,7 +168,7 @@ impl GateMode {
 /// `lifecycle` 命令的阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecyclePhase {
-    Spawn,
+    Prepare,
     Resume,
     Full,
 }
@@ -174,12 +176,12 @@ pub enum LifecyclePhase {
 impl LifecyclePhase {
     fn parse(value: &str) -> Result<Self> {
         match value {
-            "spawn" => Ok(Self::Spawn),
+            "prepare" => Ok(Self::Prepare),
             "resume" => Ok(Self::Resume),
             "full" => Ok(Self::Full),
             other => Err(error(
                 "unknown_phase",
-                format!("未知 --phase `{other}`；只支持 spawn/resume/full"),
+                format!("未知 --phase `{other}`；只支持 prepare/resume/full"),
             )),
         }
     }

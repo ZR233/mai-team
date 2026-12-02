@@ -42,7 +42,7 @@ impl ArtifactReceipt {
                     })
                 })
             }),
-            "exec" => {
+            "exec_command" => {
                 covers(&self.delivery_call, &self.delivery_call)
                     || exec_tasks.is_some_and(|tasks| {
                         tasks
@@ -76,7 +76,7 @@ impl ArtifactReceipt {
 
 pub(crate) fn artifact_receipt(delivery: &ToolDelivery) -> Result<Option<ArtifactReceipt>> {
     let via_stdin = match delivery.tool_id.as_str() {
-        "github_api_request" | "exec" => false,
+        "github_api_request" | "exec_command" => false,
         "write_stdin" => true,
         _ => return Ok(None),
     };

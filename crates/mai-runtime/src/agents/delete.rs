@@ -63,7 +63,7 @@ pub(crate) async fn delete_agent(ops: &impl AgentDeleteOps, root_id: AgentId) ->
         attempts += 1;
         if attempts > DELETE_FENCE_SAMPLE_LIMIT {
             return Err(RuntimeError::InvalidInput(format!(
-                "agent `{root_id}` keeps spawning descendants while it is being deleted; retry the deletion"
+                "agent `{root_id}` gained new task agents while it was being deleted; retry the deletion"
             )));
         }
         for agent_id in &targets {
@@ -86,18 +86,18 @@ pub(crate) async fn rollback_unregistered_agent(
     agent_id: AgentId,
 ) -> Result<()> {
     let admission = ops.agent_admission(agent_id);
-    let _admission_hold = admission.gate.close();
+    let _admission_hold = admission.hold_sdk().await?;
     let _lifecycle = admission.lifecycle.lock().await;
     release_agent_resources_and_records(ops, agent_id).await
 }
 
 /// 删除单个节点的完整跃迁；两个 guard 都在本函数返回时释放。
 ///
-/// 先关 gate 再取生命周期锁：新的 Turn 立刻被挡在门外，而在飞的 apply 会在锁上排队，
+/// 先取得 SDK 准入暂停再取生命周期锁：新的 Turn 立刻被挡在门外，而在飞的 apply 会在锁上排队，
 /// 删除等它结束之后才开始动资源。
 async fn delete_agent_node(ops: &impl AgentDeleteOps, agent_id: AgentId) -> Result<()> {
     let admission = ops.agent_admission(agent_id);
-    let _admission_hold = admission.gate.close();
+    let _admission_hold = admission.hold_sdk().await?;
     let _lifecycle = admission.lifecycle.lock().await;
     ops.close_canonical_agent(agent_id).await?;
     release_agent_resources_and_records(ops, agent_id).await

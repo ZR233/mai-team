@@ -20,7 +20,7 @@ pub(crate) struct MaiCommandBackend {
     lease: Arc<AgentEnvironmentLease>,
     workspace_root: PathBuf,
     boundary: WorkspaceReadScope,
-    processes: DockerProcessOwner,
+    processes: Arc<DockerProcessOwner>,
 }
 
 /// 宿主完成工具授权后，为当前原始任务回执创建的单次 capability。
@@ -39,8 +39,8 @@ impl MaiCommandBackend {
         runtime: Arc<AgentRuntime>,
         lease: Arc<AgentEnvironmentLease>,
         workspace: &MaiWorkspaceAccess,
+        processes: Arc<DockerProcessOwner>,
     ) -> Self {
-        let processes = DockerProcessOwner::new(runtime.deps.docker.clone(), lease.container_id());
         Self {
             runtime,
             lease,
