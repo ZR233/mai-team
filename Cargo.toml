@@ -28,8 +28,14 @@ pretty_assertions = "1"
 pl-core = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b", default-features = false, features = ["sqlite"] }
 pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
 pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
-pl-trace = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
 pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
 
 schemars = "1"
 shell-words = "1"

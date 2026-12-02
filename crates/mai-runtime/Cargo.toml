@@ -22,7 +22,6 @@ percent-encoding.workspace = true
 pl-core.workspace = true
 pl-model.workspace = true
 pl-protocol.workspace = true
-pl-trace.workspace = true
 pl-tool.workspace = true
 reqwest.workspace = true
 serde.workspace = true

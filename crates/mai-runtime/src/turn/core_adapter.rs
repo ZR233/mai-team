@@ -14,18 +14,10 @@ use pl_tool::skill::FrozenSkillCatalog;
 use crate::state::AgentRecord;
 use crate::tools::git::NativeGitToolRuntime;
 use crate::turn::tool_sets::{
-    MaiSearchBinding, ThreadCollaborationTools, ThreadToolCatalog, ThreadWorkspaceTools,
-    skill_registrations, standard_registrations,
+    MaiSearchBinding, ThreadToolCatalog, ThreadWorkspaceTools, skill_registrations,
+    standard_registrations,
 };
 use crate::{AgentRuntime, Result};
-
-/// 协作工具是否对本 Thread 可见。
-pub(crate) enum CollaborationAvailability {
-    /// 挂载协作工具组；父子关系与角色许可由 host 实现判定。
-    Enabled(Arc<dyn ThreadCollaborationTools>),
-    /// 不挂载协作工具组。
-    Disabled,
-}
 
 /// mai 侧一次 Thread 工具装配的全部输入。
 ///
@@ -39,7 +31,6 @@ pub(crate) struct MaiThreadToolContext {
     pub(crate) git: Option<NativeGitToolRuntime>,
     pub(crate) skill_catalog: Option<Arc<FrozenSkillCatalog>>,
     pub(crate) mcp: Vec<Registration>,
-    pub(crate) collaboration: CollaborationAvailability,
     pub(crate) search: MaiSearchBinding,
 }
 
@@ -54,7 +45,6 @@ pub(crate) async fn assemble_thread_tools(ctx: MaiThreadToolContext) -> Result<T
         git,
         skill_catalog,
         mcp,
-        collaboration,
         search,
     } = ctx;
     let MaiSearchBinding {
@@ -80,9 +70,5 @@ pub(crate) async fn assemble_thread_tools(ctx: MaiThreadToolContext) -> Result<T
         .registrations(&summary)?;
     catalog.extend(product_tools);
     catalog.extend(standard_registrations()?);
-    match collaboration {
-        CollaborationAvailability::Enabled(host) => catalog.extend(host.registrations()?),
-        CollaborationAvailability::Disabled => {}
-    }
     Ok(catalog)
 }

@@ -1,5 +1,5 @@
 use mai_protocol::{
-    AgentCapabilities, AgentProfile, AgentProfileErrorInfo, AgentProfileScope, AgentProfileSummary,
+    AgentProfile, AgentProfileErrorInfo, AgentProfileScope, AgentProfileSummary,
     AgentProfilesResponse,
 };
 use serde::Deserialize;
@@ -49,17 +49,6 @@ struct AgentFrontmatter {
     default_skills: Vec<String>,
     #[serde(default)]
     mcp_servers: Vec<String>,
-    #[serde(default)]
-    capabilities: AgentCapabilitiesFrontmatter,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AgentCapabilitiesFrontmatter {
-    #[serde(default)]
-    spawn_agents: bool,
-    #[serde(default)]
-    close_agents: bool,
-    communication: Option<String>,
 }
 
 #[derive(Debug)]
@@ -131,17 +120,6 @@ impl AgentProfilesManager {
             .profiles
             .into_iter()
             .find(|profile| profile.id == id)
-    }
-
-    /// 按 id 解析一个启用中的产品 Profile；缺失或禁用时返回 `None`。
-    ///
-    /// 这是运行时的生产入口：协作 host 用它把 `spawn_agent` 的 `profile_id` 解析成冻结的
-    /// 角色、系统指令与能力集，而不是从配置文件或调用参数猜测权限。
-    pub fn resolve(&self, id: &str) -> Option<AgentProfile> {
-        self.load_outcome()
-            .profiles
-            .into_iter()
-            .find(|profile| profile.enabled && profile.id == id)
     }
 
     #[cfg(test)]
@@ -278,14 +256,6 @@ fn parse_agent_file(
             .and_then(|value| optional_single_line(value, "default_model_role")),
         default_skills: sanitize_list(parsed.default_skills, "default_skills")?,
         mcp_servers: sanitize_list(parsed.mcp_servers, "mcp_servers")?,
-        capabilities: AgentCapabilities {
-            spawn_agents: parsed.capabilities.spawn_agents,
-            close_agents: parsed.capabilities.close_agents,
-            communication: parsed
-                .capabilities
-                .communication
-                .and_then(|value| optional_single_line(value, "capabilities.communication")),
-        },
         hash: stable_hash(&contents),
     })
 }
@@ -437,7 +407,7 @@ mod tests {
         fs::create_dir_all(&agent_dir).expect("mkdir");
         fs::write(
             agent_dir.join(AGENT_FILE),
-            "---\nid: project-reviewer\nname: Project Reviewer\ndescription: Reviews pull requests.\nslot: project.reviewer\nversion: 1\ndefault_model_role: reviewer\ndefault_skills:\n  - reviewer-agent-review-pr\nmcp_servers:\n  - git\ncapabilities:\n  communication: parent_and_maintainer\n---\n\nYou review PRs.\n",
+            "---\nid: project-reviewer\nname: Project Reviewer\ndescription: Reviews pull requests.\nslot: project.reviewer\nversion: 1\ndefault_model_role: reviewer\ndefault_skills:\n  - reviewer-agent-review-pr\nmcp_servers:\n  - git\n---\n\nYou review PRs.\n",
         )
         .expect("write agent");
 
@@ -457,10 +427,6 @@ mod tests {
         assert_eq!(profile.default_model_role.as_deref(), Some("reviewer"));
         assert_eq!(profile.default_skills, vec!["reviewer-agent-review-pr"]);
         assert_eq!(profile.mcp_servers, vec!["git"]);
-        assert_eq!(
-            profile.capabilities.communication.as_deref(),
-            Some("parent_and_maintainer")
-        );
         assert_eq!(profile.hash.len(), 16);
     }
 
@@ -573,27 +539,6 @@ mod tests {
             .resolve_for_slot("project.maintainer", Some("missing"))
             .expect("default");
         assert_eq!(default.id, "project-maintainer");
-    }
-
-    #[test]
-    fn resolve_returns_the_enabled_profile_for_an_exact_id() {
-        let dir = tempdir().expect("tempdir");
-        let agent_dir = dir.path().join("project-maintainer");
-        fs::create_dir_all(&agent_dir).expect("mkdir");
-        fs::write(
-            agent_dir.join(AGENT_FILE),
-            "---\nid: project-maintainer\nname: Project Maintainer\ndescription: Maintains projects.\nslot: project.maintainer\nversion: 1\ncapabilities:\n  spawn_agents: true\n---\nbody",
-        )
-        .expect("write");
-        let manager = AgentProfilesManager::with_roots(vec![(
-            dir.path().to_path_buf(),
-            AgentProfileScope::Repo,
-        )]);
-
-        let resolved = manager.resolve("project-maintainer").expect("profile");
-        assert_eq!(resolved.id, "project-maintainer");
-        assert!(resolved.capabilities.spawn_agents);
-        assert!(manager.resolve("missing").is_none());
     }
 
     #[test]

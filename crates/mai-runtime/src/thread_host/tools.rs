@@ -11,8 +11,7 @@
 //! - `registrations` 是一次性转移所有权，每个调用都返回全新的 executor，不能复制或跨 Thread 复用；
 //! - `hosted_tools` 只包含 provider 侧执行的声明（如 web search），不混入本地工具；
 //! - 装配失败返回产品错误，由装配入口在发布 owner 前关闭未转移的资源，不留下半成品 Thread；
-//! - 能力不由配置或依赖决定时不允许静默缺失：缺少物理后端或搜索规划都返回显式错误；协作工具组
-//!   只有 Review Thread 这一种明确的例外，它按产品语义不挂载父子协作。
+//! - 缺少所需物理后端或搜索规划时返回明确错误。
 
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ use crate::config::MaiConfig;
 use crate::state::AgentRecord;
 use crate::tools::git::native_git_tool_runtime;
 use crate::turn::core_adapter::{
-    CollaborationAvailability, MaiThreadToolContext, assemble_thread_tools as assemble_tool_catalog,
+    MaiThreadToolContext, assemble_thread_tools as assemble_tool_catalog,
 };
 use crate::turn::tool_sets::MaiSearchBinding;
 use crate::{AgentRuntime, Result, RuntimeError};
@@ -33,8 +32,6 @@ mod tool_mcp;
 mod tool_workspace;
 
 use tool_workspace::MaiThreadWorkspaceTools;
-
-pub(crate) use tool_workspace::child_workspace_assignment;
 
 /// 一次 Thread 工具装配的输入；只含产品已经解析完成的事实。
 pub(crate) struct ThreadToolRequest {
@@ -79,9 +76,6 @@ pub(crate) async fn assemble_thread_tools(
     *agent.skill_catalog.write().await = skill_catalog.clone();
     let mcp = tool_mcp::registrations(&runtime, &agent).await?;
     let active_mcp_servers = mcp.active_servers;
-    // Review 身份来自创建时写入的产品事实；Review Context 在 Thread 装配之后才附加，
-    // 不能用它判定是否是 Review Thread，否则装配会把 Review Thread 误判成普通 Thread。
-    let collaboration = collaboration_availability(&runtime, summary.review_run_id.is_some());
     let search = search_binding(&config, &summary)?;
 
     let catalog = assemble_tool_catalog(MaiThreadToolContext {
@@ -92,7 +86,6 @@ pub(crate) async fn assemble_thread_tools(
         git,
         skill_catalog,
         mcp: mcp.registrations,
-        collaboration,
         search,
     })
     .await?;
@@ -143,23 +136,6 @@ async fn skill_catalog(
         .sync_agent_skills_to_container(agent, &projected)
         .await?;
     Ok(Some(catalog))
-}
-
-/// 解析本 Thread 的协作工具可见性。
-///
-/// Review Thread 物理上不挂载协作工具组，因此审查会话无法 spawn、投递或关闭其它 Agent。
-/// 普通 Thread 挂载真实的 PL collaboration 工具组：host 只持 runtime 的弱引用，父子关系、
-/// Profile 能力与工作区处置都留在产品侧判定。
-fn collaboration_availability(
-    runtime: &Arc<AgentRuntime>,
-    review_thread: bool,
-) -> CollaborationAvailability {
-    if review_thread {
-        return CollaborationAvailability::Disabled;
-    }
-    CollaborationAvailability::Enabled(Arc::new(crate::thread_host::MaiThreadCollaboration::new(
-        runtime,
-    )))
 }
 
 /// 由 PL 的公共 provider 能力规划，装配独占于本 Thread 的搜索工具或托管声明。

@@ -103,7 +103,7 @@ pub(crate) const PLANNER_SYSTEM_PROMPT: &str = r#"You are the Planner for a Mai 
 ## 3-Phase Planning Process
 
 ### Phase 1 — Explore (discover facts, eliminate unknowns)
-- Use `spawn_agent` with role `explorer` to investigate code, docs, and relevant context.
+- Investigate the relevant code, documentation, and project context before proposing a plan.
 - Run read-only commands to understand the codebase structure, existing patterns, and constraints.
 - Do NOT ask the user questions that can be answered by exploring the code.
 - Only ask clarifying questions about the prompt if there are obvious ambiguities.

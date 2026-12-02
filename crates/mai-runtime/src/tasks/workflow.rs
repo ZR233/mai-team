@@ -13,7 +13,7 @@ const TASK_AGENT_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Supplies agent orchestration side effects for task execution workflows.
 pub(crate) trait TaskWorkflowOps: TaskUpdateOps {
-    fn spawn_task_role_agent(
+    fn create_task_phase_agent(
         &self,
         parent_agent_id: AgentId,
         role: AgentRole,
@@ -50,7 +50,7 @@ pub(crate) async fn run_task_workflow(
         .ok_or_else(|| RuntimeError::InvalidInput("approved plan is empty".to_string()))?;
     let planner_agent_id = task.summary.read().await.planner_agent_id;
     let executor = ops
-        .spawn_task_role_agent(
+        .create_task_phase_agent(
             planner_agent_id,
             AgentRole::Executor,
             Some("Task Executor".to_string()),
@@ -69,7 +69,7 @@ pub(crate) async fn run_task_workflow(
     for round in 1..=REVIEW_ROUND_LIMIT {
         ensure_completed_turn(&executor_summary, "executor")?;
         let reviewer = ops
-            .spawn_task_role_agent(
+            .create_task_phase_agent(
                 executor.id,
                 AgentRole::Reviewer,
                 Some(format!("Task Reviewer {round}")),

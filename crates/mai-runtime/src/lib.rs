@@ -28,12 +28,10 @@ mod mcp;
 mod model_projection;
 mod projects;
 mod runtime_agent_api;
-mod runtime_agent_collaboration;
 mod runtime_agent_creation;
 mod runtime_agent_recovery;
 mod runtime_agent_traits;
 mod runtime_bootstrap;
-mod runtime_child_reports;
 mod runtime_config;
 mod runtime_environment;
 mod runtime_input_cancel;
@@ -227,7 +225,6 @@ pub struct AgentRuntime {
     mai_config: Arc<RwLock<MaiConfig>>,
     thread_kernel: thread_kernel::ThreadKernel,
     session_history: session_history::SessionHistory,
-    child_report_progress: Mutex<HashMap<AgentId, u64>>,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
     cache_root: PathBuf,

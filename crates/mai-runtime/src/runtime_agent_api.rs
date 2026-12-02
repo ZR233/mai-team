@@ -362,7 +362,7 @@ impl AgentRuntime {
         });
     }
 
-    pub(super) async fn spawn_task_role_agent(
+    pub(super) async fn create_task_phase_agent(
         self: &Arc<Self>,
         parent_agent_id: AgentId,
         role: AgentRole,

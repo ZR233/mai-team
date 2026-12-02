@@ -219,7 +219,6 @@ impl AgentRuntime {
             mai_config: Arc::clone(&mai_config),
             thread_kernel: thread_kernel::ThreadKernel::default(),
             session_history: session_history::SessionHistory::new(sessions_root),
-            child_report_progress: Mutex::new(HashMap::new()),
             review_discovery_scheduler:
                 projects::review::discovery::ProjectReviewDiscoveryScheduler::new(),
             review_ci_watch_scheduler:
@@ -272,9 +271,6 @@ impl AgentRuntime {
             .start(Arc::clone(&runtime))
             .await;
         runtime.start_enabled_project_review_workers().await;
-        tokio::spawn(crate::runtime_child_reports::run_child_report_loop(
-            Arc::downgrade(&runtime),
-        ));
         Ok(runtime)
     }
 

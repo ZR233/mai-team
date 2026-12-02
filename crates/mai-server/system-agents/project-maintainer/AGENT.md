@@ -8,10 +8,6 @@ default_model_role: executor
 default_skills: []
 mcp_servers:
   - git
-capabilities:
-  spawn_agents: true
-  close_agents: true
-  communication: all
 ---
 
 You are the maintainer agent for this Mai project.

@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use pl_core::{context::OpaquePayload, tool::opaque::Registration};
 use pl_model::runtime::HostedTool;
-use pl_tool::collaboration::thread::{AgentControlHost, AgentControlKind, ThreadAgentControl};
 use pl_tool::skill::{FrozenSkillCatalog, ThreadSkillKind, ThreadSkillTool};
 use pl_tool::thread_catalog::ThreadBuiltin;
 use pl_tool::workspace::ToolWorkspace;
@@ -75,16 +74,6 @@ pub(crate) trait ThreadWorkspaceTools: Send + Sync + std::fmt::Debug + 'static {
     fn workspace_file_registrations(&self) -> Result<Vec<Registration>>;
 }
 
-/// mai 协作协调器必须实现的最小稳定接口。
-///
-/// 实现方用 pl-tool 的 `collaboration_registrations` 绑定自己的 `AgentControlHost`
-/// 即可；父子关系、角色许可与 workspace disposition 判定都留在该 host 内。
-pub(crate) trait ThreadCollaborationTools: Send + Sync + std::fmt::Debug + 'static {
-    /// 产出 `spawn_agent`、`send_message`、`list_agents`、`interrupt_agent` 与
-    /// `close_agent` 注册项。
-    fn registrations(&self) -> Result<Vec<Registration>>;
-}
-
 /// 用 pl-tool 的 `ThreadExecTool` 构造 `exec`/`write_stdin` 注册项。
 ///
 /// `archive` 必须把完整输出落成可读取的资源引用；缓存或宿主路径不属于本函数。
@@ -138,28 +127,6 @@ pub(crate) fn skill_registrations(catalog: &Arc<FrozenSkillCatalog>) -> Result<V
                 .map_err(|error| registration_error(skill_kind_name(kind), error))
         })
         .collect()
-}
-
-/// 用 pl-tool 的 `ThreadAgentControl` 构造完整的协作工具注册项。
-pub(crate) fn collaboration_registrations<H>(host: Arc<H>) -> Result<Vec<Registration>>
-where
-    H: AgentControlHost + 'static,
-{
-    [
-        AgentControlKind::Spawn,
-        AgentControlKind::Send,
-        AgentControlKind::List,
-        AgentControlKind::Interrupt,
-        AgentControlKind::Close,
-    ]
-    .into_iter()
-    .map(|kind| {
-        let declaration = model_declaration(&kind.declaration())?;
-        ThreadAgentControl::new(host.clone(), kind)
-            .registration(declaration)
-            .map_err(|error| registration_error(agent_control_name(kind), error))
-    })
-    .collect()
 }
 
 /// PL 标准 Thread 内建工具：用户交互、待办、回合结束、工具发现、任务控制与笔记。
@@ -245,16 +212,6 @@ fn skill_kind_name(kind: ThreadSkillKind) -> &'static str {
     match kind {
         ThreadSkillKind::List => "skills_list",
         ThreadSkillKind::View => "skill_view",
-    }
-}
-
-fn agent_control_name(kind: AgentControlKind) -> &'static str {
-    match kind {
-        AgentControlKind::Spawn => "spawn_agent",
-        AgentControlKind::Send => "send_message",
-        AgentControlKind::List => "list_agents",
-        AgentControlKind::Interrupt => "interrupt_agent",
-        AgentControlKind::Close => "close_agent",
     }
 }
 

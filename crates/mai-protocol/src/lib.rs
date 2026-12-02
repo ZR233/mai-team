@@ -1117,16 +1117,6 @@ pub enum AgentProfileScope {
     System,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct AgentCapabilities {
-    #[serde(default)]
-    pub spawn_agents: bool,
-    #[serde(default)]
-    pub close_agents: bool,
-    #[serde(default)]
-    pub communication: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentProfile {
     pub id: String,
@@ -1147,8 +1137,6 @@ pub struct AgentProfile {
     pub default_skills: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub capabilities: AgentCapabilities,
     pub hash: String,
 }
 
@@ -1171,8 +1159,6 @@ pub struct AgentProfileSummary {
     pub default_skills: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub capabilities: AgentCapabilities,
     pub hash: String,
 }
 
@@ -1191,7 +1177,6 @@ impl From<&AgentProfile> for AgentProfileSummary {
             default_model_role: profile.default_model_role.clone(),
             default_skills: profile.default_skills.clone(),
             mcp_servers: profile.mcp_servers.clone(),
-            capabilities: profile.capabilities.clone(),
             hash: profile.hash.clone(),
         }
     }

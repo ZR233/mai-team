@@ -104,13 +104,13 @@ impl tasks::TaskLifecycleOps for Arc<AgentRuntime> {
 }
 
 impl tasks::TaskWorkflowOps for Arc<AgentRuntime> {
-    async fn spawn_task_role_agent(
+    async fn create_task_phase_agent(
         &self,
         parent_agent_id: AgentId,
         role: AgentRole,
         name: Option<String>,
     ) -> Result<AgentSummary> {
-        AgentRuntime::spawn_task_role_agent(self, parent_agent_id, role, name).await
+        AgentRuntime::create_task_phase_agent(self, parent_agent_id, role, name).await
     }
 
     async fn start_agent_turn(&self, agent_id: AgentId, message: String) -> Result<TurnId> {

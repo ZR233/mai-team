@@ -8,16 +8,12 @@
 //! `design/16`：先绑定 context preparation、资源、容量、工具与冷存储，再提交扩展和初始 context；
 //! 恢复路径只消费 core 的 typed checkpoint，绝不用旧数据重建新的 checkpoint。
 
-mod agents;
 mod fatal;
 mod instructions;
 mod route;
 mod tools;
 
-pub(crate) use agents::MaiThreadCollaboration;
 pub(crate) use fatal::wait_for_fatal;
 pub(crate) use instructions::{ThreadSeed, thread_seed};
 pub(crate) use route::{ProductRoute, resolve_agent_route};
-pub(crate) use tools::{
-    ThreadToolAssembly, ThreadToolRequest, assemble_thread_tools, child_workspace_assignment,
-};
+pub(crate) use tools::{ThreadToolAssembly, ThreadToolRequest, assemble_thread_tools};
