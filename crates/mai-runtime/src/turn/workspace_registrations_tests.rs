@@ -454,12 +454,73 @@ async fn typed_read_preserves_source_lines_full_content_hash_and_schema_errors()
     );
     assert!(
         tool.execute(
-            json_input(json!({"path":"a","maxLines":501})),
-            context("overflow")
+            json_input(json!({"path":"a","maxLines":0})),
+            context("zero-lines")
         )
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn typed_read_limits_preview_bytes_instead_of_line_count() {
+    let compact = "短行\n".repeat(750);
+    let escaped_line = format!("{}\n", "\\é\" \u{001b}".repeat(8));
+    let large = escaped_line.repeat(750);
+    let files = Arc::new(Files::new());
+    files.0.lock().unwrap().extend([
+        ("compact".into(), compact.clone()),
+        ("large".into(), large.clone()),
+    ]);
+    let tool = read_tool(files, MaiWorkspaceAccess::confined("/workspace".into()));
+    let all = tool
+        .execute(
+            json_input(json!({"path":"compact","maxLines":1000})),
+            context("over-500-lines"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        all.data().unwrap(),
+        &json!({
+            "path":"compact","startLine":1,"endLine":750,"nextStartLine":null,
+            "contentHash":content_hash(compact.as_bytes()),"text":compact,
+        })
+    );
+
+    let first = tool
+        .execute(
+            json_input(json!({"path":"large","maxLines":1000})),
+            context("byte-page-one"),
+        )
+        .await
+        .unwrap();
+    let first = first.data().unwrap();
+    let next = first["nextStartLine"].as_u64().unwrap();
+    let second = tool
+        .execute(
+            json_input(json!({"path":"large","startLine":next,"maxLines":1000})),
+            context("byte-page-two"),
+        )
+        .await
+        .unwrap();
+    let second = second.data().unwrap();
+    let merged = format!(
+        "{}{}",
+        first["text"].as_str().unwrap(),
+        second["text"].as_str().unwrap()
+    );
+    assert_eq!(merged, large);
+    assert_eq!(
+        (
+            first["endLine"].as_u64().unwrap() + 1,
+            &first["contentHash"],
+            &second["nextStartLine"],
+        ),
+        (next, &second["contentHash"], &Value::Null)
+    );
+    assert!(first.to_string().len() <= 64 * 1024);
+    assert!(second.to_string().len() <= 64 * 1024);
 }
 
 #[tokio::test]

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
+const MODEL_PREVIEW_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReadFileInput {
@@ -22,7 +24,7 @@ pub(crate) struct ReadFileInput {
     pub cwd: Option<String>,
     #[schemars(range(min = 1))]
     pub start_line: Option<usize>,
-    #[schemars(range(min = 1, max = 500))]
+    #[schemars(range(min = 1))]
     pub max_lines: Option<usize>,
 }
 
@@ -43,8 +45,8 @@ pub(super) async fn read_file<B: WorkspaceFileReader>(
 ) -> Result<ReadFileOutput, ToolError> {
     let start_line = input.start_line.unwrap_or(1);
     let max_lines = input.max_lines.unwrap_or(200);
-    if start_line == 0 || !(1..=500).contains(&max_lines) {
-        return Err(invalid("startLine 从 1 开始，maxLines 必须为 1..=500"));
+    if start_line == 0 || max_lines == 0 {
+        return Err(invalid("startLine 和 maxLines 必须为正整数"));
     }
     let stat = backend
         .stat_optional(StatRequest {
@@ -96,22 +98,50 @@ pub(super) async fn read_file<B: WorkspaceFileReader>(
         .await
         .map_err(ToolError::new)?;
     let start = line_start_byte_offset(&content, start_line).map_err(invalid)?;
-    let end = line_end_byte_offset(&content, start, Some(max_lines));
-    let text = content[start..end].to_owned();
-    let lines = logical_line_count(&text);
-    let end_line = if lines == 0 {
+    let requested_end = line_end_byte_offset(&content, start, Some(max_lines));
+    let mut page = ReadFileOutput {
+        path: input.path,
+        start_line,
+        end_line: usize::MAX,
+        next_start_line: Some(usize::MAX),
+        content_hash: content_hash(content.as_bytes()),
+        text: String::new(),
+    };
+    // 模型通过 JSON 预览读取。为响应元数据保留空间，页边界停在可以完整返回的最后一行。
+    let metadata_bytes = serde_json::to_vec(&page).map_err(ToolError::new)?.len();
+    let mut remaining_bytes = MODEL_PREVIEW_BYTES.saturating_sub(metadata_bytes);
+    let mut last_complete_line = start;
+    let mut end = requested_end;
+    for (offset, ch) in content[start..requested_end].char_indices() {
+        let json_bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => 2,
+            ch if ch <= '\u{001f}' => 6,
+            ch => ch.len_utf8(),
+        };
+        if json_bytes > remaining_bytes {
+            if last_complete_line == start {
+                return Err(invalid(
+                    "单行超过 read_file 的返回大小，请用 exec_command 读取所需片段",
+                ));
+            }
+            end = last_complete_line;
+            break;
+        }
+        remaining_bytes -= json_bytes;
+        if ch == '\n' {
+            last_complete_line = start + offset + 1;
+        }
+    }
+    let text = &content[start..end];
+    let lines = logical_line_count(text);
+    page.end_line = if lines == 0 {
         start_line.saturating_sub(1)
     } else {
         start_line.saturating_add(lines - 1)
     };
-    Ok(ReadFileOutput {
-        path: input.path,
-        start_line,
-        end_line,
-        next_start_line: (end < content.len()).then_some(end_line.saturating_add(1)),
-        content_hash: content_hash(content.as_bytes()),
-        text,
-    })
+    page.next_start_line = (end < content.len()).then_some(page.end_line.saturating_add(1));
+    page.text = text.to_owned();
+    Ok(page)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -230,7 +260,7 @@ pub(super) async fn list_files<B: WorkspaceFileReader>(
 
 pub(super) fn output(value: impl Serialize) -> Result<ToolOutput, ToolError> {
     let data = serde_json::to_value(value).map_err(ToolError::new)?;
-    let text = pl_output::bounded_text(&data.to_string(), 64 * 1024, 0).text;
+    let text = pl_output::bounded_text(&data.to_string(), MODEL_PREVIEW_BYTES, 0).text;
     Ok(ToolOutput::from_data(
         data,
         vec![any_agent::context::ContextContent::Text {
