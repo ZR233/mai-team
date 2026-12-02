@@ -11,7 +11,7 @@ pub(crate) const SETTING_SCHEMA_VERSION: &str = "toasty_schema_version";
 // 版本 34 起 `agents` 增加 `review_run_id`：Review Thread 的产品身份必须随 Agent 持久化，
 // 加载时只读取该列，不回退为普通项目 Agent。版本 35 起增加 `profile_id` 和
 // `workspace_json`：创建时冻结的 Profile 与 workspace assignment 都是产品事实，不随当前
-// 配置或 memory 重建；workspace 使用严格 JSON 读写，不做静默回退。
+// 配置或 memory 重建。工作区使用 Mai 的冻结收据 JSON 形状，延续版本 35 已保存的字段。
 // 版本 36 记录产品 Agent 删除时间，供 PL 会话历史到期清理；不复制 PL 内容。
 // 版本 37 用完整 JSON 保存 Review Run 的 PL 用量投影，避免旧计数字段丢失成本与时间。
 pub(crate) const SCHEMA_VERSION: &str = "38";

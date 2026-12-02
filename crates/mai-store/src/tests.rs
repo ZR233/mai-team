@@ -1,17 +1,14 @@
 use super::*;
 use crate::schema::SETTING_SCHEMA_VERSION;
 use mai_protocol::{
-    AgentResourceSnapshot, AgentResourceState, AgentRole, McpServerScope, McpServerTransport,
-    ProjectCloneStatus, ProjectReviewDecision, ProjectReviewEnvironmentWarning,
-    ProjectReviewFailure, ProjectReviewFailureCategory, ProjectReviewJobSource,
-    ProjectReviewJobStatus, ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus,
-    ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ProjectStatus,
-    ThreadContextDisposition, ThreadItem, ThreadItemState, ThreadTextChannel, ThreadTurnHistory,
-    Turn, TurnState,
-};
-use pl_protocol::{
-    AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode, CompletedTurnState,
-    ThreadContentLifecycle, ThreadTextItem, TurnCompletion,
+    AgentResourceSnapshot, AgentResourceState, AgentRole, AgentWorkspaceAssignmentSnapshot,
+    AgentWorkspaceMode, CompletedTurnState, McpServerScope, McpServerTransport, ProjectCloneStatus,
+    ProjectReviewDecision, ProjectReviewEnvironmentWarning, ProjectReviewFailure,
+    ProjectReviewFailureCategory, ProjectReviewJobSource, ProjectReviewJobStatus,
+    ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus,
+    ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ProjectStatus, RetryDisposition,
+    ThreadContentLifecycle, ThreadContextDisposition, ThreadItem, ThreadItemState,
+    ThreadTextChannel, ThreadTextItem, ThreadTurnHistory, Turn, TurnCompletion, TurnState,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -731,6 +728,51 @@ async fn plain_parent_saves_preserve_reference_receipts() {
         persisted_agent(&restored, agent.id).summary.container_id,
         "container_id 投影仍然由 binding 拥有"
     );
+}
+
+#[tokio::test]
+async fn agent_workspace_loading_preserves_legacy_receipts() {
+    // 由 8fd235ac 的工作区序列化器使用合成数据生成。
+    let workspaces: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../tests/fixtures/legacy-workspaces.json"))
+            .expect("读取旧工作区样本");
+    let (_dir, store) = store().await;
+    let connection = rusqlite::Connection::open(store.path()).expect("打开 SQLite");
+    let mut agent_ids = Vec::new();
+
+    for workspace in &workspaces {
+        let agent_id = Uuid::new_v4();
+        store
+            .insert_agent(&test_agent_summary(agent_id, None, Utc::now()), None)
+            .await
+            .expect("创建 Agent 行");
+        connection
+            .execute(
+                "UPDATE agents SET workspace_json = ?1 WHERE id = ?2",
+                rusqlite::params![workspace.to_string(), agent_id.to_string()],
+            )
+            .expect("保存旧工作区 JSON");
+        agent_ids.push(agent_id);
+    }
+
+    let snapshot = store.load_runtime_snapshot(0).await.expect("读取快照");
+    for (agent_id, expected) in agent_ids.into_iter().zip(workspaces) {
+        let summary = &persisted_agent(&snapshot, agent_id).summary;
+        assert_eq!(json!(summary.workspace), expected);
+
+        store.save_agent(summary, None).await.expect("更新 Agent");
+        let workspace_json: String = connection
+            .query_row(
+                "SELECT workspace_json FROM agents WHERE id = ?1",
+                [agent_id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("读取保存后的工作区 JSON");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&workspace_json).expect("解析工作区 JSON"),
+            expected,
+        );
+    }
 }
 
 #[tokio::test]
@@ -2109,7 +2151,7 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
         code: None,
         http_status: Some(401),
         message: "provider credentials were rejected".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     failed.finished_at = Some(Utc::now());
     let failed_id = failed.id;
@@ -3369,7 +3411,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
         code: Some("missing_submission_receipt".to_string()),
         http_status: None,
         message: "reviewer reported submission without a receipt".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     job.submission_intent = Some(ProjectReviewSubmissionIntent {
         job_id: job.id,
@@ -3438,7 +3480,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
         code: None,
         http_status: None,
         message: "reconciliation deadline elapsed".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     claimed.lease_owner = None;
     claimed.lease_expires_at = None;

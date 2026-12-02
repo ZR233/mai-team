@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 mod agent_state;
 mod references;
+mod runtime;
 pub use references::{
     ALIAS_PATTERN, AgentReferenceApplication, AppliedReference, AppliedReferenceSnapshot,
     ApplyProjectReferencesRequest, DEFAULT_MAX_BINDINGS_PER_PROJECT,
@@ -23,23 +24,14 @@ pub use references::{
 };
 
 pub use agent_state::{AgentResourceSnapshot, AgentResourceState};
-pub use pl_protocol::InferenceBillingRecord;
 pub use pl_protocol::{
-    ChatWindowChange, ChatWindowDirection, ChatWindowFocus, ChatWindowItem, ChatWindowLifecycle,
-    ChatWindowPriority, ChatWindowQuery, ChatWindowSnapshot, ChatWindowUpdate,
-    CredentialDescriptorDto, ErrorSeverity, McpAvailabilityDescriptor, McpHealthSnapshot,
-    McpServerDescriptor, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
+    CredentialDescriptorDto, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
     ModelPricingDto, ModelReasoningDescriptor, PROVIDER_CATALOG_SCHEMA_VERSION,
     ProviderCatalogSnapshot, ProviderConnectionModeDescriptor, ProviderPresetDescriptor,
-    ProviderServiceCapabilitiesDescriptor, RuntimeUsageSnapshot, THREAD_SCHEMA_VERSION, Thread,
-    ThreadAttachment, ThreadContentField, ThreadContextDisposition, ThreadFieldChange,
-    ThreadFieldUpdate, ThreadItem, ThreadItemKind, ThreadItemState, ThreadModeId,
-    ThreadNotification, ThreadNotificationEnvelope, ThreadRuntimeSnapshot, ThreadRuntimeUsage,
-    ThreadSnapshot, ThreadStatus, ThreadSubscriptionRequest, ThreadSubscriptionUpdate,
-    ThreadTextChannel, ThreadToolItem, ThreadToolOutput, ThreadToolState, ThreadTurnHistory,
-    ThreadTurnPage, TokenUsageSnapshot, Turn, TurnBillingRecord, TurnPhase, TurnState,
-    WebSearchProviderCapabilitiesDescriptor, WebSearchResolutionDescriptor,
+    ProviderServiceCapabilitiesDescriptor, WebSearchProviderCapabilitiesDescriptor,
+    WebSearchResolutionDescriptor,
 };
+pub use runtime::*;
 
 pub type AgentId = Uuid;
 pub type EnvironmentId = Uuid;
@@ -286,7 +278,7 @@ pub struct ProjectReviewFailure {
     #[serde(default)]
     pub http_status: Option<u16>,
     pub message: String,
-    pub retry: pl_protocol::RetryDisposition,
+    pub retry: RetryDisposition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,19 +290,16 @@ pub struct ProjectReviewEnvironmentWarning {
     pub observed_at: DateTime<Utc>,
 }
 
-impl From<pl_protocol::TurnFailure> for ProjectReviewFailure {
-    fn from(failure: pl_protocol::TurnFailure) -> Self {
+impl From<TurnFailure> for ProjectReviewFailure {
+    fn from(failure: TurnFailure) -> Self {
         let category = match failure.category {
-            pl_protocol::TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
-            pl_protocol::TurnFailureCategory::ProviderCapacity => {
-                ProjectReviewFailureCategory::ProviderCapacity
+            TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
+            TurnFailureCategory::ProviderCapacity => ProjectReviewFailureCategory::ProviderCapacity,
+            TurnFailureCategory::Tool | TurnFailureCategory::Internal => {
+                ProjectReviewFailureCategory::Internal
             }
-            pl_protocol::TurnFailureCategory::Tool => ProjectReviewFailureCategory::Internal,
-            pl_protocol::TurnFailureCategory::Validation => {
-                ProjectReviewFailureCategory::Validation
-            }
-            pl_protocol::TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
-            pl_protocol::TurnFailureCategory::Internal => ProjectReviewFailureCategory::Internal,
+            TurnFailureCategory::Validation => ProjectReviewFailureCategory::Validation,
+            TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
         };
         Self {
             category,
@@ -411,12 +400,12 @@ pub struct AgentSummary {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub role: Option<AgentRole>,
-    /// 创建时冻结的 PL Agent Profile 标识；没有 Profile 的 Agent 为 `None`。
+    /// 创建时冻结的 Agent Profile 标识。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
-    /// 创建时冻结的 PL workspace assignment；资源尚未发布 receipt 时为 `None`。
+    /// 创建时冻结的 Agent 工作区分配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<pl_protocol::AgentWorkspaceAssignmentSnapshot>,
+    pub workspace: Option<AgentWorkspaceAssignmentSnapshot>,
     /// 该 Agent 作为 Project Review Thread 归属的 Review Run。
     ///
     /// 这是内部产品事实：只有 `ContainerSource::ProjectReviewWorkspace` 携带的 run id 会在创建时写入，
@@ -425,10 +414,10 @@ pub struct AgentSummary {
     pub review_run_id: Option<Uuid>,
     pub name: String,
     pub resource: AgentResourceSnapshot,
-    /// PL 的 canonical Thread 快照；资源创建或销毁窗口中可以暂时不存在。
+    /// 当前会话的执行投影，资源创建或销毁期间可缺失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<ThreadSnapshot>,
-    /// 由 PL typed effect 历史投影出的最近一条终态 Turn。
+    /// 历史中最近一条终态轮次。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn: Option<Turn>,
     pub container_id: Option<String>,
@@ -447,7 +436,7 @@ pub struct AgentSummary {
 }
 
 impl AgentSummary {
-    /// 只有产品资源就绪且 PL actor 完全空闲时才允许修改执行配置。
+    /// 产品资源就绪、会话空闲且没有挂起的交互时可修改执行配置。
     pub fn can_reconfigure(&self) -> bool {
         self.resource.state == AgentResourceState::Ready
             && self.runtime.as_ref().is_some_and(|snapshot| {
@@ -455,7 +444,7 @@ impl AgentSummary {
             })
     }
 
-    /// 返回当前由 PL runtime 管理的活动 Turn。
+    /// 返回当前活动轮次的 ID。
     pub fn active_turn(&self) -> Option<TurnId> {
         self.runtime
             .as_ref()?
@@ -816,10 +805,9 @@ pub struct ProjectReviewRunDetail {
     pub history: Option<ThreadTurnHistory>,
 }
 
-/// 一次 review Thread attempt 的 PL 计费与缓存诊断事实。
+/// 一次 Review 推理尝试的计费与缓存诊断。
 ///
-/// `effect_sequence` 和 `status` 让调用方可以稳定续读分页，并区分同一 Turn 的重试、拒绝
-/// 和失败调用；计费字段由 `pl-model` receipt 解码，不从 Mai 的持久化表重建。
+/// `effect_sequence` 提供分页水位，`status` 区分同一轮次的不同推理尝试结局。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewInferenceBilling {
@@ -2379,7 +2367,7 @@ mod tests {
                 code: Some("server_is_overloaded".to_string()),
                 http_status: Some(503),
                 message: "provider overloaded".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: RetryDisposition::Retryable {
                     retry_after_ms: Some(30_000),
                 },
             }),

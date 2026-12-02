@@ -27,9 +27,9 @@ pub(crate) struct AgentRecordRow {
     pub(crate) task_id: Option<String>,
     pub(crate) project_id: Option<String>,
     pub(crate) role: Option<String>,
-    /// 创建时冻结的 PL Agent Profile 标识；没有 Profile 的 Agent 为 NULL。
+    /// 创建时冻结的 Agent Profile 标识，未分配时为 NULL。
     pub(crate) profile_id: Option<String>,
-    /// 创建时冻结的 PL workspace assignment JSON；没有 receipt 的 Agent 为 NULL。
+    /// 创建时冻结的工作区收据 JSON，未分配时为 NULL。
     pub(crate) workspace_json: Option<String>,
     /// Review Thread 归属的 Review Run；普通项目 Agent 为 NULL，不存在回退值。
     pub(crate) review_run_id: Option<String>,
@@ -377,7 +377,7 @@ impl AgentRecordRow {
             workspace: self
                 .workspace_json
                 .as_deref()
-                .map(serde_json::from_str::<pl_protocol::AgentWorkspaceAssignmentSnapshot>)
+                .map(serde_json::from_str::<mai_protocol::AgentWorkspaceAssignmentSnapshot>)
                 .transpose()?,
             review_run_id: self.review_run_id.as_deref().map(parse_uuid).transpose()?,
             name: self.name,
