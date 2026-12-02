@@ -1,17 +1,16 @@
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
-use mai_protocol::{AgentId, AgentRole, AgentSummary, ToolOutputArtifactInfo};
-use pl_core::{
-    context::{ContextContent, OpaquePayload},
+use any_agent::{
+    TypedTool,
+    binding::{ToolCallPolicy, prepare_native_tool, prepare_registration},
+    context::ContextContent,
     tool::{
         ToolOutput,
-        opaque::{CallContext, Registration, Tool, ToolError},
+        opaque::{CallContext, Registration, RuntimeTool, ToolError},
     },
 };
-use pl_model::runtime::thread_tool_declaration;
-use pl_protocol::ToolSpec;
-use schemars::JsonSchema;
-use serde::{Serialize, de::DeserializeOwned};
+use mai_protocol::{AgentId, AgentRole, AgentSummary, ToolOutputArtifactInfo};
+use serde::Serialize;
 use serde_json::json;
 
 use crate::state::AgentRecord;
@@ -19,7 +18,7 @@ use crate::turn::product_tool_schemas::definitions::{
     GITHUB_API_REQUEST_DESCRIPTION, QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION,
     QueueProjectReviewPrsInput, READ_TOOL_ARTIFACT_DESCRIPTION, ReadToolArtifactInput,
     SAVE_ARTIFACT_DESCRIPTION, SAVE_TASK_PLAN_DESCRIPTION, SUBMIT_REVIEW_RESULT_DESCRIPTION,
-    SaveArtifactInput, SaveTaskPlanInput, SubmitReviewResultInput, input_schema,
+    SaveArtifactInput, SaveTaskPlanInput, SubmitReviewResultInput,
 };
 use crate::turn::product_tool_schemas::{
     TOOL_GITHUB_API_REQUEST, TOOL_QUEUE_PROJECT_REVIEW_PRS, TOOL_READ_TOOL_ARTIFACT,
@@ -33,10 +32,10 @@ pub(crate) use crate::turn::product_tool_schemas::definitions::{
 
 pub(crate) use super::github_output::{GithubApiExecution, GithubOutputKind};
 
-/// 将 mai-team 产品动作注册到 pl-core Thread 的本地工具注册表。
+/// 将 mai-team 产品动作注册到 any-agent 的工具目录。
 ///
 /// 该注册器只承载 GitHub、review queue、artifact 和 task plan 等产品语义；
-/// 工具生命周期、trace、tool result history 和模型回合调度仍由 pl-core 统一处理。
+/// 工具生命周期、trace、tool result history 和模型回合调度由 SDK 统一处理。
 #[derive(Clone)]
 pub(crate) struct MaiProductTools {
     runtime: Arc<AgentRuntime>,
@@ -77,71 +76,13 @@ impl MaiProductTools {
 
     fn registration(&self, name: &str) -> crate::Result<Registration> {
         match name {
-            TOOL_SAVE_TASK_PLAN => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_SAVE_TASK_PLAN,
-                    SAVE_TASK_PLAN_DESCRIPTION,
-                    move |input: SaveTaskPlanInput, _| {
-                        let executor = executor.clone();
-                        async move { executor.save_task_plan(input).await }
-                    },
-                )
-            }
-            TOOL_SUBMIT_REVIEW_RESULT => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_SUBMIT_REVIEW_RESULT,
-                    SUBMIT_REVIEW_RESULT_DESCRIPTION,
-                    move |input: SubmitReviewResultInput, _| {
-                        let executor = executor.clone();
-                        async move { executor.submit_review_result(input).await }
-                    },
-                )
-            }
-            TOOL_SAVE_ARTIFACT => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_SAVE_ARTIFACT,
-                    SAVE_ARTIFACT_DESCRIPTION,
-                    move |input: SaveArtifactInput, _| {
-                        let executor = executor.clone();
-                        async move { executor.save_artifact(input).await }
-                    },
-                )
-            }
-            TOOL_READ_TOOL_ARTIFACT => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_READ_TOOL_ARTIFACT,
-                    READ_TOOL_ARTIFACT_DESCRIPTION,
-                    move |input: ReadToolArtifactInput, _| {
-                        let executor = executor.clone();
-                        async move { executor.read_tool_artifact(input).await }
-                    },
-                )
-            }
-            TOOL_GITHUB_API_REQUEST => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_GITHUB_API_REQUEST,
-                    GITHUB_API_REQUEST_DESCRIPTION,
-                    move |input: GithubApiRequest, context| {
-                        let executor = executor.clone();
-                        async move { executor.github_api_request(input, context).await }
-                    },
-                )
-            }
+            TOOL_SAVE_TASK_PLAN => register_product(SaveTaskPlanTool(self.clone())),
+            TOOL_SUBMIT_REVIEW_RESULT => register_product(SubmitReviewResultTool(self.clone())),
+            TOOL_SAVE_ARTIFACT => register_product(SaveArtifactTool(self.clone())),
+            TOOL_READ_TOOL_ARTIFACT => register_product(ReadToolArtifactTool(self.clone())),
+            TOOL_GITHUB_API_REQUEST => register_product(GithubApiTool(self.clone())),
             TOOL_QUEUE_PROJECT_REVIEW_PRS => {
-                let executor = self.clone();
-                product_registration(
-                    TOOL_QUEUE_PROJECT_REVIEW_PRS,
-                    QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION,
-                    move |input: QueueProjectReviewPrsInput, _| {
-                        let executor = executor.clone();
-                        async move { executor.queue_project_review_prs(input).await }
-                    },
-                )
+                register_product(QueueProjectReviewsTool(self.clone()))
             }
             unknown => Err(RuntimeError::InvalidInput(format!(
                 "tool `{unknown}` is not a mai-team product tool"
@@ -227,14 +168,11 @@ impl MaiProductTools {
             output: execution.model_output,
             output_artifacts,
         };
-        let encoded = serde_json::to_string(&payload).map_err(|error| {
+        let data = serde_json::to_value(payload).map_err(|error| {
             RuntimeError::InvalidInput(format!("failed to encode GitHub output: {error}"))
         })?;
-        let payload = OpaquePayload::new("mai.github-api-result", 1, encoded).map_err(|error| {
-            RuntimeError::InvalidInput(format!("failed to freeze GitHub output: {error}"))
-        })?;
-        Ok(ToolOutput::new(
-            payload,
+        Ok(ToolOutput::from_data(
+            data,
             vec![ContextContent::Text {
                 text: Arc::from(model_context),
             }],
@@ -306,93 +244,143 @@ struct GithubApiToolPayload {
     output_artifacts: Vec<ToolOutputArtifactInfo>,
 }
 
-/// 产品 JSON 函数工具的本地执行适配器。
-///
-/// 输入 contract 由产品 schema 模块生成；这里只做编码边界校验和反序列化。
-struct ProductJsonTool<Input, Invoke> {
-    tool_id: &'static str,
-    invoke: Invoke,
-    input: PhantomData<fn() -> Input>,
+// 每个作者绑定一组静态声明和输入类型，JSON 解码与声明校验交给 SDK 类型化边界。
+macro_rules! product_author {
+    ($author:ident, $name:ident, $description:ident, $args:ty, $method:ident) => {
+        struct $author(MaiProductTools);
+
+        impl TypedTool for $author {
+            const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = $description;
+            type Args = $args;
+            type Context = CallContext;
+            type Output = ToolOutput;
+            type Error = ToolError;
+
+            async fn execute(
+                &self,
+                input: Self::Args,
+                context: CallContext,
+            ) -> Result<ToolOutput, ToolError> {
+                if context.cancellation.is_cancelled() {
+                    return Err(ToolError::new(RuntimeError::TurnCancelled));
+                }
+                self.0.$method(input).await.map_err(ToolError::new)
+            }
+        }
+    };
 }
 
-impl<Input, Invoke> fmt::Debug for ProductJsonTool<Input, Invoke> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProductJsonTool")
-            .field("tool_id", &self.tool_id)
-            .finish_non_exhaustive()
-    }
-}
+product_author!(
+    SaveTaskPlanTool,
+    TOOL_SAVE_TASK_PLAN,
+    SAVE_TASK_PLAN_DESCRIPTION,
+    SaveTaskPlanInput,
+    save_task_plan
+);
+product_author!(
+    SubmitReviewResultTool,
+    TOOL_SUBMIT_REVIEW_RESULT,
+    SUBMIT_REVIEW_RESULT_DESCRIPTION,
+    SubmitReviewResultInput,
+    submit_review_result
+);
+product_author!(
+    SaveArtifactTool,
+    TOOL_SAVE_ARTIFACT,
+    SAVE_ARTIFACT_DESCRIPTION,
+    SaveArtifactInput,
+    save_artifact
+);
+product_author!(
+    ReadToolArtifactTool,
+    TOOL_READ_TOOL_ARTIFACT,
+    READ_TOOL_ARTIFACT_DESCRIPTION,
+    ReadToolArtifactInput,
+    read_tool_artifact
+);
+product_author!(
+    QueueProjectReviewsTool,
+    TOOL_QUEUE_PROJECT_REVIEW_PRS,
+    QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION,
+    QueueProjectReviewPrsInput,
+    queue_project_review_prs
+);
 
-impl<Input, Invoke, OutputFuture> Tool for ProductJsonTool<Input, Invoke>
-where
-    Input: DeserializeOwned + Send + 'static,
-    Invoke: Fn(Input, CallContext) -> OutputFuture + Send + Sync + 'static,
-    OutputFuture: Future<Output = crate::Result<ToolOutput>> + Send,
-{
+struct GithubApiTool(MaiProductTools);
+
+impl TypedTool for GithubApiTool {
+    const NAME: &'static str = TOOL_GITHUB_API_REQUEST;
+    const DESCRIPTION: &'static str = GITHUB_API_REQUEST_DESCRIPTION;
+    type Args = GithubApiRequest;
+    type Context = CallContext;
+    type Output = ToolOutput;
+    type Error = ToolError;
+
     async fn execute(
         &self,
-        input: OpaquePayload,
+        input: Self::Args,
         context: CallContext,
     ) -> Result<ToolOutput, ToolError> {
-        if input.format() != "application/json" || input.version() != 1 {
-            return Err(ToolError::new(RuntimeError::InvalidInput(format!(
-                "tool `{}` expected application/json v1 arguments",
-                self.tool_id
-            ))));
-        }
         if context.cancellation.is_cancelled() {
             return Err(ToolError::new(RuntimeError::TurnCancelled));
         }
-        let input = serde_json::from_str(input.content())
-            .map_err(|error| ToolError::new(RuntimeError::InvalidInput(error.to_string())))?;
-        (self.invoke)(input, context).await.map_err(ToolError::new)
+        self.0
+            .github_api_request(input, context)
+            .await
+            .map_err(ToolError::new)
     }
 }
 
-fn product_registration<Input, Invoke, OutputFuture>(
-    name: &'static str,
-    description: &'static str,
-    invoke: Invoke,
-) -> crate::Result<Registration>
+fn register_product<T>(author: T) -> crate::Result<Registration>
 where
-    Input: DeserializeOwned + JsonSchema + Send + 'static,
-    Invoke: Fn(Input, CallContext) -> OutputFuture + Send + Sync + 'static,
-    OutputFuture: Future<Output = crate::Result<ToolOutput>> + Send,
+    T: TypedTool<Context = CallContext, Output = ToolOutput, Error = ToolError>,
 {
-    let spec = ToolSpec::function(name, description, input_schema::<Input>());
-    let declaration = thread_tool_declaration(&spec).map_err(|error| {
-        RuntimeError::InvalidInput(format!(
-            "failed to encode product tool `{name}` declaration: {error}"
-        ))
+    let adapter = prepare_native_tool::<T>().map_err(|error| {
+        RuntimeError::InvalidInput(format!("invalid product tool `{}`: {error}", T::NAME))
     })?;
-    Registration::new(
-        name.to_string(),
-        declaration,
-        ProductJsonTool {
-            tool_id: name,
-            invoke,
-            input: PhantomData,
-        },
-    )
-    .map_err(|error| {
-        RuntimeError::InvalidInput(format!("failed to register product tool `{name}`: {error}"))
-    })
+    let prepared = prepare_registration(T::NAME, adapter.definition(), ToolCallPolicy::DirectOnly)
+        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+    Ok(prepared.attach(RuntimeTool::new(adapter.attach(author))))
 }
 
 fn json_tool_output(value: impl Serialize) -> crate::Result<ToolOutput> {
-    let encoded = serde_json::to_string(&value).map_err(|error| {
-        RuntimeError::InvalidInput(format!("failed to encode tool output: {error}"))
-    })?;
-    let payload =
-        OpaquePayload::new("mai.product.tool-output", 1, encoded.clone()).map_err(|error| {
-            RuntimeError::InvalidInput(format!("failed to freeze tool output: {error}"))
-        })?;
-    Ok(ToolOutput::new(
-        payload,
-        vec![ContextContent::Text {
-            text: Arc::from(encoded),
-        }],
-    ))
+    serde_json::to_value(value)
+        .map(ToolOutput::json)
+        .map_err(|error| {
+            RuntimeError::InvalidInput(format!("failed to encode tool output: {error}"))
+        })
+}
+
+/// 测试直接读取实际 typed 作者的声明，避免另外维护一份 schema。
+#[cfg(test)]
+pub(crate) fn definitions() -> Vec<any_agent::ToolDefinition> {
+    vec![
+        prepare_native_tool::<SaveTaskPlanTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+        prepare_native_tool::<SubmitReviewResultTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+        prepare_native_tool::<SaveArtifactTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+        prepare_native_tool::<ReadToolArtifactTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+        prepare_native_tool::<GithubApiTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+        prepare_native_tool::<QueueProjectReviewsTool>()
+            .unwrap()
+            .definition()
+            .clone(),
+    ]
 }
 
 fn product_tool_is_installed(name: &str, summary: &AgentSummary) -> bool {

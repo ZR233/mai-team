@@ -1,15 +1,5 @@
-#[cfg(test)]
-use pl_protocol::ToolSpec;
 use schemars::JsonSchema;
 use serde::Deserialize;
-
-#[cfg(test)]
-use super::{
-    super::names::{
-        TOOL_READ_TOOL_ARTIFACT, TOOL_SAVE_ARTIFACT, TOOL_SAVE_TASK_PLAN, TOOL_SUBMIT_REVIEW_RESULT,
-    },
-    input_schema,
-};
 
 pub(crate) const SAVE_TASK_PLAN_DESCRIPTION: &str = "Save or update the task plan. Each call replaces the previous plan and increments the version. \
      Plans must be decision-complete: the Executor should not need to make design decisions. \
@@ -77,25 +67,4 @@ pub(crate) struct ReadToolArtifactInput {
 pub(crate) enum ToolArtifactRange {
     Lines,
     Bytes,
-}
-
-#[cfg(test)]
-pub(crate) fn definitions() -> Vec<ToolSpec> {
-    vec![
-        schema::<SaveTaskPlanInput>(TOOL_SAVE_TASK_PLAN, SAVE_TASK_PLAN_DESCRIPTION),
-        schema::<SubmitReviewResultInput>(
-            TOOL_SUBMIT_REVIEW_RESULT,
-            SUBMIT_REVIEW_RESULT_DESCRIPTION,
-        ),
-        schema::<SaveArtifactInput>(TOOL_SAVE_ARTIFACT, SAVE_ARTIFACT_DESCRIPTION),
-        schema::<ReadToolArtifactInput>(TOOL_READ_TOOL_ARTIFACT, READ_TOOL_ARTIFACT_DESCRIPTION),
-    ]
-}
-
-#[cfg(test)]
-fn schema<Input>(name: &str, description: &str) -> ToolSpec
-where
-    Input: JsonSchema,
-{
-    ToolSpec::function(name, description, input_schema::<Input>())
 }
