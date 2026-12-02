@@ -46,10 +46,11 @@ Queued -> Preparing -> Running -> SubmissionPending -> Reconciling -> Succeeded
 `check_run`、`check_suite`、`workflow_run` 的 `completed` 会唤醒对应 PR。`push`
 不创建 Review Job，仍只同步默认分支与项目缓存。
 
-server 启动后每分钟复核到期的 CI watch；独立 discovery 每 10 分钟执行一次全量兜底扫描。
-CI 仍运行时 CAS 延期；变为合格时走同一个 PR 单活入队事务并删除 watch；PR 已
-关闭、变为 draft 或当前 head 已审查时删除 watch。GitHub 读取失败保留 watch
-等待重试。这样 completed webhook 偶发丢失或 server 重启都不会丢失待审查意图。
+server 启动后每分钟最多复核 10 条到期的 CI watch，按项目交错并优先检查较久未查的记录。
+独立 discovery 每 10 分钟执行一次全量兜底扫描。已关闭或转为 draft 的 PR 只读取详情。
+check-run 已确认 CI 在运行时省略旧式状态、Review 历史和提交时间请求。
+CI 仍运行时通过 head CAS 延期。同 head 的重复信号保留原检查时间，GitHub 限流时保存服务端的
+等待时间。变为合格时通过同一个 PR 单活事务入队并删除 watch，当前 head 已审查时也删除 watch。
 
 ## Discovery 契约
 
