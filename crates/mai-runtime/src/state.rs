@@ -113,3 +113,11 @@ pub(crate) struct AgentRecord {
     pub(crate) skill_catalog: RwLock<Option<Arc<crate::skills::FrozenSkillCatalog>>>,
     pub(crate) system_prompt: Option<String>,
 }
+
+impl AgentRecord {
+    pub(crate) fn is_registered(&self) -> bool {
+        !self
+            .registration_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}

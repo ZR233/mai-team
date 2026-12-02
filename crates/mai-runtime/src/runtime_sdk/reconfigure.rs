@@ -134,11 +134,13 @@ impl AgentRuntime {
             return Err(error);
         }
         *agent.summary.write().await = updated.clone();
-        self.events
-            .publish(MaiProductEventKind::AgentUpdated {
-                agent: updated.clone(),
-            })
-            .await;
+        if agent.is_registered() {
+            self.events
+                .publish(MaiProductEventKind::AgentUpdated {
+                    agent: updated.clone(),
+                })
+                .await;
+        }
         Ok(updated)
     }
 

@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+#[cfg(all(test, unix))]
+mod registration_tests;
+
 impl AgentRuntime {
     pub async fn create_agent(
         self: &Arc<Self>,
@@ -297,8 +300,23 @@ impl AgentRuntime {
         })
     }
 
+    /// 生命周期和清理使用的完整 Agent 列表，包含注册中的记录。
     pub async fn list_agents(&self) -> Vec<AgentSummary> {
         let agents = self.state.agents.read().await.values().cloned().collect();
+        agents::list_agents(agents).await
+    }
+
+    /// 对外列出已完成 canonical Thread 注册的 Agent。
+    pub async fn list_registered_agents(&self) -> Vec<AgentSummary> {
+        let agents = self
+            .state
+            .agents
+            .read()
+            .await
+            .values()
+            .filter(|agent| agent.is_registered())
+            .cloned()
+            .collect();
         agents::list_agents(agents).await
     }
 

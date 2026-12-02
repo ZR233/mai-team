@@ -1,6 +1,6 @@
 //! Mai 产品资源与 SDK Agent 的启动接线。
 
-use std::{num::NonZeroU64, sync::atomic::Ordering};
+use std::num::NonZeroU64;
 
 use any_agent::{
     Agent, AgentBuildError, CompactionOptions, ModelStepLimit, ModelTarget,
@@ -20,7 +20,7 @@ impl AgentRuntime {
             return Ok(resident);
         }
         let product = self.agent(id).await?;
-        if product.registration_pending.load(Ordering::Acquire) {
+        if !product.is_registered() {
             return Err(RuntimeError::ThreadNotFound(id.to_string()));
         }
         let runtime = self

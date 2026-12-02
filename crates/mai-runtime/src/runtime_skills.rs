@@ -13,10 +13,12 @@ impl AgentRuntime {
             summary.updated_at = now();
         }
         self.persist_agent(agent).await?;
-        let summary = agent.summary.read().await.clone();
-        self.events
-            .publish(MaiProductEventKind::AgentUpdated { agent: summary })
-            .await;
+        if agent.is_registered() {
+            let summary = agent.summary.read().await.clone();
+            self.events
+                .publish(MaiProductEventKind::AgentUpdated { agent: summary })
+                .await;
+        }
         Ok(())
     }
 
