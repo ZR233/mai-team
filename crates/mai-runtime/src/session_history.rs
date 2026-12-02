@@ -2,9 +2,10 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use any_agent::model::InferenceAttemptOutcome;
+use any_agent::model::{InferenceAttemptOutcome, InferenceBillingRecord};
 use mai_protocol::{
-    AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus, TurnId,
+    AgentId, InferenceTiming, ReviewInferenceBilling, ReviewInferenceBillingPage,
+    ReviewInferenceStatus, TurnId,
 };
 use mai_sessions::{BillingBefore, HistoryEvent, HistoryQuery, SessionStoreError, SessionStores};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
@@ -72,24 +73,8 @@ impl SessionHistory {
                 .as_ref()
                 .map(|attempt| attempt.core_attempt_id.clone())
                 .unwrap_or_default();
-            // 保持公开账单字段。持久层保留 SDK 的完整记录，包括新的调用代次。
-            let mut wire = serde_json::to_value(&source)?;
-            let fields = wire
-                .as_object_mut()
-                .ok_or_else(|| SessionStoreError::Invalid("SDK 结算不是 JSON 对象".into()))?;
-            fields.insert(
-                "providerInstanceId".into(),
-                source.account_id.clone().into(),
-            );
-            fields.insert(
-                "provider".into(),
-                source.account_display_name.unwrap_or_default().into(),
-            );
-            fields.insert("model".into(), source.model_id.unwrap_or_default().into());
-            if let Some(effort) = fields.remove("effort") {
-                fields.insert("reasoningEffort".into(), effort);
-            }
-            let status = match source.attempt.map(|attempt| attempt.outcome) {
+            let billing = project_billing(&source)?;
+            let status = match source.attempt.as_ref().map(|attempt| attempt.outcome) {
                 Some(InferenceAttemptOutcome::Failed) => ReviewInferenceStatus::Failed,
                 Some(InferenceAttemptOutcome::Cancelled) => ReviewInferenceStatus::Cancelled,
                 Some(InferenceAttemptOutcome::Succeeded) | None => ReviewInferenceStatus::Committed,
@@ -100,7 +85,7 @@ impl SessionHistory {
                 turn_id,
                 attempt_id,
                 status,
-                billing: serde_json::from_value(wire)?,
+                billing,
             });
         }
         Ok(ReviewInferenceBillingPage {
@@ -120,6 +105,46 @@ impl SessionHistory {
     pub(crate) async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
         self.stores.shutdown().await
     }
+}
+
+fn project_billing(
+    source: &InferenceBillingRecord,
+) -> Result<mai_protocol::InferenceBillingRecord, SessionStoreError> {
+    // 持久层保留 SDK 的完整记录，Review API 使用产品字段。
+    let mut wire = serde_json::to_value(source)?;
+    let fields = wire
+        .as_object_mut()
+        .ok_or_else(|| SessionStoreError::Invalid("SDK 结算不是 JSON 对象".into()))?;
+    fields.insert(
+        "providerInstanceId".into(),
+        source.account_id.as_str().into(),
+    );
+    fields.insert(
+        "provider".into(),
+        source
+            .account_display_name
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+    );
+    fields.insert(
+        "model".into(),
+        source.model_id.as_deref().unwrap_or_default().into(),
+    );
+    if let Some(effort) = fields.remove("effort") {
+        fields.insert("reasoningEffort".into(), effort);
+    }
+    if let Some(timing) = source.timing {
+        fields.insert(
+            "timing".into(),
+            serde_json::to_value(InferenceTiming {
+                ttft_millis: timing.ttft_millis,
+                decode_millis: timing.decode_millis,
+                total_millis: timing.response_millis,
+            })?,
+        );
+    }
+    Ok(serde_json::from_value(wire)?)
 }
 
 /// 从同一读租约查询指定游标之前的提交，保持原生事件的运行代和原始序号。
@@ -163,4 +188,43 @@ pub(crate) async fn flush_resident_history(resident: &ResidentAgent) -> RuntimeR
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn billing_projects_sdk_timing_and_preserves_unknown_usage() {
+        let source = serde_json::from_value(json!({
+            "inferenceId": "original",
+            "accountId": "account",
+            "accountDisplayName": "Account",
+            "modelId": "model",
+            "timing": {"firstOutputSource": "unobserved", "responseMillis": 345},
+            "accounting": {"usage": {"outputTokens": 17}, "pricing": {"kind": "noCharge"}},
+            "recordedAt": 42
+        }))
+        .unwrap();
+        let result = project_billing(&source).unwrap();
+
+        assert_eq!(
+            (result.inference_id, result.timing, result.accounting.usage),
+            (
+                "original".to_owned(),
+                Some(InferenceTiming {
+                    ttft_millis: None,
+                    decode_millis: None,
+                    total_millis: 345
+                }),
+                mai_protocol::InferenceUsageReport {
+                    output_tokens: Some(17),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
 }

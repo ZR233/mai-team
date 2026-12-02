@@ -42,8 +42,10 @@ pub struct InferenceBillingRecord {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InferenceTiming {
-    pub ttft_millis: u64,
-    pub decode_millis: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_millis: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_millis: Option<u64>,
     pub total_millis: u64,
 }
 
