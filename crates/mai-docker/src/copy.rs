@@ -1,4 +1,5 @@
 use std::path::{Component, Path};
+use std::process::Stdio;
 
 use crate::shell::shell_quote_word;
 use tokio::process::Command;
@@ -23,6 +24,51 @@ pub struct WorkspaceExportRequest<'a> {
 }
 
 impl DockerClient {
+    /// 把前一任务阶段的工作区复制到尚未发布的新容器，保留文件属性与符号链接。
+    pub async fn copy_task_workspace(&self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Err(DockerError::CommandFailed("任务工作区需要两个容器".into()));
+        }
+        let cleared = self
+            .exec_shell(
+                to,
+                "find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
+                Some("/"),
+                Some(30),
+            )
+            .await?;
+        if cleared.status != 0 {
+            return Err(DockerError::CommandFailed(cleared.stderr));
+        }
+
+        let mut source = Command::new(&self.binary)
+            .args(["cp", "-a", &format!("{from}:/workspace/."), "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let archive: Stdio = source
+            .stdout
+            .take()
+            .expect("任务工作区归档管道")
+            .try_into()?;
+        let destination = Command::new(&self.binary)
+            .args(["cp", "-a", "-", &format!("{to}:/workspace")])
+            .stdin(archive)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let (exported, imported) =
+            tokio::try_join!(source.wait_with_output(), destination.wait_with_output())?;
+        for output in [exported, imported] {
+            if !output.status.success() {
+                return Err(DockerError::CommandFailed(stderr_or_stdout(&output)));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn copy_to_container(
         &self,
         container_id: &str,

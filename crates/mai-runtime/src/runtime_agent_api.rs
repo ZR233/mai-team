@@ -373,7 +373,11 @@ impl AgentRuntime {
             .models
             .resolve(&role_id)
             .map_err(RuntimeError::Model)?;
-        let parent_container_id = self.container_id(parent_agent_id).await?;
+        let parent_lease = self.environment_lease(parent_agent_id).await?;
+        let admission = self.references.admissions.agent(parent_agent_id);
+        let lifecycle = admission.lifecycle.lock().await;
+        parent_lease.ensure_active()?;
+        let parent_container_id = parent_lease.container_id().to_owned();
         // 冻结 Profile 的 provider/model/effort 与系统指令在创建产品记录时就写入 child，
         // child 的驻留 Thread 随后由产品创建流程统一装配。
         let resource = self
@@ -389,7 +393,7 @@ impl AgentRuntime {
                     system_prompt: Some(agents::task_role_system_prompt(role).to_string()),
                 },
                 agents::ContainerSource::CloneFrom {
-                    parent_container_id,
+                    parent_container_id: parent_container_id.clone(),
                     docker_image: parent_summary.docker_image.clone(),
                     workspace_volume: None,
                 },
@@ -398,6 +402,13 @@ impl AgentRuntime {
                 Some(role),
             )
             .await?;
+        // Docker commit 不包含命名卷。先复制任务文件，再发布下一阶段的 SDK Agent。
+        let next_lease = self.references.leases.acquire(resource.id()).await?;
+        self.deps
+            .docker
+            .copy_task_workspace(&parent_container_id, next_lease.container_id())
+            .await?;
+        drop(lifecycle);
         self.register_prepared_agent(resource).await
     }
 
