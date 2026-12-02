@@ -178,7 +178,7 @@ pub enum RuntimeError {
     #[error("Thread error: {0}")]
     Thread(#[from] any_agent::ThreadError),
     #[error("session storage error: {0}")]
-    SessionStore(#[from] pl_core::persistence::SessionStoreError),
+    SessionStore(#[from] mai_sessions::SessionStoreError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("io error: {0}")]
@@ -251,14 +251,14 @@ fn resolved_agent_model(
     selection: any_agent::model::ResolvedModelRoute,
     reasoning_effort: Option<String>,
 ) -> ResolvedAgentModel {
-    let effective = resolved_agent_model_preference(selection.clone(), reasoning_effort.clone());
+    let preference = AgentModelPreference {
+        provider: selection.account_id.to_string(),
+        model: selection.model.base.slug.clone(),
+        effort: reasoning_effort.clone(),
+    };
     ResolvedAgentModel {
-        preference: pl_model::config::ModelRouteConfig {
-            provider: selection.provider_id.clone(),
-            model: selection.model.slug.clone(),
-            effort: reasoning_effort.map(any_agent::model::ReasoningEffort::new),
-        },
-        effective,
+        preference,
+        effective: resolved_agent_model_preference(selection, reasoning_effort),
     }
 }
 
@@ -266,17 +266,11 @@ fn resolved_agent_model_preference(
     selection: any_agent::model::ResolvedModelRoute,
     reasoning_effort: Option<String>,
 ) -> ResolvedAgentModelPreference {
-    ResolvedAgentModelPreference {
-        provider_id: selection.provider_id.to_string(),
-        provider_name: selection.endpoint.name,
-        transport: selection.model.binding.transport.clone(),
-        model: selection.model.slug,
-        model_name: selection.model.display_name,
-        reasoning_effort,
-        context_tokens: selection.model.context_window,
-        max_context_tokens: selection.model.max_context_window,
-        output_tokens: selection.model.max_output_tokens,
+    let mut preference = config::resolved_model_preference(&selection);
+    if reasoning_effort.is_some() {
+        preference.reasoning_effort = reasoning_effort;
     }
+    preference
 }
 
 fn role_preference(config: &AgentConfigRequest, role: AgentRole) -> Option<&AgentModelPreference> {

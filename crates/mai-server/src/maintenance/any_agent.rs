@@ -10,6 +10,7 @@ use mai_store::{AnyAgentProductMigration, migrate_any_agent_product_copy};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -43,13 +44,32 @@ pub struct AnyAgentMigrationManifest {
     pub config_schema_after: i64,
 }
 
+/// 使用 Mai 配置契约原子发布 any-agent 数据副本。
+pub fn migrate_any_agent_installation(
+    source: &Path,
+    target: &Path,
+    source_state: MigrationSourceState,
+) -> Result<AnyAgentMigrationManifest> {
+    migrate_any_agent_data(source, target, source_state, |source, target| {
+        let document = fs::read_to_string(source).context("读取旧配置副本失败")?;
+        let converted = mai_runtime::migrate_config_document(&document)
+            .map_err(|_| anyhow::anyhow!("旧配置未通过迁移校验"))?
+            .context("源配置没有需要升级的内容")?;
+        mai_runtime::validate_config_document(&converted)
+            .map_err(|_| anyhow::anyhow!("转换后的配置未通过校验"))?;
+        let mut file = archive_files::private_file(target)?;
+        file.write_all(converted.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
 /// 原子发布 any-agent 数据副本；目标必须位于源目录之外且不能已含其他内容。
 ///
 /// 配置转换契约为 `FnOnce(&Path, &Path) -> anyhow::Result<()>`。输入是归档中的
-/// config.toml 副本，输出必须是尚不存在的新文件。生产入口传入
-/// `mai_runtime::config::migrate_any_agent_config`；测试可注入闭包。
+/// config.toml 副本，输出必须是尚不存在的新文件。
 /// 失败不清除暂存现场；重试会重新取源构建，已发布且摘要一致时直接返回原收据。
-pub fn migrate_any_agent_data(
+fn migrate_any_agent_data(
     source: &Path,
     target: &Path,
     source_state: MigrationSourceState,

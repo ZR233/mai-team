@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-command.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -16,7 +16,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-agent-tool.workspace = true
 pretty_assertions.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -6,7 +6,7 @@ mod archive_sqlite;
 mod data_directory;
 
 pub use any_agent::{
-    AnyAgentMigrationManifest, MigrationSourceState, migrate_any_agent_data,
+    AnyAgentMigrationManifest, MigrationSourceState, migrate_any_agent_installation,
     verify_any_agent_target,
 };
 pub use archive_files::ArchiveFile;

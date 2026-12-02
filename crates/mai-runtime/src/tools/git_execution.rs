@@ -17,9 +17,8 @@ use std::time::Duration;
 use mai_docker::{DockerClient, SidecarParams};
 use mai_protocol::{AgentId, ReferenceErrorCode};
 use mai_references::{AgentEnvironmentLease, ReferenceError};
-use pl_tool::execution::{ExecutionBackend, ExecutionOutput, ExecutionRequest};
-use pl_tool::git::GIT_TOKEN_ENV;
-use pl_tool::shell::shell_quote_word;
+use pl_tool_git::{GIT_TOKEN_ENV, GitCommand, GitCommandOutput, GitExecutor};
+use shell_words::quote;
 
 use crate::turn::container::ensure_lease_active;
 use crate::{Result, RuntimeError};
@@ -72,10 +71,10 @@ impl fmt::Debug for MaiGitExecutionBackend {
     }
 }
 
-impl ExecutionBackend for MaiGitExecutionBackend {
+impl GitExecutor for MaiGitExecutionBackend {
     type Error = RuntimeError;
 
-    async fn run(&self, request: ExecutionRequest) -> Result<ExecutionOutput> {
+    async fn run(&self, request: GitCommand) -> Result<GitCommandOutput> {
         // 运行前先确认 generation 仍然有效：已撤销的租约不允许再借用它的环境执行命令。
         ensure_lease_active(&self.lease)?;
         run_sidecar_git_output(
@@ -102,8 +101,8 @@ async fn run_sidecar_git_output(
     workspace_volume: &str,
     repo_path: &str,
     agent_id: AgentId,
-    request: ExecutionRequest,
-) -> Result<ExecutionOutput> {
+    request: GitCommand,
+) -> Result<GitCommandOutput> {
     let token = request.env.get(GIT_TOKEN_ENV).cloned();
     // mai 负责 sidecar 物理执行环境，因此不复用宿主侧的 `GIT_ASKPASS` 路径：
     // 凭据存在时在容器内生成临时 askpass 脚本，并只透传 token 本身。
@@ -141,7 +140,7 @@ async fn run_sidecar_git_output(
                 sidecar = %sidecar_name,
                 "refusing to start a git sidecar because its environment lease is being revoked"
             );
-            RuntimeError::Thread(pl_core::thread::ThreadError::Cancelled)
+            RuntimeError::Thread(any_agent::ThreadError::Cancelled)
         })?;
     match tracked.wait().await {
         Ok(result) => result,
@@ -185,7 +184,7 @@ async fn run_tracked_sidecar(
     docker: DockerClient,
     lease: Arc<AgentEnvironmentLease>,
     run: SidecarRun,
-) -> Result<ExecutionOutput> {
+) -> Result<GitCommandOutput> {
     let mut receipt = CleanupReceipt {
         lease: &lease,
         settled: false,
@@ -269,7 +268,7 @@ async fn run_tracked_sidecar(
         })?
         .map_err(RuntimeError::from)?;
     receipt.settled = true;
-    Ok(ExecutionOutput {
+    Ok(GitCommandOutput {
         status: output.status,
         stdout: output.stdout,
         stderr: output.stderr,
@@ -336,15 +335,15 @@ fn sidecar_git_command(
     credential: SidecarGitCredential,
 ) -> String {
     let mut parts = vec![
-        shell_quote_word(&program.to_string_lossy()),
+        quote(&program.to_string_lossy()).into_owned(),
         "-c".to_string(),
-        shell_quote_word("core.hooksPath=/dev/null"),
+        quote("core.hooksPath=/dev/null").into_owned(),
         "-c".to_string(),
-        shell_quote_word(&format!("safe.directory={repo_path}")),
+        quote(&format!("safe.directory={repo_path}")).into_owned(),
         "-c".to_string(),
-        shell_quote_word("credential.helper="),
+        quote("credential.helper=").into_owned(),
     ];
-    parts.extend(args.iter().map(|arg| shell_quote_word(arg)));
+    parts.extend(args.iter().map(|arg| quote(arg).into_owned()));
     let git_command = parts.join(" ");
     match credential {
         SidecarGitCredential::Disabled => git_command,
@@ -357,7 +356,7 @@ fn sidecar_git_command(
              export GIT_ASKPASS=\"$askpass\"\n\
              export GIT_TERMINAL_PROMPT=0\n\
              {git_command}",
-            pl_tool::git::git_askpass_script()
+            pl_tool_git::git_askpass_script()
         ),
     }
 }

@@ -140,6 +140,17 @@ impl SessionStores {
         .await?
     }
 
+    /// 按原始账本游标倒序读取一个 Agent 的已保存结算。
+    pub async fn billing_before(&self, query: crate::BillingBefore) -> Result<Vec<BillingEntry>> {
+        let admitted = self.admit().await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admitted = admitted;
+            billing::before(&root, query)
+        })
+        .await?
+    }
+
     pub async fn billing(&self, id: AgentId) -> Result<Vec<InferenceBillingRecord>> {
         let mut query = BillingQuery {
             agent_id: Some(id),

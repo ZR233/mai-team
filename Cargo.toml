@@ -20,24 +20,27 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-core = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b", default-features = false, features = ["sqlite"] }
-pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
-pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
-pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
-pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
-pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
 
-schemars = "1"
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "99c0baf899daa4217eac542f23afa8fa9d1eb2d2" }
+
+rmcp = { version = "3.10.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+schemars = "1.2.3"
 shell-words = "1"
 strum = { version = "0.28", features = ["derive"] }
 async-trait = "0.1"

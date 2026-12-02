@@ -1525,6 +1525,16 @@ pub struct WebSearchLocationSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSearchResolutionDescriptor {
+    pub configured_mode: String,
+    pub effective_mode: String,
+    pub availability: String,
+    pub path: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSearchSettingsResponse {
     pub config: WebSearchSettings,
     pub roles: BTreeMap<String, WebSearchResolutionDescriptor>,

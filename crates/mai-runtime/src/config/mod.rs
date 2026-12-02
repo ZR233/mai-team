@@ -8,10 +8,10 @@ mod settings;
 
 use std::collections::BTreeMap;
 
+use crate::runtime_tool_settings::WebSearchConfig;
 use any_agent::model::{
     AccountConfig, AccountId, AgentModelConfig, ModelRouteAvailability, ModelRouteConfig,
 };
-use pl_tool::search::WebSearchConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, RuntimeError};

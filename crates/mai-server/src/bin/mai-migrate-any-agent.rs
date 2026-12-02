@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mai_server::maintenance::{
-    MigrationSourceState, migrate_any_agent_data, verify_any_agent_target,
+    MigrationSourceState, migrate_any_agent_installation, verify_any_agent_target,
 };
 use std::path::PathBuf;
 
@@ -36,9 +36,7 @@ fn main() -> Result<()> {
             source,
             target,
             source_state,
-        } => migrate_any_agent_data(&source, &target, source_state, |source, destination| {
-            mai_runtime::config::migrate_any_agent_config(source, destination).map_err(Into::into)
-        })?,
+        } => migrate_any_agent_installation(&source, &target, source_state)?,
         Command::Verify { target } => verify_any_agent_target(&target)?,
     };
     println!("{}", serde_json::to_string_pretty(&manifest)?);

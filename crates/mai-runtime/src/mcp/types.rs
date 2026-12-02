@@ -1,4 +1,4 @@
-use mai_protocol::McpStartupStatus;
+use mai_protocol::{McpServerDescriptor, McpStartupStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,4 +19,13 @@ pub struct McpServerStatus {
     pub status: McpStartupStatus,
     pub error: Option<String>,
     pub required: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct McpServerHealth {
+    pub(crate) server: McpServerDescriptor,
+    pub(crate) availability: String,
+    pub(crate) message: Option<String>,
+    pub(crate) last_checked_at: Option<i64>,
+    pub(crate) tool_count: Option<usize>,
 }

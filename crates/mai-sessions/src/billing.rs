@@ -40,6 +40,14 @@ pub struct BillingQuery {
     pub limit: usize,
 }
 
+/// 一个业务 Agent 的倒序账本窗口。`before` 为排他上界。
+#[derive(Debug, Clone, Copy)]
+pub struct BillingBefore {
+    pub agent_id: AgentId,
+    pub before: Option<u64>,
+    pub limit: usize,
+}
+
 impl Default for BillingQuery {
     fn default() -> Self {
         Self {
@@ -115,6 +123,29 @@ pub(super) fn page(layout: &Path, query: BillingQuery) -> Result<Vec<BillingEntr
         Some(id) => statement.query(params![after, limit, id.to_string()])?,
         None => statement.query(params![after, limit])?,
     };
+    decode_entries(&mut rows)
+}
+
+pub(super) fn before(layout: &Path, query: BillingBefore) -> Result<Vec<BillingEntry>> {
+    if !directory_exists(layout)? {
+        return Ok(Vec::new());
+    }
+    let Some(db) = FORMAT.read(&layout.join("billing-v1.sqlite3"))? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = db.prepare(
+        "SELECT cursor, agent_id, inference_id, turn_id, record FROM ledger
+         WHERE agent_id=?1 AND (?2 IS NULL OR cursor<?2) ORDER BY cursor DESC LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![
+        query.agent_id.to_string(),
+        query.before.map(sqlite_cursor).transpose()?,
+        query.limit.clamp(1, 1000) as i64,
+    ])?;
+    decode_entries(&mut rows)
+}
+
+fn decode_entries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<BillingEntry>> {
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(1)?;

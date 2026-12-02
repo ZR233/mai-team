@@ -21,7 +21,7 @@ use any_agent::{CurrentError, ThreadError};
 use uuid::Uuid as AgentId;
 
 pub use archive::{HistoryEvent, HistoryPage, HistoryQuery};
-pub use billing::{BillingEntry, BillingQuery};
+pub use billing::{BillingBefore, BillingEntry, BillingQuery};
 pub use directory::SessionStores;
 pub use lease::{CurrentReceipt, SessionLease};
 pub use read::SessionReadLease;

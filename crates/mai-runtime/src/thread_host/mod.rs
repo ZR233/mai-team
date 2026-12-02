@@ -15,5 +15,5 @@ mod tools;
 
 pub(crate) use fatal::wait_for_fatal;
 pub(crate) use instructions::with_initial_instructions;
-pub(crate) use route::{ProductRoute, resolve_agent_route};
+pub(crate) use route::resolve_agent_route;
 pub(crate) use tools::{ThreadToolAssembly, ThreadToolRequest, assemble_thread_tools};

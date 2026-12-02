@@ -18,6 +18,19 @@ use crate::{Result, RuntimeError};
 pub(crate) struct ResidentAgent {
     pub(crate) handle: AgentHost,
     pub(crate) input_driver: InputDriverOptions,
+    pub(crate) storage: Option<Arc<mai_sessions::SessionLease>>,
+}
+
+impl ResidentAgent {
+    pub(crate) async fn close(&self) -> Result<()> {
+        if let Some(storage) = &self.storage {
+            storage.close().await?;
+        }
+        if self.handle.snapshot().lifecycle != ThreadLifecycle::Closed {
+            self.handle.close().await?;
+        }
+        Ok(())
+    }
 }
 
 /// 启动失败时保留需要重试关闭的实例。
@@ -177,11 +190,7 @@ impl AgentRegistry {
             Arc::clone(&slot.entry)
         };
         let _close = entry.close.lock().await;
-        if entry.agent.handle.snapshot().lifecycle != ThreadLifecycle::Closed {
-            entry.agent.handle.close().await.map_err(|error| {
-                RuntimeError::InvalidInput(format!("关闭 Agent {id} 失败：{error}"))
-            })?;
-        }
+        entry.agent.close().await?;
         let mut state = self.0.state();
         if state
             .entries
@@ -240,6 +249,7 @@ mod tests {
                         input_driver: InputDriverOptions {
                             max_model_steps: any_agent::ModelStepLimit::Unlimited,
                         },
+                        storage: None,
                     })
                 })
                 .await

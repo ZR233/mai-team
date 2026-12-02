@@ -3,12 +3,13 @@
 use std::{fs::File, sync::Arc};
 
 use any_agent::{
+    AgentState,
     context::{ContextContent, ResourceReference},
     thread::{ToolDelivery, TurnRecord, cold::DurableToolTask},
 };
 use tokio::sync::OwnedRwLockReadGuard;
 
-use crate::{HistoryPage, HistoryQuery, Result, archive, layout::Paths};
+use crate::{HistoryPage, HistoryQuery, Result, archive, current::CurrentWriter, layout::Paths};
 
 #[derive(Debug)]
 pub struct SessionReadLease {
@@ -25,6 +26,16 @@ pub(super) struct ReadGuard {
 }
 
 impl SessionReadLease {
+    /// 从独立的短期读租约读取已保存 Current。
+    pub async fn load_state(&self) -> Result<Option<AgentState>> {
+        self.run(CurrentWriter::load).await
+    }
+
+    /// 读取已提交范围的最后一个游标。
+    pub async fn durable_through(&self) -> Result<u64> {
+        self.run(archive::durable_through).await
+    }
+
     /// 读取一个已提交的顺序范围。
     pub async fn history(&self, query: HistoryQuery) -> Result<HistoryPage> {
         self.run(move |paths| archive::history(paths, query)).await

@@ -9,7 +9,7 @@ use any_agent::{
 
 use super::*;
 use crate::agent_registry::{AgentLaunchFailure, ResidentAgent};
-use crate::thread_host::{ProductRoute, ThreadToolRequest};
+use crate::thread_host::ThreadToolRequest;
 
 impl AgentRuntime {
     /// 按业务身份惰性装配。任务工作区交接由 Mai 的任务阶段负责。
@@ -69,12 +69,10 @@ impl AgentRuntime {
         let restoring = saved.is_some();
         let config = self.mai_config.read().await.clone();
         let route = match thread_host::resolve_agent_route(&config.models, &summary) {
-            ProductRoute::Available(route) => Some(*route),
-            ProductRoute::Unavailable { reason, .. } if !restoring => {
-                return Err(RuntimeError::InvalidInput(reason).into());
-            }
-            ProductRoute::Unavailable { reason, .. } => {
-                tracing::warn!(%id, %reason, "会话以暂停状态恢复，等待可用模型");
+            Ok(route) => Some(route),
+            Err(error) if !restoring => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!(%id, %error, "会话以暂停状态恢复，等待可用模型");
                 None
             }
         };
@@ -99,6 +97,7 @@ impl AgentRuntime {
                 runtime: Arc::clone(self),
                 agent: Arc::clone(&product),
                 thread_id: id.to_string(),
+                route: &route,
             })
             .await?;
             let mut builder =
@@ -139,6 +138,7 @@ impl AgentRuntime {
         let resident = ResidentAgent {
             handle: agent.host().clone(),
             input_driver,
+            storage: Some(Arc::new(storage)),
         };
         let setup = async {
             resident
@@ -150,7 +150,12 @@ impl AgentRuntime {
                 ))
                 .await
                 .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-            storage.attach(&resident.handle).await?;
+            resident
+                .storage
+                .as_ref()
+                .expect("新 Agent 的会话租约")
+                .attach(&resident.handle)
+                .await?;
             if restoring && model_ready && admission.pending_revision().is_none() {
                 resident
                     .handle
@@ -162,7 +167,7 @@ impl AgentRuntime {
         }
         .await;
         if let Err(error) = setup {
-            let cleanup = match resident.handle.close().await {
+            let cleanup = match resident.close().await {
                 Ok(()) => None,
                 Err(cleanup_error) => {
                     tracing::error!(%id, error = %cleanup_error, "装配失败后的 Agent 等待关闭重试");
@@ -197,6 +202,7 @@ fn failed_sdk_build(
         AgentBuildError::Cleanup { agent, .. } => Some(ResidentAgent {
             handle: agent.host().clone(),
             input_driver,
+            storage: None,
         }),
         _ => None,
     };

@@ -87,6 +87,13 @@ pub(super) fn initialize(paths: &Paths) -> Result<u64> {
     watermark(&db)
 }
 
+pub(super) fn durable_through(paths: &Paths) -> Result<u64> {
+    match FORMAT.read(&paths.archive())? {
+        Some(db) => watermark(&db),
+        None => Ok(0),
+    }
+}
+
 pub(super) fn append(
     paths: &Paths,
     epoch: RuntimeEpoch,
