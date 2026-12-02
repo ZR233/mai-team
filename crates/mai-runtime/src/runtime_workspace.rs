@@ -352,48 +352,8 @@ impl AgentRuntime {
         self.ensure_agent_workspace_volume(agent_id, &volume, Some(AgentRole::Reviewer))
             .await?;
         let repo_url = github::github_clone_url(&project.owner, &project.repo);
-        let base_ref = format!("refs/heads/{}", revision.branch);
-        let remote_base_ref = format!("refs/remotes/origin/{}", revision.branch);
-        let pull_ref = format!("refs/pull/{}/head", target.pr);
-        let remote_pull_ref = format!("refs/remotes/origin/pr/{}", target.pr);
-        let command = format!(
-            r#"set -eu
-{credential}{retry}rm -rf /workspace/repo
-mkdir -p /workspace /workspace/.mai/install-log /workspace/.mai/tool-state /workspace/tmp
-git_with_retry clone --no-checkout -- /project/repo.git /workspace/repo
-cd /workspace/repo
-git fetch /project/repo.git {base_fetch} {pull_fetch}
-expected_origin={repo_url}
-git remote set-url origin "$expected_origin"
-expected_base={expected_base}
-expected_head={expected_head}
-actual_base=$(git rev-parse {remote_base_commit})
-actual_head=$(git rev-parse {remote_pull_commit})
-if [ "$actual_base" != "$expected_base" ]; then
-  echo "reviewer base ref mismatch: expected $expected_base, found $actual_base" >&2
-  exit 1
-fi
-if [ "$actual_head" != "$expected_head" ]; then
-  echo "reviewer PR head mismatch: expected $expected_head, found $actual_head" >&2
-  exit 1
-fi
-git checkout --detach "$expected_head"
-git reset --hard "$expected_head"
-git clean -fdx
-test "$(git rev-parse HEAD)" = "$expected_head"
-test "$(git config --get remote.origin.url)" = "$expected_origin"
-test -z "$(git status --porcelain)"
-"#,
-            credential = git_shell_credential_prelude(),
-            retry = git_shell_retry_function(),
-            base_fetch = shell_quote_word(&format!("+{base_ref}:{remote_base_ref}")),
-            pull_fetch = shell_quote_word(&format!("+{pull_ref}:{remote_pull_ref}")),
-            repo_url = shell_quote_word(&repo_url),
-            remote_base_commit = shell_quote_word(&format!("{remote_base_ref}^{{commit}}")),
-            remote_pull_commit = shell_quote_word(&format!("{remote_pull_ref}^{{commit}}")),
-            expected_base = shell_quote_word(&revision.base_sha),
-            expected_head = shell_quote_word(&target.head_sha),
-        );
+        let command =
+            projects::workspace::repository::reviewer_checkout_command(&repo_url, target, revision);
         let env = [(GIT_TOKEN_ENV.to_string(), token.to_string())];
         let sidecar_name = format!("mai-tool-review-clone-{agent_id}");
         let mounts = [ContainerVolumeMount::read_only(
