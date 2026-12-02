@@ -52,33 +52,28 @@ const catalog = {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("provider catalog driven editor", () => {
-  it("renders a configured PL model from binding.transport", async () => {
+  it("renders an unknown SDK model and connection mode", async () => {
     const provider = {
       id: "future-provider",
       config: { name: "Future Cloud", base_url: "https://future.invalid/v1" },
       has_api_key: true,
       has_http_headers: false,
       models: [{
-        slug: "future-model",
+        id: "future-model",
         display_name: "Future Model",
-        binding: {
-          transport: {
-            protocol: "responses",
-            supported_connection_modes: ["web_socket", "http"],
-            default_connection_mode: "web_socket",
-          },
-          request: { protocol: { api: "responses" } },
+        transport: {
+          protocol: "responses",
+          supported_connection_modes: ["web_socket", "http"],
+          default_connection_mode: "web_socket",
         },
         context_window: 1000000,
         max_output_tokens: 128000,
         capabilities: {
-          input: [{ modality: "text" }, { modality: "image" }],
+          input: ["text", "image"],
           output: ["text"],
-          streaming: true,
-          temperature: false,
           reasoning: true,
           web_search: true,
-          tools: { function_calling: true, parallel_tool_calls: true, custom_tools: false, freeform_tools: false, programmatic_tool_calling: false },
+          function_calling: true,
         },
         pricing: { kind: "unknown" },
       }],
@@ -100,7 +95,7 @@ describe("provider catalog driven editor", () => {
     expect(screen.getByText(/Input: text, image/)).toBeVisible()
   })
 
-  it("submits a future preset as instance overrides without rebuilding PL semantics", async () => {
+  it("submits a future preset as instance overrides with an explicit credential operation", async () => {
     let saved: unknown
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
@@ -131,7 +126,7 @@ describe("provider catalog driven editor", () => {
         preset_id: "future-provider",
         name: "Future Cloud",
         base_url: "https://future.invalid/v1",
-        bearer_token_env: "FUTURE_TOKEN",
+        credentials: { bearer_token_env: { op: "set", value: "FUTURE_TOKEN" } },
       }],
     })
   })

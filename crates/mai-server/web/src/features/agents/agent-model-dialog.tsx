@@ -29,19 +29,19 @@ export function AgentModelDialog({ agent, onSaved }: { agent: AgentDetail; onSav
   }, [agent.model, agent.provider_id, agent.reasoning_effort, open])
 
   const provider = providers.data?.providers.find((candidate) => candidate.id === providerId)
-  const selectedModel = provider?.models.find((candidate) => candidate.slug === model)
+  const selectedModel = provider?.models.find((candidate) => candidate.id === model)
   const reasoningOptions = useMemo(() => modelReasoningOptions(selectedModel), [selectedModel])
 
   const selectProvider = (nextProviderId: string) => {
     const next = providers.data?.providers.find((candidate) => candidate.id === nextProviderId)
-    const nextModel = next?.models[0]
+    const nextModel = next?.models.find((model) => model.selectable_for_text)
     setProviderId(nextProviderId)
-    setModel(nextModel?.slug || "")
+    setModel(nextModel?.id || "")
     setReasoning(defaultReasoning(nextModel))
   }
 
   const selectModel = (nextModelId: string) => {
-    const next = provider?.models.find((candidate) => candidate.slug === nextModelId)
+    const next = provider?.models.find((candidate) => candidate.id === nextModelId)
     setModel(nextModelId)
     setReasoning(defaultReasoning(next))
   }
@@ -73,7 +73,7 @@ export function AgentModelDialog({ agent, onSaved }: { agent: AgentDetail; onSav
         {providers.error && <Alert variant="destructive"><AlertDescription>{providers.error.message}</AlertDescription></Alert>}
         {providers.data && <FieldGroup>
           <Field><FieldLabel>Provider</FieldLabel><Select value={providerId} onValueChange={selectProvider}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{providers.data.providers.map((item) => <SelectItem key={item.id} value={item.id}>{item.config.name}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
-          <Field><FieldLabel>Model</FieldLabel><Select value={model} onValueChange={selectModel}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{(provider?.models ?? []).map((item) => <SelectItem key={item.slug} value={item.slug}>{item.display_name || item.slug}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
+          <Field><FieldLabel>Model</FieldLabel><Select value={model} onValueChange={selectModel}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{(provider?.models ?? []).filter((item) => item.selectable_for_text || item.id === model).map((item) => <SelectItem key={item.id} value={item.id} disabled={!item.selectable_for_text}>{item.display_name || item.id}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
           <Field><FieldLabel>Reasoning</FieldLabel><Select value={reasoning} onValueChange={setReasoning}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup><SelectItem value="default">Provider default</SelectItem>{reasoningOptions.map((item) => <SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectGroup></SelectContent></Select></Field>
         </FieldGroup>}
         <DialogFooter><Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button disabled={saving || !providerId || !model} onClick={() => void save()}>{saving ? <Spinner data-icon="inline-start" /> : <Check data-icon="inline-start" />}{saving ? "Saving…" : "Apply"}</Button></DialogFooter>
@@ -83,10 +83,9 @@ export function AgentModelDialog({ agent, onSaved }: { agent: AgentDetail; onSav
 }
 
 function modelReasoningOptions(model?: ProviderModel) {
-  const effort = model?.parameters?.find((parameter) => parameter.name === "effort")
-  return (effort?.candidates ?? []).map((item) => ({ id: item, label: item }))
+  return (model?.reasoning?.candidates ?? []).map((item) => ({ id: item, label: item }))
 }
 
 function defaultReasoning(model?: ProviderModel) {
-  return modelReasoningOptions(model)[0]?.id || "default"
+  return model?.reasoning?.default ?? "default"
 }

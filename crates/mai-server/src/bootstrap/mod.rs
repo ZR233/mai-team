@@ -342,7 +342,7 @@ mod tests {
             &store,
             Some("isolated-fixture".into()),
             "http://127.0.0.1:1/v1".into(),
-            "gpt-5.5".into(),
+            None,
         )
         .await
         .expect("确定性配置");

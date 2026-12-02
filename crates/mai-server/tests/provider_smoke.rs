@@ -85,7 +85,13 @@ impl SmokeServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let id = provider.get("id").and_then(Value::as_str)?;
-                let model = provider.pointer("/models/0/slug").and_then(Value::as_str)?;
+                let model = provider
+                    .get("models")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find(|model| model["selectable_for_text"].as_bool() == Some(true))?
+                    .get("id")
+                    .and_then(Value::as_str)?;
                 if !has_api_key || model.trim().is_empty() {
                     return None;
                 }

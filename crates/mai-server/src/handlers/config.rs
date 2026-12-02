@@ -51,19 +51,18 @@ pub(crate) async fn get_provider_catalog(
 ) -> std::result::Result<Response, ApiError> {
     let snapshot = mai_runtime::provider_catalog_snapshot()?;
     let etag = format!("\"{}\"", snapshot.revision);
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == etag)
-    {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        response.headers_mut().insert(
-            header::ETAG,
-            HeaderValue::from_str(&etag).expect("catalog revision is a valid header value"),
-        );
-        return Ok(response);
-    }
-    let mut response = Json(snapshot).into_response();
+    let is_cached = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag);
+    let mut response = if is_cached {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(snapshot).into_response()
+    };
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("catalog revision is a valid header value"),
@@ -121,11 +120,12 @@ mod tests {
                 .iter()
                 .any(|model| model.id.starts_with("gpt-5.6"))
         );
+        assert_eq!(mai_runtime::provider_catalog_snapshot().unwrap(), snapshot);
 
         let mut conditional_headers = HeaderMap::new();
         conditional_headers.insert(
             header::IF_NONE_MATCH,
-            HeaderValue::from_bytes(etag.as_bytes()).unwrap(),
+            HeaderValue::from_str(&format!("\"old\", W/{}", etag.to_str().unwrap())).unwrap(),
         );
         let cached = get_provider_catalog(conditional_headers).await.unwrap();
         assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);

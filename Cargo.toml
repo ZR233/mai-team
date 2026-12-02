@@ -20,6 +20,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
@@ -29,7 +30,6 @@ pl-core = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901f
 pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
 pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
 pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "8fd235ac748901ff0709c2fa65bb2475e8edf48b" }
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
 pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
 pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }
 pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "7a58b5232c8b5ad8fe74299b18d96b05fbec7922" }

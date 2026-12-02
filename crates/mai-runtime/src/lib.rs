@@ -66,7 +66,9 @@ mod turn;
 pub use config::{
     MAI_CONFIG_SCHEMA_VERSION, MaiConfig, MaiContainerConfig, MaiGithubConfig,
     MaiInstructionsConfig, MaiMcpConfig, MaiRetentionConfig, MaiReviewConfig, MaiSkillsConfig,
-    model_config_from_api, provider_catalog_snapshot, seed_default_provider_from_env,
+    migrate_config_document, provider_catalog_snapshot, public_endpoint, resolve_role,
+    resolve_selection, resolved_model_preference, route_config, seed_default_provider_from_env,
+    transport_profile, validate_config_document,
 };
 use deps::RuntimeDeps;
 use events::{RECENT_EVENT_LIMIT, RuntimeEvents};

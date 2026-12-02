@@ -24,13 +24,6 @@ pub use references::{
 };
 
 pub use agent_state::{AgentResourceSnapshot, AgentResourceState};
-pub use pl_protocol::{
-    CredentialDescriptorDto, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
-    ModelPricingDto, ModelReasoningDescriptor, PROVIDER_CATALOG_SCHEMA_VERSION,
-    ProviderCatalogSnapshot, ProviderConnectionModeDescriptor, ProviderPresetDescriptor,
-    ProviderServiceCapabilitiesDescriptor, WebSearchProviderCapabilitiesDescriptor,
-    WebSearchResolutionDescriptor,
-};
 pub use runtime::*;
 
 pub type AgentId = Uuid;
@@ -1288,87 +1281,8 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderConfig {
-    pub id: String,
-    /// Preset 只携带实例覆盖；custom 直接携带完整 PL provider 配置。
-    #[serde(flatten)]
-    pub source: ProviderConfigSource,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum ProviderConfigSource {
-    Preset {
-        preset_id: String,
-        name: String,
-        base_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token_env: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        http_headers: Option<std::collections::HashMap<String, String>>,
-    },
-    Custom {
-        /// Custom provider 的内容由 PL serde 与校验器直接解释。
-        config: pl_model::config::ProviderConfig,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderSummary {
-    pub id: String,
-    /// 脱敏后的 PL provider 配置。
-    pub config: pl_model::config::ProviderConfig,
-    /// PL 解析 bundled catalog 与 custom models 后的最终模型列表。
-    pub models: Vec<pl_model::model::ModelInfo>,
-    pub has_api_key: bool,
-    pub has_http_headers: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersResponse {
-    pub providers: Vec<ProviderSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersConfigRequest {
-    pub providers: Vec<ProviderConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProviderTestRequest {
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    #[serde(default = "default_true")]
-    pub deep: bool,
-}
-
-impl Default for ProviderTestRequest {
-    fn default() -> Self {
-        Self {
-            model: None,
-            reasoning_effort: None,
-            deep: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderTestResponse {
-    pub ok: bool,
-    pub provider_id: String,
-    pub provider_name: String,
-    pub transport: pl_model::model::ModelTransportProfile,
-    pub model: String,
-    pub base_url: String,
-    pub latency_ms: u64,
-    pub output_preview: String,
-    pub usage: Option<TokenUsageSnapshot>,
-    pub error: Option<String>,
-}
+mod model_settings;
+pub use model_settings::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct McpServersConfigRequest {
@@ -1388,8 +1302,6 @@ pub struct McpServerSecretClearRequest {
     #[serde(default)]
     pub headers: Vec<String>,
 }
-
-pub type AgentModelPreference = pl_model::config::ModelRouteConfig;
 
 #[derive(
     Debug,
@@ -1411,56 +1323,6 @@ pub enum AgentRole {
     #[default]
     Executor,
     Reviewer,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResolvedAgentModelPreference {
-    pub provider_id: String,
-    pub provider_name: String,
-    pub transport: pl_model::model::ModelTransportProfile,
-    pub model: String,
-    pub model_name: String,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    pub context_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_context_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct AgentConfigRequest {
-    #[serde(default)]
-    pub planner: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub explorer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub executor: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub reviewer: Option<AgentModelPreference>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentConfigResponse {
-    #[serde(default)]
-    pub planner: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub explorer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub executor: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub reviewer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub effective_planner: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_explorer: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_executor: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_reviewer: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub validation_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2282,41 +2144,6 @@ mod tests {
         .expect("request");
 
         assert_eq!(request.docker_image, None);
-    }
-
-    #[test]
-    fn provider_test_request_accepts_empty_body() {
-        let request: ProviderTestRequest = serde_json::from_value(json!({})).expect("request");
-
-        assert_eq!(request.model, None);
-        assert_eq!(request.reasoning_effort, None);
-        assert!(request.deep);
-    }
-
-    #[test]
-    fn preset_provider_request_contains_only_instance_overrides() {
-        let provider = ProviderConfig {
-            id: "openai-proxy".to_string(),
-            source: ProviderConfigSource::Preset {
-                preset_id: "openai".to_string(),
-                name: "OpenAI proxy".to_string(),
-                base_url: "https://proxy.example/v1".to_string(),
-                bearer_token: None,
-                bearer_token_env: Some("OPENAI_API_KEY".to_string()),
-                http_headers: None,
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(provider).expect("serialize provider"),
-            json!({
-                "id": "openai-proxy",
-                "source": "preset",
-                "preset_id": "openai",
-                "name": "OpenAI proxy",
-                "base_url": "https://proxy.example/v1",
-                "bearer_token_env": "OPENAI_API_KEY"
-            })
-        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+any-agent.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
@@ -19,7 +20,6 @@ mai-relay-client = { path = "../mai-relay-client", version = "0.1.11" }
 mai-runtime = { path = "../mai-runtime", version = "0.1.11" }
 mai-store = { path = "../mai-store", version = "0.1.11" }
 pl-core.workspace = true
-pl-model.workspace = true
 pl-protocol.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
