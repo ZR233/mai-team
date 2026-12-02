@@ -251,13 +251,8 @@ impl projects::review::target::ProjectReviewTargetOps for Arc<AgentRuntime> {
     }
 
     async fn github_api_get_json(&self, project_id: ProjectId, path: String) -> Result<Value> {
-        github::project_github_api_get_json(
-            &self.deps.github_http,
-            &self.github_api_base_url,
-            self.project_git_token(project_id).await?,
-            &path,
-        )
-        .await
+        let token = self.project_git_token_details(project_id).await?;
+        self.project_github_api_get(token.as_ref(), &path).await
     }
 }
 
@@ -1349,7 +1344,7 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         let project = AgentRuntime::project(self.as_ref(), job.project_id).await?;
         let project_summary = project.summary.read().await.clone();
         let token = self
-            .project_git_token(job.project_id)
+            .project_git_token_details(job.project_id)
             .await?
             .ok_or_else(|| {
                 RuntimeError::InvalidInput(

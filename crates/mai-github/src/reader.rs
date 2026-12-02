@@ -68,11 +68,7 @@ pub(crate) async fn decode(
     if !response.status().is_success() {
         return Err(ActionsLogError::HttpStatus {
             status: response.status().as_u16(),
-            retry_after_seconds: response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok()),
+            retry_after_seconds: github_retry_after_seconds(response.headers()),
         });
     }
     let content_type = response
@@ -123,4 +119,22 @@ pub(crate) async fn decode(
                 .map_err(|_| ActionsLogError::Worker)?
         }
     }
+}
+
+/// 读取 GitHub 指定的重试时间。安装额度耗尽时使用重置时间。
+pub fn github_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let seconds = |name| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    let retry_after = seconds("retry-after");
+    let reset_delay = if seconds("x-ratelimit-remaining") == Some(0) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+        seconds("x-ratelimit-reset")
+            .zip(now)
+            .map(|(reset, now)| reset.saturating_sub(now))
+    } else {
+        None
+    };
+    retry_after.max(reset_delay)
 }

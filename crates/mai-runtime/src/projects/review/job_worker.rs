@@ -316,7 +316,7 @@ async fn run_claimed_project_review_reconciliation(
             project_job_state_projection(ops, &job, None, None).await;
         }
         Err(error) => {
-            schedule_review_reconciliation(&mut job, Some(error.to_string()));
+            schedule_review_reconciliation(&mut job, Some(&error));
             let _ = ops
                 .ops
                 .save_claimed_project_review_job(job.clone(), owner)
@@ -330,8 +330,18 @@ async fn run_claimed_project_review_reconciliation(
     true
 }
 
-fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<String>) {
+fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<&RuntimeError>) {
     let current_time = Utc::now();
+    if let Some(error) = error
+        && let Some(delay) = crate::github::github_rate_limit_delay(error)
+        && let Ok(delay) = TimeDelta::from_std(delay)
+        && let Some(next_attempt_at) = current_time.checked_add_signed(delay)
+    {
+        begin_review_reconciliation(job, None);
+        job.next_attempt_at = Some(next_attempt_at);
+        job.failure = Some(runtime_failure(error));
+        return;
+    }
     let deadline = job
         .submission_intent
         .as_ref()
@@ -342,7 +352,7 @@ fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Opti
             job,
             permanent_failure(
                 ProjectReviewFailureCategory::Github,
-                error.unwrap_or_else(|| {
+                error.map(ToString::to_string).unwrap_or_else(|| {
                     "GitHub review submission could not be reconciled within five minutes"
                         .to_string()
                 }),
@@ -351,7 +361,7 @@ fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Opti
         );
         return;
     }
-    begin_review_reconciliation(job, error);
+    begin_review_reconciliation(job, error.map(ToString::to_string));
 }
 
 fn begin_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<String>) {
@@ -428,7 +438,14 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
             ..
         } => (
             ProjectReviewFailureCategory::Github,
-            Some("github_unavailable".to_string()),
+            Some(
+                if crate::github::github_rate_limit_delay(error).is_some() {
+                    super::job::GITHUB_RATE_LIMIT_FAILURE
+                } else {
+                    "github_unavailable"
+                }
+                .to_string(),
+            ),
             Some(status.as_u16()),
             retryable_disposition(retry_after.map(duration_millis)),
         ),

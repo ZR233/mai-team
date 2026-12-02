@@ -2,6 +2,7 @@ use std::future::Future;
 
 use tokio::time::{Duration, sleep};
 
+use super::github_rate_limit_delay;
 use crate::{Result, RuntimeError};
 
 const GITHUB_REQUEST_MAX_ATTEMPTS: usize = 4;
@@ -50,7 +51,12 @@ where
     for attempt in 1..=max_attempts {
         match request().await {
             Ok(value) => return Ok(value),
-            Err(error) if github_request_error_is_retryable(&error) && attempt < max_attempts => {
+            Err(error)
+                if github_rate_limit_delay(&error).is_none()
+                    && github_request_error_is_retryable(&error)
+                    && github_retry_after(&error).is_none_or(|delay| delay <= policy.max_delay)
+                    && attempt < max_attempts =>
+            {
                 let delay = github_retry_after(&error)
                     .unwrap_or(next_delay)
                     .min(policy.max_delay);

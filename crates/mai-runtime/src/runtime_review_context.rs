@@ -435,7 +435,7 @@ impl AgentRuntime {
         let summary = project.summary.read().await.clone();
         let owner = github::github_path_segment(&summary.owner);
         let repo = github::github_path_segment(&summary.repo);
-        let token = self.project_git_token(project_id).await?;
+        let token = self.project_git_token_details(project_id).await?;
         let reviews_path = format!(
             "/repos/{owner}/{repo}/pulls/{}/reviews?per_page=100",
             target.pr
@@ -445,18 +445,8 @@ impl AgentRuntime {
             github::github_path_segment(&target.head_sha)
         );
         let (reviews, checks) = tokio::join!(
-            github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                token.clone(),
-                &reviews_path,
-            ),
-            github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                token,
-                &checks_path,
-            )
+            self.project_github_api_get(token.as_ref(), &reviews_path),
+            self.project_github_api_get(token.as_ref(), &checks_path)
         );
         Ok(ReviewGithubSummary {
             reviews: summarize_reviews(project_id, target.pr, reviews),

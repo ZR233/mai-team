@@ -51,14 +51,22 @@ impl AgentRuntime {
         ))
     }
 
-    pub(crate) async fn project_git_token_for_agent(
+    pub(crate) async fn project_github_api_get(
         &self,
-        agent: &AgentRecord,
-    ) -> Result<Option<String>> {
-        let Some(project_id) = agent.summary.read().await.project_id else {
-            return Ok(None);
-        };
-        self.project_git_token(project_id).await
+        account: Option<&GitAccountToken>,
+        path: &str,
+    ) -> Result<Value> {
+        let account = account.ok_or_else(|| {
+            RuntimeError::InvalidInput("project git account token is not configured".to_string())
+        })?;
+        self.github_get_cache
+            .get(
+                &self.deps.github_http,
+                &self.github_api_base_url,
+                account.into(),
+                path,
+            )
+            .await
     }
 
     pub(crate) async fn execute_project_github_api_request(
@@ -68,14 +76,6 @@ impl AgentRuntime {
     ) -> Result<GithubApiExecution> {
         let method = github::normalize_github_api_method(request.method.as_str())?;
         let path = github::normalize_github_api_get_path(&request.path)?;
-        let token = self
-            .project_git_token_for_agent(agent)
-            .await?
-            .ok_or_else(|| {
-                RuntimeError::InvalidInput(
-                    "project git account token is not configured".to_string(),
-                )
-            })?;
         let summary = agent.summary.read().await.clone();
         let project_id = summary.project_id.ok_or_else(|| {
             RuntimeError::InvalidInput("agent is not attached to a project".to_string())
@@ -89,6 +89,15 @@ impl AgentRuntime {
             &project_summary.owner,
             &project_summary.repo,
         )?;
+        let account = self
+            .project_git_token_details(project_id)
+            .await?
+            .ok_or_else(|| {
+                RuntimeError::InvalidInput(
+                    "project git account token is not configured".to_string(),
+                )
+            })?;
+        let token = &account.token;
         let review_context = if summary.role == Some(mai_protocol::AgentRole::Reviewer) {
             Some(agent.review_context.read().await.clone().ok_or_else(|| {
                 RuntimeError::InvalidInput(
@@ -129,13 +138,9 @@ impl AgentRuntime {
                 github::github_path_segment(&project_summary.repo),
                 context.target.pr
             );
-            let detail = github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                Some(token.clone()),
-                &detail_path,
-            )
-            .await?;
+            let detail = self
+                .project_github_api_get(Some(&account), &detail_path)
+                .await?;
             let current_head = detail
                 .get("head")
                 .and_then(|head| head.get("sha"))
@@ -203,7 +208,7 @@ impl AgentRuntime {
             }
             if had_intent
                 && let Some(receipt) = self
-                    .reconcile_project_review_submission(&token, &project_summary, &intent)
+                    .reconcile_project_review_submission(&account, &project_summary, &intent)
                     .await?
             {
                 return github_receipt_execution(&receipt);
@@ -233,7 +238,7 @@ impl AgentRuntime {
                 &self.github_get_cache,
                 &self.deps.github_http,
                 &self.github_api_base_url,
-                &token,
+                (&account).into(),
                 request,
             )
             .await;
@@ -271,7 +276,7 @@ impl AgentRuntime {
             })
             .await?;
         if output.status != 0 {
-            let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), &token);
+            let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), token);
             if let Some(intent) = submission_intent.as_ref() {
                 if github_inline_position_is_invalid(&message) && intent.comment_count > 0 {
                     self.deps
@@ -317,7 +322,7 @@ impl AgentRuntime {
 
     pub(crate) async fn reconcile_project_review_submission(
         &self,
-        token: &str,
+        account: &GitAccountToken,
         project: &ProjectSummary,
         intent: &ProjectReviewSubmissionIntent,
     ) -> Result<Option<ProjectReviewSubmissionReceipt>> {
@@ -340,13 +345,7 @@ impl AgentRuntime {
                 github::github_path_segment(&project.repo),
                 job.pr
             );
-            let reviews = github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                Some(token.to_string()),
-                &path,
-            )
-            .await?;
+            let reviews = self.project_github_api_get(Some(account), &path).await?;
             let Some(reviews) = reviews.as_array() else {
                 return Err(RuntimeError::InvalidInput(
                     "GitHub reviews response is not an array".to_string(),
@@ -398,13 +397,8 @@ impl projects::review::eligibility::ProjectReviewEligibilityOps for Arc<AgentRun
         let account = self.deps.git_accounts.summary(&account_id).await?;
         let user_id = match account.provider {
             GitProvider::Github => {
-                let value = github::project_github_api_get_json(
-                    &self.deps.github_http,
-                    &self.github_api_base_url,
-                    self.project_git_token(project_id).await?,
-                    "/user",
-                )
-                .await?;
+                let token = self.project_git_token_details(project_id).await?;
+                let value = self.project_github_api_get(token.as_ref(), "/user").await?;
                 value.get("id").and_then(Value::as_u64).ok_or_else(|| {
                     RuntimeError::InvalidInput(
                         "GitHub /user response missing durable user ID".to_string(),
@@ -428,13 +422,8 @@ impl projects::review::eligibility::ProjectReviewEligibilityOps for Arc<AgentRun
     }
 
     async fn github_api_get_json(&self, project_id: ProjectId, path: String) -> Result<Value> {
-        github::project_github_api_get_json(
-            &self.deps.github_http,
-            &self.github_api_base_url,
-            self.project_git_token(project_id).await?,
-            &path,
-        )
-        .await
+        let token = self.project_git_token_details(project_id).await?;
+        self.project_github_api_get(token.as_ref(), &path).await
     }
 }
 

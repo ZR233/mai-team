@@ -158,7 +158,12 @@ PL 通过 `TurnFailure` 传递错误类别、provider code、HTTP status、用�
 
 PL 在单次模型请求内部仍可重试瞬态 provider 错误，但仅限尚未产生工具副作用的阶段。内部重试耗尽后，结构化失败交给 Job scheduler。
 
-每个 Job 最多五次尝试。第一次可重试失败开启 30 分钟窗口，后续四次本地退避依次为 5 秒、30 秒、2 分钟、5 分钟，并加入确定性的正负 20% jitter。Provider `Retry-After` 更长时优先使用，但不能把新尝试安排到窗口之外。窗口只限制启动新尝试，不中断已经正常运行的尝试。
+每个 Job 最多五次尝试。第一次可重试失败开启 30 分钟窗口，后续四次本地退避依次为 5 秒、30 秒、2 分钟、5 分钟，并加入确定性的正负 20% jitter。Provider `Retry-After` 更长时优先使用。GitHub 限流的等待可以越过本地窗口，仍受五次尝试上限约束。普通重试窗口只限制启动新尝试。
+
+项目 Review 的 GitHub JSON 读取与工具共用按凭据隔离的 ETag 缓存。账号身份缓存十分钟，
+固定提交 SHA 的 Git 对象缓存一小时。PR head、CI 状态与 Review 回执每次向 GitHub 校验。
+HTTP 403 或 429 指示限流时，同一 GitHub App 安装的后续读取等待 `Retry-After` 或配额重置时间。
+没有等待时间时使用一分钟退避，普通 403 权限错误按原路径返回。
 
 Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery 若确认 PR 仍满足 eligibility，
 可以使用同一 Job 的剩余尝试预算开启新的恢复窗口。恢复不复用已经按终态清理的 Reviewer，
@@ -176,7 +181,7 @@ Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery �
 - `Running` 连续 10 分钟没有模型、工具或进程 revision 进展时取消 turn。
 - 活跃 `exec` 使用其 `timeoutSeconds + 60 秒` 与 10 分钟中的较大值。
 - GitHub 提交 sidecar 最长 2 分钟。
-- `Reconciling` 最长 5 分钟，每 10 秒查询一次。
+- `Reconciling` 通常在 5 分钟内每 10 秒查询一次。GitHub 限流期间等待配额恢复，之后继续查询已提交的回执。
 - 终态 Reviewer 清理最长 2 分钟。
 
 租约心跳更新失败时重新读取 Job：如果当前 Job 已有有效提交回执，则只停止心跳并允许 turn 正常完成收尾；其他租约丢失或读取失败场景立即取消本地尝试，避免无法确认 owner 时继续产生副作用。取消 Agent turn 会同时触发 PL 对受管 exec 进程的清理。

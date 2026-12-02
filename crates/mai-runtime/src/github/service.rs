@@ -1,18 +1,13 @@
 use std::sync::Arc;
 
+use super::{GitAccountService, GithubAppBackend, repository_packages_with_token};
+use crate::Result;
 use mai_protocol::{
     GitAccountRequest, GitAccountResponse, GitAccountSummary, GitAccountsResponse,
     GithubAppManifestStartRequest, GithubAppManifestStartResponse, GithubAppSettingsRequest,
     GithubAppSettingsResponse, GithubInstallationsResponse, GithubRepositoriesResponse,
     RepositoryPackagesResponse,
 };
-use serde_json::Value;
-
-use super::{
-    GitAccountService, GithubAppBackend, decode_github_response, github_api_url, github_headers,
-    normalize_github_api_get_path, repository_packages_with_token, retry_github_request,
-};
-use crate::{Result, RuntimeError};
 
 pub(crate) async fn list_git_accounts(
     git_accounts: &GitAccountService,
@@ -136,29 +131,4 @@ pub(crate) async fn list_github_repositories(
     github_backend
         .list_github_repositories(installation_id)
         .await
-}
-
-pub(crate) async fn project_github_api_get_json(
-    github_http: &reqwest::Client,
-    github_api_base_url: &str,
-    token: Option<String>,
-    path: &str,
-) -> Result<Value> {
-    let Some(token) = token else {
-        return Err(RuntimeError::InvalidInput(
-            "agent is not attached to a project".to_string(),
-        ));
-    };
-    let path = normalize_github_api_get_path(path)?;
-    let url = github_api_url(github_api_base_url, &path);
-    retry_github_request("read project GitHub API", || async {
-        let response = github_http
-            .get(&url)
-            .bearer_auth(&token)
-            .headers(github_headers())
-            .send()
-            .await?;
-        decode_github_response(response, "read project GitHub API").await
-    })
-    .await
 }

@@ -10,6 +10,7 @@ pub(crate) const REVIEW_JOB_RETRY_WINDOW_MINUTES: i64 = 30;
 pub(crate) const REVIEW_JOB_LEASE_SECONDS: i64 = 120;
 pub(crate) const REVIEW_JOB_HEARTBEAT_SECONDS: u64 = 15;
 const RETRY_DELAYS_SECONDS: [i64; 4] = [5, 30, 120, 300];
+pub(super) const GITHUB_RATE_LIMIT_FAILURE: &str = "github_rate_limited";
 
 pub(crate) struct NewProjectReviewJob {
     pub(crate) project_id: ProjectId,
@@ -57,7 +58,8 @@ pub(crate) fn schedule_retry(
 ) -> bool {
     let first_failure = job.first_retryable_failure_at.unwrap_or(current_time);
     let deadline = first_failure + TimeDelta::minutes(REVIEW_JOB_RETRY_WINDOW_MINUTES);
-    if job.attempt_count >= job.max_attempts || current_time >= deadline {
+    let github_rate_limited = failure.code.as_deref() == Some(GITHUB_RATE_LIMIT_FAILURE);
+    if job.attempt_count >= job.max_attempts || (!github_rate_limited && current_time >= deadline) {
         fail_job(job, failure, current_time);
         return false;
     }
@@ -73,7 +75,7 @@ pub(crate) fn schedule_retry(
         .map(|milliseconds| milliseconds.div_ceil(1_000) as i64)
         .unwrap_or_default();
     let next_attempt_at = current_time + TimeDelta::seconds(jittered.max(provider_delay));
-    if next_attempt_at > deadline {
+    if !github_rate_limited && next_attempt_at > deadline {
         fail_job(job, failure, current_time);
         return false;
     }
@@ -217,6 +219,33 @@ mod tests {
             &mut job,
             retryable_failure(Some(31 * 60 * 1_000)),
             started_at
+        ));
+        assert_eq!(ProjectReviewJobStatus::Failed, job.status);
+    }
+
+    #[test]
+    fn github_rate_limit_waits_past_local_retry_window_within_attempt_budget() {
+        let mut job = job();
+        let started_at = now();
+        job.attempt_count = 1;
+        let mut failure = retryable_failure(Some(58 * 60 * 1_000));
+        failure.category = ProjectReviewFailureCategory::Github;
+        failure.code = Some(GITHUB_RATE_LIMIT_FAILURE.to_owned());
+        failure.http_status = Some(403);
+
+        assert!(schedule_retry(&mut job, failure.clone(), started_at));
+        assert_eq!(
+            (&job.status, job.next_attempt_at),
+            (
+                &ProjectReviewJobStatus::RetryWaiting,
+                Some(started_at + TimeDelta::minutes(58)),
+            )
+        );
+        job.attempt_count = job.max_attempts;
+        assert!(!schedule_retry(
+            &mut job,
+            failure,
+            started_at + TimeDelta::minutes(58)
         ));
         assert_eq!(ProjectReviewJobStatus::Failed, job.status);
     }

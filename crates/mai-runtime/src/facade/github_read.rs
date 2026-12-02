@@ -1,6 +1,6 @@
 //! GitHub 只读工具的响应投影；JSON 查询仍使用条件请求缓存。
 
-use crate::github::GithubGetCache;
+use crate::github::{GithubGetCache, GithubReadAuth};
 use crate::turn::product_tools::{GithubApiExecution, GithubApiRequest, GithubOutputKind};
 use crate::{Result, RuntimeError};
 
@@ -8,7 +8,7 @@ pub(super) async fn execute(
     cache: &GithubGetCache,
     client: &reqwest::Client,
     api_base: &str,
-    token: &str,
+    auth: GithubReadAuth<'_>,
     request: &GithubApiRequest,
 ) -> Result<GithubApiExecution> {
     let path = crate::github::normalize_github_api_get_path(&request.path)?;
@@ -18,15 +18,16 @@ pub(super) async fn execute(
         if !request.fields.is_empty() {
             return Err(RuntimeError::InvalidInput("Actions 日志是文本；fields 仅用于 JSON 响应，完整日志请通过 read_tool_artifact 分段读取".to_owned()));
         }
-        let text = crate::github::retry_github_request("read Actions logs", || async {
-            mai_github::read_actions_log(client, api_base, token, &target)
-                .await
-                .map_err(log_error)
-        })
-        .await?;
+        let text = cache
+            .request(api_base, auth, "read Actions logs", || async {
+                mai_github::read_actions_log(client, api_base, auth.token, &target)
+                    .await
+                    .map_err(log_error)
+            })
+            .await?;
         return Ok(GithubApiExecution::new(text, GithubOutputKind::ActionsLog));
     }
-    let value = cache.get(client, api_base, token, &path).await?;
+    let value = cache.get(client, api_base, auth, &path).await?;
     let full_output = serde_json::to_string(&super::project_github::select_github_fields(
         value,
         &request.fields,
@@ -86,7 +87,10 @@ mod tests {
             &GithubGetCache::default(),
             &reqwest::Client::new(),
             &format!("http://{address}"),
-            "test-token",
+            GithubReadAuth {
+                token: "test-token",
+                installation_id: None,
+            },
             &request,
         )
         .await

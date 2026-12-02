@@ -1,33 +1,40 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
-use reqwest::header::{ETAG, IF_NONE_MATCH};
+use reqwest::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::time::{Duration, Instant};
 
-use super::{decode_github_response, github_api_url, github_headers, retry_github_request};
+use super::rate_limit::{GithubReadAuth, GithubReadCooldown};
+use super::{
+    decode_github_response, github_api_url, github_headers, normalize_github_api_get_path,
+};
 use crate::{Result, RuntimeError};
 
-const MAX_CACHE_ENTRIES: usize = 64;
-const MAX_CACHE_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1024;
+const MAX_CACHE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    etag: String,
-    value: Value,
+    etag: Option<String>,
+    value: Arc<Value>,
     body_bytes: usize,
+    fetched_at: Instant,
 }
 
 impl CacheEntry {
-    fn new(etag: String, value: Value) -> Option<Self> {
+    fn new(etag: Option<String>, value: Arc<Value>) -> Option<Self> {
         let mut counter = ByteCounter::default();
-        serde_json::to_writer(&mut counter, &value).ok()?;
+        serde_json::to_writer(&mut counter, value.as_ref()).ok()?;
         Some(Self {
             etag,
             value,
             body_bytes: counter.bytes,
+            fetched_at: Instant::now(),
         })
     }
 }
@@ -108,13 +115,15 @@ impl CacheState {
     }
 }
 
-/// GitHub GET 的条件请求缓存。
+/// 共享 GitHub GET 缓存。只有身份与提交 SHA 对应的 Git 对象有本地有效期。
 ///
-/// 缓存仅保存无 secret 的响应与 ETag；token 只参与哈希键，写入后下一次 GET
-/// 仍会向 GitHub 发起条件请求，因此不会把本地 TTL 当作一致性来源。
+/// PR、检查状态和 Review 回执每次访问仍向 GitHub 验证。响应以凭据隔离，
+/// 配额冷却按安装隔离，因此安装令牌轮换后仍保留服务端要求的等待时间。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GithubGetCache {
     state: Arc<RwLock<CacheState>>,
+    stable_reads: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+    cooldown: GithubReadCooldown,
     limits: CacheLimits,
 }
 
@@ -123,61 +132,128 @@ impl GithubGetCache {
         &self,
         client: &reqwest::Client,
         api_base_url: &str,
-        token: &str,
+        auth: GithubReadAuth<'_>,
         path: &str,
     ) -> Result<Value> {
-        let key =
-            any_agent::context::content_hash(format!("{api_base_url}\0{path}\0{token}").as_bytes());
+        let path = normalize_github_api_get_path(path)?;
+        let url = github_api_url(api_base_url, &path);
+        let key = any_agent::context::content_hash(format!("{url}\0{}", auth.token).as_bytes());
+        let ttl = stable_read_ttl(&path);
+        let _stable_read = if ttl.is_some() {
+            let lock = {
+                let mut reads = self.stable_reads.lock().expect("GitHub stable read lock");
+                reads.retain(|_, lock| lock.strong_count() > 0);
+                if let Some(lock) = reads.get(&key).and_then(Weak::upgrade) {
+                    lock
+                } else {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    reads.insert(key.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            };
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
         let cached = self.state.write().await.get(&key);
-        let (not_modified, etag, value) =
-            retry_github_request("read cached project GitHub API", || {
-                let cached = cached.clone();
+        if let Some(entry) = &cached
+            && ttl.is_some_and(|ttl| entry.fetched_at.elapsed() < ttl)
+        {
+            return Ok(entry.value.as_ref().clone());
+        }
+        let (updated, value) = self
+            .request(api_base_url, auth, "read project GitHub API", || {
+                let cached = &cached;
+                let url = &url;
                 async move {
                     let mut request = client
-                        .get(github_api_url(api_base_url, path))
-                        .bearer_auth(token)
+                        .get(url)
+                        .bearer_auth(auth.token)
                         .headers(github_headers());
-                    if let Some(cached) = &cached {
-                        request = request.header(IF_NONE_MATCH, &cached.etag);
+                    if let Some(etag) = cached.as_ref().and_then(|entry| entry.etag.as_ref()) {
+                        request = request.header(IF_NONE_MATCH, etag);
                     }
                     let response = request.send().await?;
                     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                        return cached
-                            .map(|entry| (true, None, entry.value))
-                            .ok_or_else(|| {
-                                RuntimeError::InvalidInput(
-                                    "GitHub returned 304 without a matching cached response"
-                                        .to_string(),
-                                )
-                            });
+                        let mut entry = cached.clone().ok_or_else(|| {
+                            RuntimeError::InvalidInput(
+                                "GitHub returned 304 without a matching cached response"
+                                    .to_string(),
+                            )
+                        })?;
+                        entry.fetched_at = Instant::now();
+                        return Ok((Some(entry.clone()), entry.value));
                     }
                     let etag = response
                         .headers()
                         .get(ETAG)
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_string);
-                    let value: Value =
-                        decode_github_response(response, "read project GitHub API").await?;
-                    Ok((false, etag, value))
+                    let no_store = response
+                        .headers()
+                        .get_all(CACHE_CONTROL)
+                        .iter()
+                        .any(|header| {
+                            header.to_str().is_ok_and(|value| {
+                                value.split(',').any(|directive| {
+                                    directive.trim().eq_ignore_ascii_case("no-store")
+                                })
+                            })
+                        });
+                    let value = Arc::new(
+                        decode_github_response(response, "read project GitHub API").await?,
+                    );
+                    let entry = if !no_store && (etag.is_some() || ttl.is_some()) {
+                        CacheEntry::new(etag, Arc::clone(&value))
+                    } else {
+                        None
+                    };
+                    Ok((entry, value))
                 }
             })
             .await?;
-        if !not_modified {
-            match etag {
-                Some(etag) => {
-                    let mut state = self.state.write().await;
-                    match CacheEntry::new(etag, value.clone()) {
-                        Some(entry) => state.insert(key, entry, self.limits),
-                        None => state.remove(&key),
-                    }
-                }
-                None => {
-                    self.state.write().await.remove(&key);
-                }
+        {
+            let mut state = self.state.write().await;
+            match updated {
+                Some(entry) => state.insert(key, entry, self.limits),
+                None => state.remove(&key),
             }
         }
-        Ok(value)
+        Ok(value.as_ref().clone())
     }
+
+    pub(crate) async fn request<T, Request, RequestFuture>(
+        &self,
+        api_base: &str,
+        auth: GithubReadAuth<'_>,
+        operation: &str,
+        request: Request,
+    ) -> Result<T>
+    where
+        Request: FnMut() -> RequestFuture,
+        RequestFuture: Future<Output = Result<T>>,
+    {
+        self.cooldown
+            .request(api_base, auth, operation, request)
+            .await
+    }
+}
+
+fn stable_read_ttl(path: &str) -> Option<Duration> {
+    if path == "/user" {
+        return Some(Duration::from_secs(10 * 60));
+    }
+    let mut segments = path.strip_prefix("/repos/")?.split('/');
+    segments.next()?;
+    segments.next()?;
+    if segments.next()? != "commits" {
+        return None;
+    }
+    let sha = segments.next()?;
+    (segments.next().is_none()
+        && sha.len() == 40
+        && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(Duration::from_secs(60 * 60))
 }
 
 #[cfg(test)]
@@ -186,6 +262,55 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    const AUTH: GithubReadAuth<'static> = GithubReadAuth {
+        token: "secret",
+        installation_id: None,
+    };
+
+    #[tokio::test]
+    async fn concurrent_reads_of_same_identity_use_one_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            assert!(request.starts_with(b"GET /user HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"id\":42}",
+                )
+                .await
+                .unwrap();
+        });
+        let cache = GithubGetCache::default();
+        let client = reqwest::Client::new();
+        let (first, second) = tokio::join!(
+            cache.get(&client, &base_url, AUTH, "/user"),
+            cache.get(&client, &base_url, AUTH, "/user"),
+        );
+        assert_eq!(
+            (first.unwrap(), second.unwrap()),
+            (serde_json::json!({"id": 42}), serde_json::json!({"id": 42})),
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn ttl_requires_an_exact_commit_sha_and_excludes_mutable_review_signals() {
+        let sha = "1c2e81e91a23e2f2a225e2b0a3aec2a74c4687dd";
+        assert!(stable_read_ttl(&format!("/repos/o/r/commits/{sha}")).is_some());
+        for path in [
+            format!("/repos/o/r/commits/{sha}/check-runs"),
+            format!("/repos/o/r/commits/{sha}/status"),
+            "/repos/o/r/commits/main".to_owned(),
+            "/repos/o/r/pulls/1".to_owned(),
+            "/repos/o/r/pulls/1/reviews".to_owned(),
+        ] {
+            assert!(stable_read_ttl(&path).is_none(), "{path}");
+        }
+    }
 
     #[tokio::test]
     async fn second_get_sends_etag_and_reuses_not_modified_body() {
@@ -226,11 +351,11 @@ mod tests {
         let base_url = format!("http://{address}");
 
         let first = cache
-            .get(&client, &base_url, "secret", "/repos/o/r/pulls/1")
+            .get(&client, &base_url, AUTH, "/repos/o/r/pulls/1")
             .await
             .expect("first GitHub GET");
         let second = cache
-            .get(&client, &base_url, "secret", "/repos/o/r/pulls/1")
+            .get(&client, &base_url, AUTH, "/repos/o/r/pulls/1")
             .await
             .expect("conditional GitHub GET");
         let requests = server.await.expect("mock server joins");
@@ -288,7 +413,7 @@ mod tests {
                 .get(
                     &client,
                     &base_url,
-                    "secret",
+                    AUTH,
                     &format!("/repos/o/r/pulls/{index}"),
                 )
                 .await
@@ -313,14 +438,20 @@ mod tests {
 
         state.insert(
             "first".to_string(),
-            CacheEntry::new("\"v1\"".to_string(), serde_json::json!("1234567890"))
-                .expect("serialize first entry"),
+            CacheEntry::new(
+                Some("\"v1\"".to_string()),
+                Arc::new(serde_json::json!("1234567890")),
+            )
+            .expect("serialize first entry"),
             limits,
         );
         state.insert(
             "second".to_string(),
-            CacheEntry::new("\"v2\"".to_string(), serde_json::json!("abcdefghij"))
-                .expect("serialize second entry"),
+            CacheEntry::new(
+                Some("\"v2\"".to_string()),
+                Arc::new(serde_json::json!("abcdefghij")),
+            )
+            .expect("serialize second entry"),
             limits,
         );
 
@@ -344,8 +475,10 @@ mod tests {
         state.insert(
             "oversized".to_string(),
             CacheEntry::new(
-                "\"large\"".to_string(),
-                serde_json::json!("x".repeat(MAX_CACHE_ENTRY_BODY_BYTES + 1)),
+                Some("\"large\"".to_string()),
+                Arc::new(serde_json::json!(
+                    "x".repeat(MAX_CACHE_ENTRY_BODY_BYTES + 1)
+                )),
             )
             .expect("serialize oversized entry"),
             CacheLimits::default(),
