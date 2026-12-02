@@ -841,7 +841,7 @@ mod tests {
         // 主体命令持续输出（只用 shell 内建，不依赖 yes 等外部命令）；
         // 容器内终止命令（argv 里带 PID 台账检查）直接成功退出。
         let script = fake_docker_script(&format!(
-            "printf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n  *\"test -r /tmp/mai-capture-\"*) exit 0 ;;\nesac\nwhile :; do printf '0123456789abcdef'; done\n",
+            "printf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n  *\"stop_tree()\"*\"/tmp/mai-capture-\"*) exit 0 ;;\nesac\nwhile :; do printf '0123456789abcdef'; done\n",
             shell_quote_word(&calls.display().to_string())
         ));
         let client = DockerClient::new_with_binary("unused-image", script.to_string_lossy());
@@ -898,7 +898,7 @@ mod tests {
         assert!(
             calls
                 .lines()
-                .any(|line| line.contains("test -r /tmp/mai-capture-")),
+                .any(|line| line.contains("IFS= read -r pid < /tmp/mai-capture-")),
             "必须向容器下发进程组终止命令：{calls}"
         );
     }
@@ -911,7 +911,7 @@ mod tests {
         fs::create_dir_all(&stdout_path).expect("mkdir stdout path");
         let stderr_path = dir.join("stderr.txt");
         let script = fake_docker_script(
-            "case \"$*\" in\n  *\"test -r /tmp/mai-capture-\"*) exit 0 ;;\nesac\nexec sleep 30\n",
+            "case \"$*\" in\n  *\"stop_tree()\"*\"/tmp/mai-capture-\"*) exit 0 ;;\nesac\nexec sleep 30\n",
         );
         let client = DockerClient::new_with_binary("unused-image", script.to_string_lossy());
 
