@@ -10,10 +10,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use any_agent::tool::opaque::Registration;
 use mai_protocol::{AgentId, AgentRole, AgentSummary};
-use pl_core::tool::opaque::Registration;
 use pl_protocol::{AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode};
-use pl_tool::exec::CommandAccess;
 use pl_tool::workspace::{AgentWorkspace, ToolWorkspace, WorkspaceBoundary, WorkspaceMutability};
 
 use crate::thread_resources::{MaiResourceStore, thread_resources_root};
@@ -34,7 +33,6 @@ pub(crate) struct MaiThreadWorkspaceTools {
     commands: Arc<MaiCommandBackend>,
     archive: Arc<MaiResourceStore>,
     files: Arc<MaiWorkspaceFileBackend>,
-    access: CommandAccess,
 }
 
 impl MaiThreadWorkspaceTools {
@@ -53,11 +51,6 @@ impl MaiThreadWorkspaceTools {
     ) -> Result<Self> {
         let lease = runtime.environment_lease(agent_id).await?;
         let workspace = agent_workspace(summary);
-        let access = match workspace.boundary() {
-            WorkspaceBoundary::Confined => CommandAccess::WorkspaceOnly,
-            WorkspaceBoundary::HostPermitted => CommandAccess::HostGranted,
-        };
-        let root = workspace.root().to_path_buf();
         let container = Arc::new(MaiContainerBackend::new(
             Arc::clone(&runtime),
             Arc::clone(&lease),
@@ -82,7 +75,7 @@ impl MaiThreadWorkspaceTools {
         let commands = Arc::new(MaiCommandBackend::new(
             Arc::clone(&runtime),
             lease,
-            root.clone(),
+            &workspace,
         ));
         let archive = Arc::new(MaiResourceStore::new(thread_resources_root(
             &runtime.artifact_files_root,
@@ -92,8 +85,17 @@ impl MaiThreadWorkspaceTools {
             commands,
             archive,
             files,
-            access,
         })
+    }
+
+    /// 根装配为当前任务提供 exec capability；调用前仍须完成宿主工具授权。
+    pub(crate) fn commands(&self) -> &Arc<MaiCommandBackend> {
+        &self.commands
+    }
+
+    /// 独立文件工具使用同一份冻结策略；克隆仅复制 capability，不另建环境或放宽授权。
+    pub(crate) fn file_capability(&self) -> MaiWorkspaceFileBackend {
+        self.files.as_ref().clone()
     }
 }
 
@@ -102,7 +104,6 @@ impl std::fmt::Debug for MaiThreadWorkspaceTools {
         formatter
             .debug_struct("MaiThreadWorkspaceTools")
             .field("workspace", &self.workspace)
-            .field("access", &self.access)
             .finish_non_exhaustive()
     }
 }
@@ -116,7 +117,7 @@ impl ThreadWorkspaceTools for MaiThreadWorkspaceTools {
         command_registrations(
             Arc::clone(&self.commands),
             Arc::clone(&self.archive),
-            self.access,
+            self.workspace.clone(),
         )
     }
 

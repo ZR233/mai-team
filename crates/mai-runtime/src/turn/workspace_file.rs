@@ -1,17 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mai_docker::shell_quote_word;
 use mai_references::AgentEnvironmentLease;
 use pl_protocol::PureError;
 use pl_tool::container::{ContainerBackend, ContainerExecRequest};
-use pl_tool::shell::shell_quote_word;
 use pl_tool::workspace::{AgentWorkspace, WorkspaceBoundary};
 use pl_tool::workspace_file::{
-    ContainerWorkspaceFileBackend, WorkspaceFileBackend, WorkspaceFileListRequest,
-    WorkspaceFileListResult, WorkspaceFileReadBytesRequest, WorkspaceFileReadRequest,
-    WorkspaceFileRemoveRequest, WorkspaceFileStat, WorkspaceFileStatRequest,
-    WorkspaceFileWriteRequest,
+    ContainerWorkspaceFileBackend, WorkspaceFileBackend, WorkspaceFileReadBytesRequest,
+    WorkspaceFileReadRequest, WorkspaceFileRemoveRequest, WorkspaceFileStat,
+    WorkspaceFileStatRequest, WorkspaceFileWriteRequest,
 };
+
+#[path = "workspace_file_list.rs"]
+mod listing;
+#[path = "workspace_file_sdk.rs"]
+mod sdk;
+pub(crate) use listing::{WorkspaceFileListRequest, WorkspaceFileListResult};
 
 use super::container::{
     ContainerWritePolicy, MaiContainerBackend, normalize_container_path, path_is_within,
@@ -70,7 +75,7 @@ impl MaiWorkspaceFileBackend {
     /// 在容器内解析一个已归一化容器路径的最终形态；解析失败显式报错，不降级成未校验路径。
     async fn resolve_in_container(&self, lexical: &str, tool: &str) -> pl_protocol::Result<String> {
         let command = format!(
-            "resolved=$(readlink -f -- {path}) || exit 2; printf '%s' \"$resolved\"",
+            "resolved=$(readlink -m -- {path}) || exit 2; printf '%s' \"$resolved\"",
             path = shell_quote_word(lexical),
         );
         let output = self
@@ -161,14 +166,7 @@ impl WorkspaceFileBackend for MaiWorkspaceFileBackend {
         let path = self
             .resolve_write(&request.path, request.cwd.as_deref())
             .await?;
-        self.inner
-            .write_text(WorkspaceFileWriteRequest {
-                mode: request.mode,
-                path,
-                cwd: Some("/".to_string()),
-                content: request.content,
-            })
-            .await
+        sdk::write_resolved(self, path, request).await
     }
 
     async fn remove_file(&self, request: WorkspaceFileRemoveRequest) -> pl_protocol::Result<()> {
@@ -183,21 +181,10 @@ impl WorkspaceFileBackend for MaiWorkspaceFileBackend {
             .await
     }
 
-    async fn list(
-        &self,
-        request: WorkspaceFileListRequest,
-    ) -> pl_protocol::Result<WorkspaceFileListResult> {
-        let path = self
-            .resolve_read(&request.path, request.cwd.as_deref())
-            .await?;
+    async fn create_directory(&self, path: String, cwd: Option<String>) -> pl_protocol::Result<()> {
+        let path = self.resolve_write(&path, cwd.as_deref()).await?;
         self.inner
-            .list(WorkspaceFileListRequest {
-                path,
-                cwd: Some("/".to_string()),
-                glob: request.glob,
-                max_files: request.max_files,
-                include_dirs: request.include_dirs,
-            })
+            .create_directory(path, Some("/".to_owned()))
             .await
     }
 }
@@ -218,11 +205,16 @@ impl WorkspaceFilePolicy {
             WorkspaceBoundary::Confined => vec![workspace.root().to_path_buf()],
         };
         read_roots.extend(read_only_roots);
-        let writable_roots = match (workspace.boundary(), workspace.writable_paths()) {
-            (WorkspaceBoundary::HostPermitted, None) => vec![PathBuf::from("/")],
-            (_, Some(paths)) => paths.to_vec(),
-            (WorkspaceBoundary::Confined, None) => vec![workspace.root().to_path_buf()],
-        };
+        let writable_roots =
+            if workspace.mutability() == pl_tool::workspace::WorkspaceMutability::ReadOnly {
+                Vec::new()
+            } else {
+                match (workspace.boundary(), workspace.writable_paths()) {
+                    (WorkspaceBoundary::HostPermitted, None) => vec![PathBuf::from("/")],
+                    (_, Some(paths)) => paths.to_vec(),
+                    (WorkspaceBoundary::Confined, None) => vec![workspace.root().to_path_buf()],
+                }
+            };
         Self::new(workspace.root().to_path_buf(), read_roots, writable_roots)
     }
 
@@ -311,6 +303,12 @@ mod tests {
         assert!(
             unmounted
                 .resolve_read("/project/repo/AGENTS.md", None, "read_file")
+                .is_err()
+        );
+        assert!(
+            policy
+                .write_policy
+                .authorize(Path::new("/workspace/repo/file"))
                 .is_err()
         );
     }
