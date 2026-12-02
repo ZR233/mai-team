@@ -12,7 +12,7 @@ use crate::projects::review::target::{
     ProjectReviewRequest, ProjectReviewTargetOps, ResolvedProjectReviewTarget,
     resolve_project_review_target,
 };
-use crate::projects::workspace::{ProjectRepositoryReviewTarget, ProjectRepositoryRevision};
+use crate::projects::workspace::ProjectRepositoryRevision;
 use crate::{Result, RuntimeError};
 use uuid::Uuid;
 
@@ -78,10 +78,7 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
     fn ensure_project_reviewer_container(
         &self,
         agent_id: AgentId,
-        run_id: Uuid,
-        target: ResolvedProjectReviewTarget,
-        project_revision: ProjectRepositoryRevision,
-        repository_view: crate::projects::review::context::ProjectRepositoryView,
+        context: Arc<ProjectReviewContext>,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn delete_project_review_context(
@@ -197,13 +194,7 @@ async fn prepare_project_reviewer_inner(
                 system_prompt: Some(super::project_reviewer_system_prompt(&context)),
             },
             ContainerSource::ProjectReviewWorkspace {
-                run_id,
-                target: ProjectRepositoryReviewTarget {
-                    pr: target.pr,
-                    head_sha: target.head_sha.clone(),
-                },
-                revision: project_revision.clone(),
-                repository_view: context.repository_view.clone(),
+                context: Arc::clone(&context),
             },
             maintainer_summary.task_id,
             Some(project_id),
@@ -224,28 +215,6 @@ async fn prepare_project_reviewer_inner(
             return Err(error);
         }
     };
-    if let Err(error) = ops
-        .attach_project_review_context(agent.id, Arc::clone(&context))
-        .await
-    {
-        let delete_error = ops.delete_agent(agent.id).await.err();
-        let cleanup_error = ops
-            .delete_project_review_context(project_id, context)
-            .await
-            .err();
-        if delete_error.is_some() || cleanup_error.is_some() {
-            return Err(RuntimeError::InvalidInput(format!(
-                "review context attachment failed: {error}; reviewer cleanup: {}; context cleanup: {}",
-                delete_error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "ok".to_string()),
-                cleanup_error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "ok".to_string())
-            )));
-        }
-        return Err(error);
-    }
     Ok(PreparedProjectReviewer {
         agent,
         target,
@@ -317,14 +286,8 @@ pub(crate) async fn resume_project_reviewer(
             ));
         }
         // 工具装配依赖容器与 MCP generation；重启后必须先恢复这些物理资源。
-        ops.ensure_project_reviewer_container(
-            reviewer_id,
-            job_id,
-            context.target.clone(),
-            context.project_revision.clone(),
-            context.repository_view.clone(),
-        )
-        .await?;
+        ops.ensure_project_reviewer_container(reviewer_id, Arc::clone(&context))
+            .await?;
         ops.ensure_project_reviewer_thread(reviewer_id).await?;
         return Ok(PreparedProjectReviewer {
             agent: ops.agent_summary(reviewer_id).await?,
@@ -338,16 +301,20 @@ pub(crate) async fn resume_project_reviewer(
     let context = ops
         .create_project_review_context(project_id, job_id, target.clone(), project_revision.clone())
         .await?;
-    ops.attach_project_review_context(reviewer_id, Arc::clone(&context))
+    if let Err(error) = ops
+        .attach_project_review_context(reviewer_id, Arc::clone(&context))
+        .await
+    {
+        // 旧 Agent 及历史继续保留；尚未交给 Agent 的新快照仍由本次恢复负责回收。
+        if let Err(cleanup_error) = ops.delete_project_review_context(project_id, context).await {
+            return Err(RuntimeError::InvalidInput(format!(
+                "review context attachment failed: {error}; context cleanup failed: {cleanup_error}"
+            )));
+        }
+        return Err(error);
+    }
+    ops.ensure_project_reviewer_container(reviewer_id, Arc::clone(&context))
         .await?;
-    ops.ensure_project_reviewer_container(
-        reviewer_id,
-        job_id,
-        target.clone(),
-        project_revision.clone(),
-        context.repository_view.clone(),
-    )
-    .await?;
     ops.ensure_project_reviewer_thread(reviewer_id).await?;
     Ok(PreparedProjectReviewer {
         agent: ops.agent_summary(reviewer_id).await?,
@@ -452,6 +419,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum PreparationFailure {
+        None,
         Create,
         Attach,
     }
@@ -585,8 +553,8 @@ mod tests {
             assert!(!prompt.contains("/tmp/mai-review-findings.md"));
             assert!(matches!(
                 source,
-                ContainerSource::ProjectReviewWorkspace { repository_view, .. }
-                    if repository_view == self.context.repository_view
+                ContainerSource::ProjectReviewWorkspace { context }
+                    if Arc::ptr_eq(&context, &self.context)
             ));
             if matches!(self.failure, PreparationFailure::Create) {
                 return Err(RuntimeError::InvalidInput("create failed".to_string()));
@@ -624,11 +592,9 @@ mod tests {
         async fn ensure_project_reviewer_container(
             &self,
             _agent_id: mai_protocol::AgentId,
-            _run_id: Uuid,
-            _target: ResolvedProjectReviewTarget,
-            _project_revision: ProjectRepositoryRevision,
-            _repository_view: crate::projects::review::context::ProjectRepositoryView,
+            context: Arc<ProjectReviewContext>,
         ) -> Result<()> {
+            assert!(Arc::ptr_eq(&context, &self.context));
             self.operations.lock().await.push("ensure_container");
             Ok(())
         }
@@ -763,16 +729,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_attach_failure_deletes_reviewer_and_context() {
+    async fn resume_context_attach_failure_preserves_existing_reviewer() {
         let ops = fake_reviewer_ops(PreparationFailure::Attach);
 
-        let error = prepare_project_reviewer(
+        let error = super::resume_project_reviewer(
             &ops,
             ops.project.id,
-            Uuid::new_v4(),
+            ops.context.run_id,
+            ops.reviewer.id,
             ProjectReviewRequest {
                 pr: 24,
-                head_sha_hint: None,
+                head_sha_hint: Some("head-sha".into()),
             },
         )
         .await
@@ -781,13 +748,28 @@ mod tests {
         assert!(error.to_string().contains("attach failed"));
         assert_eq!(
             *ops.operations.lock().await,
-            vec![
-                "create_context",
-                "create_agent",
-                "attach_context",
-                "delete_agent",
-                "delete_context",
-            ]
+            vec!["create_context", "attach_context", "delete_context"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_reviewer_creation_receives_the_complete_frozen_context() {
+        let ops = fake_reviewer_ops(PreparationFailure::None);
+        let prepared = prepare_project_reviewer(
+            &ops,
+            ops.project.id,
+            ops.context.run_id,
+            ProjectReviewRequest {
+                pr: 24,
+                head_sha_hint: Some("head-sha".into()),
+            },
+        )
+        .await
+        .expect("新建路径在装配工具前就必须具备冻结上下文");
+        assert_eq!(prepared.agent.id, ops.reviewer.id);
+        assert_eq!(
+            *ops.operations.lock().await,
+            vec!["create_context", "create_agent"]
         );
     }
 
