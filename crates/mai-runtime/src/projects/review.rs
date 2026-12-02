@@ -1,6 +1,7 @@
 use mai_protocol::{
-    AgentRole, ProjectReviewDecision, ProjectReviewFailure, ProjectReviewOutcome,
-    ProjectReviewStatus,
+    AgentRole, BudgetLimitKind, ProjectReviewDecision, ProjectReviewFailure,
+    ProjectReviewFailureCategory, ProjectReviewOutcome, ProjectReviewStatus, RetryDisposition,
+    TurnState,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -329,7 +330,7 @@ pub(crate) fn project_review_error_is_retryable(error: &str) -> bool {
     false
 }
 
-/// 把一次等待 reviewer Thread 稳定的 canonical 结果投影成 review cycle 结果。
+/// 将 SDK 已提交的终态经 Mai Turn 投影转换为审查结果。
 ///
 /// 只有在最近一条已提交的终态 Turn 是 Completed 时才返回 `None`，表示还需要解析 reviewer 的最终
 /// JSON；Queued/Running 或不存在的 Turn 表示等待到的稳定状态没有可用的终态事实。
@@ -339,39 +340,39 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
     let Some(last_turn) = outcome.last_turn.as_ref() else {
         return Some(review_cycle_result_without_turn_outcome());
     };
-    let (error, failure) = match &last_turn.state {
-        pl_protocol::TurnState::Completed(_) => return None,
-        pl_protocol::TurnState::Queued(_) | pl_protocol::TurnState::Running(_) => {
+    let failure = match &last_turn.state {
+        TurnState::Completed(_) => return None,
+        TurnState::Queued(_) | TurnState::Running(_) => {
             return Some(review_cycle_result_without_turn_outcome());
         }
-        pl_protocol::TurnState::Cancelled(_) => (
-            "reviewer turn was cancelled".to_string(),
-            Some(ProjectReviewFailure {
-                category: mai_protocol::ProjectReviewFailureCategory::Internal,
-                code: Some("review_turn_cancelled".to_string()),
+        TurnState::Cancelled(_) => ProjectReviewFailure {
+            category: ProjectReviewFailureCategory::Internal,
+            code: Some("review_turn_cancelled".to_string()),
+            http_status: None,
+            message: "reviewer turn was cancelled".to_string(),
+            retry: RetryDisposition::Retryable {
+                retry_after_ms: None,
+            },
+        },
+        TurnState::Failed(state) => state.failure().clone().into(),
+        TurnState::BudgetLimited(state) => {
+            // 审查记录保留原有的预算名称，供 API 与已保存日志对照。
+            let budget = match state.limit.kind {
+                BudgetLimitKind::ModelStep => "modelStep",
+                BudgetLimitKind::ToolCall => "toolCall",
+                BudgetLimitKind::Wait => "wait",
+                BudgetLimitKind::WallClock => "wallClock",
+                BudgetLimitKind::AgentCount => "agentCount",
+                BudgetLimitKind::AgentDepth => "agentDepth",
+                BudgetLimitKind::Finalization => "finalization",
+            };
+            ProjectReviewFailure {
+                category: ProjectReviewFailureCategory::Timeout,
+                code: Some("review_turn_budget_limited".to_string()),
                 http_status: None,
-                message: "reviewer turn was cancelled".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
-                    retry_after_ms: None,
-                },
-            }),
-        ),
-        pl_protocol::TurnState::Failed(state) => (
-            state.failure().message.clone(),
-            Some(state.failure().clone().into()),
-        ),
-        pl_protocol::TurnState::BudgetLimited(state) => {
-            let error = format!("budget limited by {} budget", state.limit().kind.as_str());
-            (
-                error.clone(),
-                Some(ProjectReviewFailure {
-                    category: mai_protocol::ProjectReviewFailureCategory::Timeout,
-                    code: Some("review_turn_budget_limited".to_string()),
-                    http_status: None,
-                    message: error,
-                    retry: pl_protocol::RetryDisposition::Permanent,
-                }),
-            )
+                message: format!("budget limited by {budget} budget"),
+                retry: RetryDisposition::Permanent,
+            }
         }
     };
     Some(ProjectReviewCycleResult {
@@ -379,8 +380,8 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
         review_event: None,
         pr: None,
         summary: Some("Review could not be completed.".to_string()),
-        error: Some(error),
-        failure,
+        error: Some(failure.message.clone()),
+        failure: Some(failure),
     })
 }
 
@@ -1061,12 +1062,12 @@ mod tests {
 
     #[test]
     fn failed_reviewer_turn_becomes_failure_result() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Failed(
+            mai_protocol::FailedTurnState::new(
                 None,
                 1,
-                pl_protocol::TurnFailure::permanent(
-                    pl_protocol::TurnFailureCategory::Internal,
+                mai_protocol::TurnFailure::permanent(
+                    mai_protocol::TurnFailureCategory::Internal,
                     "container command timed out",
                 ),
             ),
@@ -1086,18 +1087,18 @@ mod tests {
 
     #[test]
     fn overloaded_turn_failure_stays_structured_across_runtime_boundary() {
-        let failure = pl_protocol::TurnFailure {
-            category: pl_protocol::TurnFailureCategory::ProviderCapacity,
+        let failure = mai_protocol::TurnFailure {
+            category: mai_protocol::TurnFailureCategory::ProviderCapacity,
             provider_kind: None,
             code: Some("server_is_overloaded".to_string()),
-            http_status: None,
+            http_status: Some(529),
             message: "The server is overloaded".to_string(),
-            retry: pl_protocol::RetryDisposition::Retryable {
+            retry: mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(30_000),
             },
         };
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(None, 1, failure),
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Failed(
+            mai_protocol::FailedTurnState::new(None, 1, failure),
         ));
 
         let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
@@ -1108,9 +1109,9 @@ mod tests {
             Some(ProjectReviewFailure {
                 category: mai_protocol::ProjectReviewFailureCategory::ProviderCapacity,
                 code: Some("server_is_overloaded".to_string()),
-                http_status: None,
+                http_status: Some(529),
                 message: "The server is overloaded".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(30_000),
                 },
             })
@@ -1119,41 +1120,52 @@ mod tests {
 
     #[test]
     fn budget_limited_turn_does_not_resend_review_input() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::BudgetLimited(
-            pl_protocol::BudgetLimitedTurnState::new(
-                None,
-                1,
-                pl_protocol::BudgetLimitSnapshot {
-                    kind: pl_protocol::BudgetLimitKind::WallClock,
-                    usage: pl_protocol::BudgetUsage::default(),
-                },
-                pl_protocol::TurnRolloverOutcome::NotAttempted,
+        for (kind, message) in [
+            (
+                mai_protocol::BudgetLimitKind::ModelStep,
+                "budget limited by modelStep budget",
             ),
-        ));
+            (
+                mai_protocol::BudgetLimitKind::WallClock,
+                "budget limited by wallClock budget",
+            ),
+        ] {
+            let wait_outcome = test_wait_outcome(TurnState::BudgetLimited(
+                mai_protocol::BudgetLimitedTurnState::new(
+                    None,
+                    1,
+                    mai_protocol::BudgetLimitSnapshot {
+                        kind,
+                        usage: mai_protocol::BudgetUsage::default(),
+                    },
+                    mai_protocol::TurnRolloverOutcome::NotAttempted,
+                ),
+            ));
 
-        let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
-            .expect("budget-limited reviewer should report a terminal failure");
+            let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
+                .expect("budget-limited reviewer should report a terminal failure");
 
-        assert_eq!(
-            Some(ProjectReviewFailure {
-                category: mai_protocol::ProjectReviewFailureCategory::Timeout,
-                code: Some("review_turn_budget_limited".to_string()),
-                http_status: None,
-                message: "budget limited by wallClock budget".to_string(),
-                retry: pl_protocol::RetryDisposition::Permanent,
-            }),
-            result.failure
-        );
+            assert_eq!(
+                Some(ProjectReviewFailure {
+                    category: ProjectReviewFailureCategory::Timeout,
+                    code: Some("review_turn_budget_limited".to_string()),
+                    http_status: None,
+                    message: message.to_string(),
+                    retry: RetryDisposition::Permanent,
+                }),
+                result.failure
+            );
+        }
     }
 
     #[test]
     fn unexpected_cancelled_turn_is_a_structured_retryable_interruption() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Cancelled(
-            pl_protocol::CancelledTurnState::new(
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Cancelled(
+            mai_protocol::CancelledTurnState::new(
                 None,
                 1,
                 1,
-                pl_protocol::TurnCancellationCause::UserRequested,
+                mai_protocol::TurnCancellationCause::UserRequested,
             ),
         ));
 
@@ -1166,7 +1178,7 @@ mod tests {
                 code: Some("review_turn_cancelled".to_string()),
                 http_status: None,
                 message: "reviewer turn was cancelled".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: None,
                 },
             }),
@@ -1176,17 +1188,17 @@ mod tests {
 
     #[test]
     fn completed_reviewer_turn_does_not_skip_final_json_parsing() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Completed(
-            pl_protocol::CompletedTurnState::new(None, 1, pl_protocol::TurnCompletion::Normal),
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Completed(
+            mai_protocol::CompletedTurnState::new(None, 1, mai_protocol::TurnCompletion::Normal),
         ));
 
         assert!(project_review_cycle_result_for_wait_outcome(&wait_outcome).is_none());
     }
 
-    fn test_wait_outcome(state: pl_protocol::TurnState) -> ThreadWaitOutcome {
+    fn test_wait_outcome(state: mai_protocol::TurnState) -> ThreadWaitOutcome {
         let thread_id = "reviewer";
         ThreadWaitOutcome {
-            last_turn: Some(pl_protocol::Turn {
+            last_turn: Some(mai_protocol::Turn {
                 input_id: None,
                 id: "turn".to_string(),
                 thread_id: thread_id.to_string(),

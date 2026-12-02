@@ -664,7 +664,7 @@ mod tests {
                 code: None,
                 http_status: None,
                 message: "agent_close_requested".to_string(),
-                retry: pl_protocol::RetryDisposition::Permanent,
+                retry: mai_protocol::RetryDisposition::Permanent,
             }),
         };
 

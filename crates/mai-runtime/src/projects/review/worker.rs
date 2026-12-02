@@ -768,9 +768,9 @@ mod tests {
         ProjectReviewDecision, ProjectReviewFailureCategory, ProjectReviewHistoryStatus,
         ProjectReviewJobSource, ProjectReviewJobStatus, ProjectReviewJobSummary,
         ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewRunSummary, ProjectReviewStatus,
-        ProjectStatus, ProjectSummary, RuntimeUsageSnapshot, TurnId, now,
+        ProjectStatus, ProjectSummary, RuntimeUsageSnapshot, ThreadSnapshot, ThreadStatus, Turn,
+        TurnId, now,
     };
-    use pl_protocol::{ThreadSnapshot, ThreadStatus, Turn};
     use pretty_assertions::assert_eq;
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
@@ -1442,7 +1442,7 @@ mod tests {
                     code,
                     http_status: None,
                     message: result.error.clone().unwrap_or_default(),
-                    retry: pl_protocol::RetryDisposition::Retryable {
+                    retry: mai_protocol::RetryDisposition::Retryable {
                         retry_after_ms: None,
                     },
                 });

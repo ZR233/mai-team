@@ -588,7 +588,7 @@ pub(crate) fn retryable_review_timeout_result(
             code: Some(timeout_kind.code().to_string()),
             http_status: None,
             message: message.to_string(),
-            retry: pl_protocol::RetryDisposition::Retryable {
+            retry: mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: None,
             },
         }),
@@ -601,10 +601,10 @@ mod tests {
 
     use chrono::Utc;
     use mai_protocol::{
-        AgentResourceSnapshot, AgentResourceState, AgentSummary, ProjectCloneStatus,
-        ProjectReviewDecision, ProjectStatus, RuntimeUsageSnapshot,
+        AgentResourceSnapshot, AgentResourceState, AgentSummary, CompletedTurnState,
+        ProjectCloneStatus, ProjectReviewDecision, ProjectStatus, RuntimeUsageSnapshot, Turn,
+        TurnCompletion, TurnState,
     };
-    use pl_protocol::{CompletedTurnState, Turn, TurnCompletion, TurnState};
     use pretty_assertions::assert_eq;
     use tokio::sync::Mutex;
 

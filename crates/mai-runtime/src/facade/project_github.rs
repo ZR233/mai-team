@@ -493,7 +493,7 @@ fn invalid_inline_position_failure(message: String) -> ProjectReviewFailure {
         code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
         http_status: Some(422),
         message,
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: mai_protocol::RetryDisposition::Permanent,
     }
 }
 
@@ -644,7 +644,8 @@ mod tests {
 
     use super::{
         INVALID_INLINE_POSITION_CODE, github_inline_position_is_invalid,
-        review_body_only_fallback_is_allowed, select_github_fields,
+        invalid_inline_position_failure, review_body_only_fallback_is_allowed,
+        select_github_fields,
     };
 
     #[test]
@@ -684,13 +685,17 @@ mod tests {
         let previous = submission_intent(2);
         let mut body_only = previous.clone();
         body_only.comment_count = 0;
-        let failure = ProjectReviewFailure {
-            category: ProjectReviewFailureCategory::Github,
-            code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
-            http_status: Some(422),
-            message: "Line could not be resolved".to_string(),
-            retry: pl_protocol::RetryDisposition::Permanent,
-        };
+        let failure = invalid_inline_position_failure("Line could not be resolved".to_string());
+        assert_eq!(
+            failure,
+            ProjectReviewFailure {
+                category: ProjectReviewFailureCategory::Github,
+                code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
+                http_status: Some(422),
+                message: "Line could not be resolved".to_string(),
+                retry: mai_protocol::RetryDisposition::Permanent,
+            }
+        );
 
         assert!(!review_body_only_fallback_is_allowed(
             Some(&previous),

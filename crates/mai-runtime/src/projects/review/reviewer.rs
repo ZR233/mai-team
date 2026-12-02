@@ -226,7 +226,7 @@ fn project_reviewer_is_tombstone(reviewer: &AgentSummary) -> bool {
     reviewer.resource.state == AgentResourceState::Deleted
         || reviewer.runtime.as_ref().is_some_and(|snapshot| {
             snapshot.thread.archived
-                || matches!(snapshot.thread.status, pl_protocol::ThreadStatus::Closed)
+                || matches!(snapshot.thread.status, mai_protocol::ThreadStatus::Closed)
         })
 }
 
@@ -475,7 +475,7 @@ mod tests {
 
         async fn reviewer_model(&self) -> Result<AgentModelPreference> {
             Ok(AgentModelPreference {
-                provider: pl_model::config::ProviderId::new("provider").unwrap(),
+                provider: "provider".to_string(),
                 model: "model".to_string(),
                 effort: None,
             })
@@ -700,7 +700,7 @@ mod tests {
         let mut ops = fake_reviewer_ops(PreparationFailure::Create);
         ops.reviewer_system_prompt = Some("stale reviewer".to_string());
         ops.reviewer.resource.state = AgentResourceState::Deleted;
-        let mut runtime = pl_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
+        let mut runtime = mai_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
         runtime.thread.archived = true;
         ops.reviewer.runtime = Some(runtime);
 

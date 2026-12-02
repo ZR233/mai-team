@@ -171,8 +171,7 @@ fn jitter_seconds(base: i64, job_id: Uuid, attempt_count: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use mai_protocol::ProjectReviewFailureCategory;
-    use pl_protocol::RetryDisposition;
+    use mai_protocol::{ProjectReviewFailureCategory, RetryDisposition};
     use pretty_assertions::assert_eq;
 
     use super::*;
