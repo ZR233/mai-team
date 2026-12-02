@@ -16,7 +16,7 @@ impl AgentRuntime {
         project_id: ProjectId,
         run_id: Uuid,
         target: projects::review::target::ResolvedProjectReviewTarget,
-        project_revision: projects::workspace::ProjectRepositoryRevision,
+        mut project_revision: projects::workspace::ProjectRepositoryRevision,
     ) -> Result<Arc<ProjectReviewContext>> {
         let root = self
             .cache_root
@@ -24,7 +24,7 @@ impl AgentRuntime {
             .join(run_id.to_string());
         let stage_root = root.join("stage");
         let skills_cache_dir = root.join("skills");
-        let repository_view = ProjectRepositoryView::for_job(
+        let mut repository_view = ProjectRepositoryView::for_job(
             project_cache_volume(&project_id.to_string()),
             run_id,
             project_revision.base_sha.clone(),
@@ -32,24 +32,12 @@ impl AgentRuntime {
 
         let project = self.project(project_id).await?;
         let repo_sync_guard = project.repo_sync_lock.lock().await;
-        if let Err(error) = self
+        let preparation = self
             .create_project_review_repository_view(project_id, &repository_view)
-            .await
-        {
-            let cleanup_error = self
-                .remove_project_review_repository_view(project_id, &repository_view)
-                .await
-                .err();
-            drop(repo_sync_guard);
-            let _ = std::fs::remove_dir_all(&root);
-            if let Some(cleanup_error) = cleanup_error {
-                return Err(RuntimeError::InvalidInput(format!(
-                    "project review snapshot creation failed: {error}; snapshot cleanup failed: {cleanup_error}"
-                )));
-            }
-            return Err(error);
-        }
+            .await?;
         drop(repo_sync_guard);
+        repository_view.base_sha = preparation.base_sha.clone();
+        project_revision.base_sha = preparation.base_sha;
 
         let result = async {
             let workspace_root = repository_view.workspace_path();
@@ -108,9 +96,10 @@ impl AgentRuntime {
         if let Err(error) = result {
             let _ = std::fs::remove_dir_all(&root);
             let _repo_sync_guard = project.repo_sync_lock.lock().await;
-            if let Err(cleanup_error) = self
-                .remove_project_review_repository_view(project_id, &repository_view)
-                .await
+            if preparation.created
+                && let Err(cleanup_error) = self
+                    .remove_project_review_repository_view(project_id, &repository_view)
+                    .await
             {
                 return Err(RuntimeError::InvalidInput(format!(
                     "project review context preparation failed: {error}; snapshot cleanup failed: {cleanup_error}"
@@ -292,14 +281,30 @@ impl AgentRuntime {
         &self,
         project_id: ProjectId,
         view: &ProjectRepositoryView,
-    ) -> Result<()> {
-        self.run_project_repository_command(
-            project_id,
-            &view.volume,
-            &create_review_snapshot_command(view),
-            "review snapshot creation",
-        )
-        .await
+    ) -> Result<ReviewSnapshotPreparation> {
+        let output = self
+            .capture_project_repository_command(
+                project_id,
+                &view.volume,
+                &create_review_snapshot_command(view),
+                "review snapshot creation",
+            )
+            .await?;
+        let (kind, sha) = output.trim().split_once(' ').ok_or_else(|| {
+            RuntimeError::InvalidInput("Review 冻结工作区回执缺少提交身份".to_owned())
+        })?;
+        if !matches!(kind, "created" | "existing")
+            || !matches!(sha.len(), 40 | 64)
+            || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "Review 冻结工作区回执无效".to_owned(),
+            ));
+        }
+        Ok(ReviewSnapshotPreparation {
+            base_sha: sha.to_owned(),
+            created: kind == "created",
+        })
     }
 
     async fn remove_project_review_repository_view(
@@ -621,6 +626,11 @@ fn project_review_workspace_instructions(
     )
 }
 
+struct ReviewSnapshotPreparation {
+    base_sha: String,
+    created: bool,
+}
+
 fn create_review_snapshot_command(view: &ProjectRepositoryView) -> String {
     let snapshot = shell_quote_word(&view.workspace_path());
     let base_sha = shell_quote_word(&view.base_sha);
@@ -629,16 +639,24 @@ fn create_review_snapshot_command(view: &ProjectRepositoryView) -> String {
 snapshot={snapshot}
 base_sha={base_sha}
 test "$(git --git-dir=/workspace/repo.git rev-parse --is-bare-repository)" = true
+if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
+    test -d "$snapshot" && test ! -L "$snapshot" && test -f "$snapshot/.git" || exit 1
+    common_dir="$(git -C "$snapshot" rev-parse --path-format=absolute --git-common-dir)"
+    test "$common_dir" = /workspace/repo.git
+    status="$(git -C "$snapshot" status --porcelain)"
+    test -z "$status"
+    original_sha="$(git -C "$snapshot" rev-parse HEAD)"
+    if git -C "$snapshot" symbolic-ref --quiet HEAD; then exit 1; fi
+    printf 'existing %s\n' "$original_sha"
+    exit 0
+fi
 test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{{commit}}")" = "$base_sha"
-git --git-dir=/workspace/repo.git worktree remove --force "$snapshot" >/dev/null 2>&1 || true
-rm -rf "$snapshot"
 mkdir -p "$(dirname "$snapshot")"
 git --git-dir=/workspace/repo.git worktree prune
-git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha"
-git -C "$snapshot" reset --hard "$base_sha"
-git -C "$snapshot" clean -fdx
+git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha" >&2
 test "$(git -C "$snapshot" rev-parse HEAD)" = "$base_sha"
 test -z "$(git -C "$snapshot" status --porcelain)"
+printf 'created %s\n' "$base_sha"
 "#
     )
 }
@@ -813,6 +831,28 @@ mod tests {
         run(Command::new("git").args(["-C", &path(&source), "push", "origin", "main"]));
 
         let snapshot = volume_root.join(&view.volume_subpath);
+        // 打开的目录描述符模拟 Docker 固定到旧目录身份的子路径挂载。
+        #[cfg(unix)]
+        let held_directory = std::fs::File::open(&snapshot).expect("mounted directory");
+        let advanced = ProjectRepositoryView {
+            base_sha: output(Command::new("git").args(["-C", &path(&source), "rev-parse", "HEAD"])),
+            ..view.clone()
+        };
+        assert_eq!(
+            output(Command::new("/bin/sh").args([
+                "-c",
+                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+            ])),
+            format!("existing {base_sha}")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                held_directory.metadata().expect("held directory").ino(),
+                snapshot.metadata().expect("snapshot directory").ino()
+            );
+        }
         assert_eq!(
             output(Command::new("git").args(["-C", &path(&snapshot), "rev-parse", "HEAD",])),
             base_sha
