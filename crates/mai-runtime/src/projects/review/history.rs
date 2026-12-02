@@ -5,7 +5,7 @@ use any_agent::thread::{
     input::{InputChange, InputState},
 };
 use mai_protocol::ProjectReviewHistoryStatus;
-use mai_sessions::{HistoryEvent, SessionReadLease};
+use mai_sessions::{HistoryEffect, HistoryQuery, SessionReadLease, SessionStoreError};
 
 use super::runs::ReviewRunSnapshot;
 use crate::{
@@ -33,7 +33,7 @@ pub(crate) async fn snapshot(
         )
         .await?;
         let reached_input = input.is_some_and(|id| page.effects.iter().any(|event| {
-            event.export.effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))
+            event.effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))
         }));
         effects.extend(page.effects);
         let mut found = project_turn_history_from_effects(&thread, &effects)
@@ -42,7 +42,7 @@ pub(crate) async fn snapshot(
             .find(|history| input.is_none_or(|id| history.turn.input_id.as_deref() == Some(id)));
         if (reached_input || page.next_before_sequence.is_none())
             && let Some(record) = effects.iter().find_map(|event| {
-                event.export.effect.turn.as_ref().filter(|turn| {
+                event.effect.turn.as_ref().filter(|turn| {
                     turn.state != TurnState::Running
                         && input.is_none_or(|id| turn.input_id.as_deref() == Some(id))
                 })
@@ -64,15 +64,26 @@ pub(crate) async fn snapshot(
     } else {
         ProjectReviewHistoryStatus::Available
     };
-    let usage = effects
-        .first()
-        .map(|event| {
+    let usage = match effects.first() {
+        Some(latest) => {
+            // 用首批最新 effect 的游标固定用量来源，后续提交不会改变本次窗口。
+            let page = reader
+                .history(HistoryQuery {
+                    after: latest.cursor - 1,
+                    through: Some(latest.cursor),
+                    limit: 1,
+                })
+                .await?;
+            let event = page.events.first().ok_or_else(|| {
+                SessionStoreError::Invalid("Review 历史窗口缺少已提交的用量快照".into())
+            })?;
             project_usage_snapshot(
                 &event.export.state.usage_summary,
-                event.export.effect.committed_at,
+                latest.effect.committed_at,
             )
-        })
-        .unwrap_or_default();
+        }
+        None => Default::default(),
+    };
     Ok(ReviewRunSnapshot {
         usage,
         history,
@@ -80,10 +91,10 @@ pub(crate) async fn snapshot(
     })
 }
 
-fn accepted_without_turn(effects: &[HistoryEvent], input: &str) -> bool {
+fn accepted_without_turn(effects: &[HistoryEffect], input: &str) -> bool {
     let mut accepted = false;
     for event in effects {
-        let effect = &event.export.effect;
+        let effect = &event.effect;
         if effect
             .turn
             .as_ref()
@@ -117,29 +128,132 @@ mod tests {
     use any_agent::{
         context::OpaquePayload,
         thread::{
-            HistoryExport, ThreadEffectBatch, ThreadSnapshot, TurnRecord, TurnState,
+            ThreadEffectBatch, ThreadSnapshot, TurnRecord,
             current::RuntimeEpoch,
             input::{InputPurpose, InputRecord, ThreadInput},
         },
     };
+    use mai_sessions::SessionStores;
+    use pretty_assertions::assert_eq;
+    use rusqlite::{Connection, params};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn review_history_spans_pages_without_reading_older_views() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = SessionStores::new(directory.path().to_owned());
+        let id = mai_protocol::AgentId::new_v4();
+        stores.open(id).await.unwrap().close().await.unwrap();
+        let thread = id.to_string();
+        let epoch = RuntimeEpoch::new().to_string();
+        let archive_path = directory
+            .path()
+            .join("any-agent-v1")
+            .join("agents")
+            .join(&thread)
+            .join("archive-v1.sqlite3");
+        let mut db = Connection::open(archive_path).unwrap();
+        let tx = db.transaction().unwrap();
+        // 起始 effect 在第二页，终态后的提交携带本次窗口的累计用量。
+        let latest = 201_i64;
+        for cursor in 1..=latest {
+            let sequence = u64::try_from(cursor).unwrap();
+            let effect = ThreadEffectBatch {
+                thread_id: thread.clone(),
+                sequence,
+                committed_at: 1_760_000_000 + cursor,
+                turn: match sequence {
+                    1 => Some((TurnState::Running, None)),
+                    200 => Some((TurnState::Cancelled, Some(42))),
+                    _ => None,
+                }
+                .map(|(state, elapsed_ms)| TurnRecord {
+                    state,
+                    elapsed_ms,
+                    input_id: Some("review-input".into()),
+                    turn_id: "review-turn".into(),
+                    model_steps: 0,
+                }),
+                ..Default::default()
+            };
+            let mut view = ThreadSnapshot {
+                commit_sequence: sequence,
+                ..Default::default()
+            };
+            view.usage_summary.totals.prompt_tokens = sequence * 10;
+            tx.execute(
+                "INSERT INTO events (cursor, runtime_epoch, sequence, effect, view)
+                VALUES (?1, ?2, ?1, ?3, ?4)",
+                params![
+                    cursor,
+                    epoch,
+                    serde_json::to_vec(&effect).unwrap(),
+                    serde_json::to_vec(&view).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let reader = stores.read(id).await.unwrap();
+        let query = HistoryQuery {
+            limit: latest as usize,
+            ..HistoryQuery::default()
+        };
+        let mut full = reader.history(query).await.unwrap().events;
+        full.reverse();
+        let head = &full[0].export;
+        let expected_usage =
+            project_usage_snapshot(&head.state.usage_summary, head.effect.committed_at);
+        let canonical_effects = full
+            .into_iter()
+            .map(|event| HistoryEffect {
+                cursor: event.cursor,
+                runtime_epoch: event.runtime_epoch,
+                effect: Arc::clone(&event.export.effect),
+            })
+            .collect::<Vec<_>>();
+        let expected_history = project_completed_turn(&thread, &canonical_effects, "review-turn")
+            .unwrap()
+            .unwrap();
+        db.execute("UPDATE events SET view = x'00' WHERE cursor < ?1", [latest])
+            .unwrap();
+        assert!(matches!(
+            reader.history(query).await,
+            Err(SessionStoreError::Json(_))
+        ));
+        let actual = snapshot(&reader, Some("review-input")).await.unwrap();
+        assert_eq!(
+            (actual.usage, actual.history, actual.history_status),
+            (
+                expected_usage,
+                Some(expected_history),
+                ProjectReviewHistoryStatus::Available,
+            ),
+        );
+
+        db.execute(
+            "UPDATE events SET view = ?1 WHERE cursor = ?2",
+            params![
+                serde_json::to_vec(&ThreadSnapshot::default()).unwrap(),
+                latest
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            snapshot(&reader, Some("review-input")).await,
+            Err(RuntimeError::SessionStore(SessionStoreError::Invalid(_)))
+        ));
+    }
 
     #[test]
     fn queued_input_differs_from_missing_and_from_its_started_turn() {
         let epoch = RuntimeEpoch::new();
         let event = |mut effect: ThreadEffectBatch, sequence: u64| {
             effect.sequence = sequence;
-            HistoryEvent {
+            HistoryEffect {
                 cursor: sequence,
                 runtime_epoch: epoch,
-                export: Arc::new(HistoryExport {
-                    effect: Arc::new(effect),
-                    state: ThreadSnapshot {
-                        commit_sequence: sequence,
-                        ..Default::default()
-                    },
-                    output_claim: None,
-                }),
+                effect: Arc::new(effect),
             }
         };
         let mut history = vec![event(

@@ -11,7 +11,7 @@ use mai_protocol::{
     ThreadNotificationEnvelope, ThreadSnapshot, ThreadSubscriptionUpdate, ThreadTurnHistory,
     ThreadTurnPage, Turn,
 };
-use mai_sessions::{HistoryEvent, HistoryQuery, SessionLease};
+use mai_sessions::{HistoryEffect, HistoryEvent, HistoryQuery, SessionLease};
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime_agent_api::project_thread_snapshot;
@@ -546,7 +546,7 @@ impl AgentRuntime {
 async fn turn_effects(
     reader: &mai_sessions::SessionReadLease,
     turn_id: &str,
-) -> Result<Vec<HistoryEvent>> {
+) -> Result<Vec<HistoryEffect>> {
     let mut effects = Vec::new();
     let mut before = None;
     loop {
@@ -560,7 +560,6 @@ async fn turn_effects(
         .await?;
         let started = page.effects.iter().any(|event| {
             event
-                .export
                 .effect
                 .turn
                 .as_ref()

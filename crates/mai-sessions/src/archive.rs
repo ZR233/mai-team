@@ -55,6 +55,14 @@ pub struct HistoryEvent {
     pub export: Arc<HistoryExport>,
 }
 
+/// 已提交的 SDK 原始 effect、运行代和宿主持久游标。
+#[derive(Debug, Clone)]
+pub struct HistoryEffect {
+    pub cursor: u64,
+    pub runtime_epoch: RuntimeEpoch,
+    pub effect: Arc<ThreadEffectBatch>,
+}
+
 /// 排他下界 `after`、可选包含上界 `through`，按原始提交顺序正向读取。
 #[derive(Debug, Clone, Copy)]
 pub struct HistoryQuery {
@@ -73,13 +81,23 @@ impl Default for HistoryQuery {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct HistoryPage {
-    pub events: Vec<HistoryEvent>,
+#[derive(Debug, Clone)]
+pub struct HistoryPage<T = HistoryEvent> {
+    pub events: Vec<T>,
     /// 与本页来自同一次 SQLite 读事务的持久水位。
     pub durable_through: u64,
     /// 本次查询范围还有记录时，下一页的排他下界。
     pub next_after: Option<u64>,
+}
+
+impl<T> Default for HistoryPage<T> {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            durable_through: 0,
+            next_after: None,
+        }
+    }
 }
 
 pub(super) fn initialize(paths: &Paths) -> Result<u64> {
@@ -205,6 +223,37 @@ pub(super) fn append(
 }
 
 pub(super) fn history(paths: &Paths, query: HistoryQuery) -> Result<HistoryPage> {
+    read_history(paths, query, ", view", |row, event| {
+        let state: ThreadSnapshot =
+            serde_json::from_slice(row.get_ref(4)?.as_blob().map_err(rusqlite::Error::from)?)?;
+        if state.commit_sequence != event.effect.sequence {
+            return Err(invalid("归档中的 History 顺序或归属不符"));
+        }
+        Ok(HistoryEvent {
+            cursor: event.cursor,
+            runtime_epoch: event.runtime_epoch,
+            export: Arc::new(HistoryExport {
+                effect: event.effect,
+                state,
+                output_claim: None,
+            }),
+        })
+    })
+}
+
+pub(super) fn history_effects(
+    paths: &Paths,
+    query: HistoryQuery,
+) -> Result<HistoryPage<HistoryEffect>> {
+    read_history(paths, query, "", |_, event| Ok(event))
+}
+
+fn read_history<T>(
+    paths: &Paths,
+    query: HistoryQuery,
+    additional_columns: &str,
+    project: impl Fn(&rusqlite::Row<'_>, HistoryEffect) -> Result<T>,
+) -> Result<HistoryPage<T>> {
     let Some(mut db) = FORMAT.read(&paths.archive())? else {
         return Ok(HistoryPage::default());
     };
@@ -216,11 +265,12 @@ pub(super) fn history(paths: &Paths, query: HistoryQuery) -> Result<HistoryPage>
         .min(durable_through);
     let limit = query.limit.clamp(1, 1000);
     let mut events = Vec::new();
+    let mut last_cursor = None;
     if query.after < end {
-        let mut statement = tx.prepare(
-            "SELECT cursor, runtime_epoch, sequence, effect, view FROM events
+        let mut statement = tx.prepare(&format!(
+            "SELECT cursor, runtime_epoch, sequence, effect{additional_columns} FROM events
             WHERE cursor > ?1 AND cursor <= ?2 ORDER BY cursor LIMIT ?3",
-        )?;
+        ))?;
         let mut rows = statement.query(params![
             sqlite_cursor(query.after)?,
             sqlite_cursor(end)?,
@@ -233,37 +283,28 @@ pub(super) fn history(paths: &Paths, query: HistoryQuery) -> Result<HistoryPage>
             let sequence = read_cursor(row.get(2)?)?;
             let effect: ThreadEffectBatch =
                 serde_json::from_slice(row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
-            let state: ThreadSnapshot =
-                serde_json::from_slice(row.get_ref(4)?.as_blob().map_err(rusqlite::Error::from)?)?;
             if effect.thread_id != identity
                 || effect.sequence != sequence
-                || state.commit_sequence != sequence
                 || cursor != query.after + events.len() as u64 + 1
             {
                 return Err(invalid("归档中的 History 顺序或归属不符"));
             }
-            events.push(HistoryEvent {
+            let event = HistoryEffect {
                 cursor,
                 runtime_epoch: epoch.parse()?,
-                export: Arc::new(HistoryExport {
-                    effect: Arc::new(effect),
-                    state,
-                    output_claim: None,
-                }),
-            });
+                effect: Arc::new(effect),
+            };
+            events.push(project(row, event)?);
+            last_cursor = Some(cursor);
         }
-        if events.len() != limit && events.last().map(|event| event.cursor) != Some(end) {
+        if events.len() != limit && last_cursor != Some(end) {
             return Err(invalid("归档没有覆盖读事务的已提交范围"));
         }
     }
-    let next_after = events
-        .last()
-        .map(|event| event.cursor)
-        .filter(|cursor| *cursor < end);
     Ok(HistoryPage {
         events,
         durable_through,
-        next_after,
+        next_after: last_cursor.filter(|cursor| *cursor < end),
     })
 }
 

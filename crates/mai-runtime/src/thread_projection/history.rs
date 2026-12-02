@@ -41,7 +41,7 @@ use mai_protocol::{
     ThreadTurnItem,
 };
 use mai_protocol::{ThreadContextDisposition, ThreadTurnHistory, Turn};
-use mai_sessions::HistoryEvent;
+use mai_sessions::HistoryEffect;
 
 use super::effect_items::{
     completion_item_id, context_text, delivery_state, raw_payload, response_text_id, running_tool,
@@ -70,7 +70,7 @@ const RANK_TEXT: u8 = u8::MAX;
 /// 任一终态 Turn 无法投影时报错，不返回被截断或占位的 history。
 pub(crate) fn project_turn_history_from_effects(
     thread_id: &str,
-    effects: &[HistoryEvent],
+    effects: &[HistoryEffect],
 ) -> Result<Vec<ThreadTurnHistory>, ProjectionError> {
     project_history(thread_id, effects, None)
 }
@@ -78,7 +78,7 @@ pub(crate) fn project_turn_history_from_effects(
 /// 指定终态的查询已覆盖它的起始，或已读到会话起点。
 pub(crate) fn project_completed_turn(
     thread_id: &str,
-    effects: &[HistoryEvent],
+    effects: &[HistoryEffect],
     turn_id: &str,
 ) -> Result<Option<ThreadTurnHistory>, ProjectionError> {
     Ok(project_history(thread_id, effects, Some(turn_id))?
@@ -88,7 +88,7 @@ pub(crate) fn project_completed_turn(
 
 fn project_history(
     thread_id: &str,
-    effects: &[HistoryEvent],
+    effects: &[HistoryEffect],
     selected: Option<&str>,
 ) -> Result<Vec<ThreadTurnHistory>, ProjectionError> {
     let accumulators = collect_turns(thread_id, effects);
@@ -146,7 +146,7 @@ fn project_history(
 /// 当前模型流尚未提交的正文不属于 durable history，由实时活动状态单独呈现。
 pub(crate) fn project_active_turn_items_from_effects(
     thread_id: &str,
-    effects: &[HistoryEvent],
+    effects: &[HistoryEffect],
     turn_id: &str,
 ) -> Vec<ThreadItem> {
     let mut accumulators = collect_turns(thread_id, effects);
@@ -174,25 +174,25 @@ impl std::ops::Deref for SequencedEffect<'_> {
     }
 }
 
-fn ordered_effects(effects: &[HistoryEvent]) -> Vec<SequencedEffect<'_>> {
+fn ordered_effects(effects: &[HistoryEffect]) -> Vec<SequencedEffect<'_>> {
     let mut ordered: Vec<_> = effects
         .iter()
         .map(|event| SequencedEffect {
             sequence: event.cursor,
             runtime_epoch: event.runtime_epoch,
-            effect: &event.export.effect,
+            effect: &event.effect,
         })
         .collect();
     ordered.sort_by_key(|effect| effect.sequence);
     ordered
 }
 
-fn collect_turns(thread_id: &str, effects: &[HistoryEvent]) -> BTreeMap<String, TurnAccumulator> {
+fn collect_turns(thread_id: &str, effects: &[HistoryEffect]) -> BTreeMap<String, TurnAccumulator> {
     let ordered = ordered_effects(effects);
     let identities = collect_identities(&ordered);
     let mut accumulators = BTreeMap::new();
     for effect in &ordered {
-        route_effect(thread_id, &effect, &identities, &mut accumulators);
+        route_effect(thread_id, effect, &identities, &mut accumulators);
     }
     // 只有 Turn 没有 User context 记录时才用 canonical input 兜底。
     for (turn_id, accumulator) in accumulators.iter_mut() {
@@ -212,11 +212,11 @@ fn collect_turns(thread_id: &str, effects: &[HistoryEvent]) -> BTreeMap<String, 
 }
 
 /// 一个 Turn 终态 effect 的提交序号；用于分页游标（排他上界）。
-pub(crate) fn turn_terminal_sequence(effects: &[HistoryEvent], turn_id: &str) -> Option<u64> {
+pub(crate) fn turn_terminal_sequence(effects: &[HistoryEffect], turn_id: &str) -> Option<u64> {
     effects
         .iter()
         .filter(|event| {
-            event.export.effect.turn.as_ref().is_some_and(|record| {
+            event.effect.turn.as_ref().is_some_and(|record| {
                 record.turn_id == turn_id && record.state != CoreTurnState::Running
             })
         })
@@ -1076,21 +1076,14 @@ mod tests {
         }
     }
 
-    fn events(effects: &[ThreadEffectBatch]) -> Vec<HistoryEvent> {
+    fn events(effects: &[ThreadEffectBatch]) -> Vec<HistoryEffect> {
         let runtime_epoch = any_agent::thread::current::RuntimeEpoch::new();
         effects
             .iter()
-            .map(|effect| HistoryEvent {
+            .map(|effect| HistoryEffect {
                 cursor: effect.sequence,
                 runtime_epoch,
-                export: Arc::new(any_agent::thread::HistoryExport {
-                    effect: Arc::new(effect.clone()),
-                    state: any_agent::thread::ThreadSnapshot {
-                        commit_sequence: effect.sequence,
-                        ..Default::default()
-                    },
-                    output_claim: None,
-                }),
+                effect: Arc::new(effect.clone()),
             })
             .collect()
     }
@@ -1115,7 +1108,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("new", 4), ("old", 2)]
         );
-        assert_eq!(first[3].export.effect.sequence, 2);
+        assert_eq!(first[3].effect.sequence, 2);
     }
 
     #[test]

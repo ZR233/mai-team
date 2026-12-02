@@ -138,18 +138,36 @@ async fn restores_one_owner_and_pages_original_commits_across_epochs() {
     };
     let mut cursors = Vec::new();
     let mut messages = Vec::new();
+    let reader = stores.read(id).await.unwrap();
     let durable_through = loop {
-        let page = stores.history(id, query).await.unwrap();
-        cursors.extend(page.events.iter().map(|value| value.cursor));
-        messages.extend(page.events.into_iter().flat_map(|event| {
-            event
-                .export
-                .effect
-                .inbox
-                .iter()
-                .map(|entry| entry.message.id.clone())
-                .collect::<Vec<_>>()
-        }));
+        let page = reader.history(query).await.unwrap();
+        let light = reader.history_effects(query).await.unwrap();
+        assert_eq!(
+            (light.durable_through, light.next_after, light.events.len()),
+            (page.durable_through, page.next_after, page.events.len()),
+        );
+        for (light, full) in light.events.into_iter().zip(page.events) {
+            assert_eq!(
+                (
+                    light.cursor,
+                    light.runtime_epoch,
+                    serde_json::to_value(&light.effect).unwrap(),
+                ),
+                (
+                    full.cursor,
+                    full.runtime_epoch,
+                    serde_json::to_value(&full.export.effect).unwrap(),
+                ),
+            );
+            cursors.push(light.cursor);
+            messages.extend(
+                light
+                    .effect
+                    .inbox
+                    .iter()
+                    .map(|entry| entry.message.id.clone()),
+            );
+        }
         let Some(after) = page.next_after else {
             break page.durable_through;
         };

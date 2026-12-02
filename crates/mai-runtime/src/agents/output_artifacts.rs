@@ -42,7 +42,7 @@ pub(crate) async fn find(
         )
         .await?;
         for event in &page.effects {
-            let effect = &event.export.effect;
+            let effect = &event.effect;
             for task in effect.tasks.iter().filter(|task| {
                 task.tool_id == "exec_command" && (task.call_id == call_id || task.id == call_id)
             }) {

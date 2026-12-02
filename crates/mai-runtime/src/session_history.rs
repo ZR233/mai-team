@@ -7,7 +7,7 @@ use mai_protocol::{
     AgentId, InferenceTiming, ReviewInferenceBilling, ReviewInferenceBillingPage,
     ReviewInferenceStatus, TurnId,
 };
-use mai_sessions::{BillingBefore, HistoryEvent, HistoryQuery, SessionStoreError, SessionStores};
+use mai_sessions::{BillingBefore, HistoryEffect, HistoryQuery, SessionStoreError, SessionStores};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
 
 use crate::{Result as RuntimeResult, agent_registry::ResidentAgent};
@@ -24,7 +24,7 @@ pub(crate) struct EffectWindow {
 }
 
 pub(crate) struct EffectPage {
-    pub(crate) effects: Vec<HistoryEvent>,
+    pub(crate) effects: Vec<HistoryEffect>,
     pub(crate) next_before_sequence: Option<u64>,
 }
 
@@ -159,7 +159,7 @@ pub(crate) async fn effects_before(
     let limit = window.limit.clamp(1, 1000);
     let start = end.saturating_sub(limit as u64);
     let mut effects = reader
-        .history(HistoryQuery {
+        .history_effects(HistoryQuery {
             after: start,
             through: Some(end),
             limit,

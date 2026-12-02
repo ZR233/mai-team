@@ -20,7 +20,7 @@ mod usage;
 use any_agent::{CurrentError, ThreadError};
 use uuid::Uuid as AgentId;
 
-pub use archive::{HistoryEvent, HistoryPage, HistoryQuery};
+pub use archive::{HistoryEffect, HistoryEvent, HistoryPage, HistoryQuery};
 pub use billing::{BillingBefore, BillingEntry, BillingQuery};
 pub use directory::SessionStores;
 pub use lease::{CurrentReceipt, SessionLease};

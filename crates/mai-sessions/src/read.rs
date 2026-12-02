@@ -9,7 +9,10 @@ use any_agent::{
 };
 use tokio::sync::OwnedRwLockReadGuard;
 
-use crate::{HistoryPage, HistoryQuery, Result, archive, current::CurrentWriter, layout::Paths};
+use crate::{
+    HistoryEffect, HistoryPage, HistoryQuery, Result, archive, current::CurrentWriter,
+    layout::Paths,
+};
 
 #[derive(Debug)]
 pub struct SessionReadLease {
@@ -44,6 +47,12 @@ impl SessionReadLease {
     /// 读取一个已提交的顺序范围。
     pub async fn history(&self, query: HistoryQuery) -> Result<HistoryPage> {
         self.run(move |paths| archive::history(paths, query)).await
+    }
+
+    /// 读取一个已提交的顺序范围，仅加载原始 effect 和持久定位信息。
+    pub async fn history_effects(&self, query: HistoryQuery) -> Result<HistoryPage<HistoryEffect>> {
+        self.run(move |paths| archive::history_effects(paths, query))
+            .await
     }
 
     /// 通过原任务或工具调用身份获取已提交终态和输出。
