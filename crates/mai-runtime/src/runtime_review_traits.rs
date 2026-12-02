@@ -1030,16 +1030,14 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         AgentRuntime::project_auto_reviewer_agents(self.as_ref(), project_id)
     }
 
-    async fn load_project_review_runs(
+    async fn load_active_project_review_runs(
         &self,
         project_id: ProjectId,
-        offset: usize,
-        limit: usize,
     ) -> Result<Vec<ProjectReviewRunSummary>> {
         Ok(self
             .deps
             .store
-            .load_project_review_runs(project_id, None, offset, limit)
+            .load_active_project_review_runs(project_id)
             .await?)
     }
 
@@ -1056,14 +1054,12 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         &self,
         project_id: ProjectId,
         reviewer_agent_id: Option<AgentId>,
-        run_list_limit: usize,
     ) -> Result<()> {
         projects::review::runs::cancel_active_project_review_runs(
             &self.deps.store,
             self.as_ref(),
             project_id,
             reviewer_agent_id,
-            run_list_limit,
         )
         .await
     }

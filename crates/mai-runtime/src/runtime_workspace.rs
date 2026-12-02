@@ -128,12 +128,7 @@ impl AgentRuntime {
     }
 
     pub(super) async fn stop_project_review_loop(self: &Arc<Self>, project_id: ProjectId) {
-        projects::review::worker::stop_project_review_loop(
-            Arc::clone(self),
-            project_id,
-            PROJECT_REVIEW_RUN_LIST_LIMIT,
-        )
-        .await;
+        projects::review::worker::stop_project_review_loop(Arc::clone(self), project_id).await;
         self.review_discovery_scheduler.notify();
     }
 

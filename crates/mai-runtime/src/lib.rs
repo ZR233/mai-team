@@ -85,7 +85,6 @@ use projects::workspace::ProjectWorkspaceManager;
 pub use runtime_thread_events::MaiThreadEventSubscription;
 use state::{AgentRecord, ProjectRecord, RuntimeState, TaskRecord};
 
-const PROJECT_REVIEW_RUN_LIST_LIMIT: usize = 50;
 const DEFAULT_SIDECAR_IMAGE: &str = "ghcr.io/zr233/mai-team-sidecar:latest";
 const UNCONFIGURED_PROVIDER_ID: &str = "unconfigured";
 const UNCONFIGURED_PROVIDER_NAME: &str = "No provider configured";

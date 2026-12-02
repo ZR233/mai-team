@@ -106,19 +106,10 @@ pub(crate) async fn cancel_active_project_review_runs(
     snapshot_source: &impl ReviewRunSnapshotSource,
     project_id: ProjectId,
     reviewer_agent_id: Option<AgentId>,
-    run_list_limit: usize,
 ) -> Result<()> {
-    let runs = store
-        .load_project_review_runs(project_id, None, 0, run_list_limit)
-        .await?;
+    let runs = store.load_active_project_review_runs(project_id).await?;
     for run in runs {
-        if run.finished_at.is_some()
-            || !matches!(
-                run.status,
-                ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
-            )
-            || reviewer_agent_id.is_some_and(|id| run.reviewer_agent_id != Some(id))
-        {
+        if reviewer_agent_id.is_some_and(|id| run.reviewer_agent_id != Some(id)) {
             continue;
         }
         let _ = finish_project_review_run(

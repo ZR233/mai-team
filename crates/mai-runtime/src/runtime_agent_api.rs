@@ -441,8 +441,6 @@ impl AgentRuntime {
         agent_id: AgentId,
         cancellation_token: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
-        self.agent(agent_id).await?;
-        self.ensure_thread(agent_id).await?;
         self.wait_thread_settled(agent_id, Some(cancellation_token))
             .await?;
         let last_turn = self

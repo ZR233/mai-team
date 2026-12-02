@@ -413,7 +413,7 @@ impl AgentRuntime {
         )
     }
 
-    /// 从 pl-core 的权威当前 Turn 与已提交 typed effect 组成运行中聊天。
+    /// 将 SDK 的当前 Turn 与已经落盘的历史组成运行中聊天。
     pub async fn active_thread_turn_history(
         self: &Arc<Self>,
         agent_id: AgentId,
@@ -423,9 +423,6 @@ impl AgentRuntime {
         let Some(turn) = snapshot.active_turn else {
             return Ok(None);
         };
-        if let Some(resident) = self.resident_thread(agent_id) {
-            flush_resident_history(&resident).await?;
-        }
         let reader = self.session_history.read(agent_id).await?;
         let effects = turn_effects(&reader, &turn.id).await?;
         Ok(Some(ThreadTurnHistory {

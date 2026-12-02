@@ -208,10 +208,7 @@ impl AgentRuntime {
                 next_before_sequence: None,
             });
         };
-        if let Some(resident) = self.resident_thread(agent_id) {
-            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
-                .await?;
-        }
+        // 用存储已确认的序号分页，运行中的后续结算会在写入后出现在下一次读取中。
         self.session_history
             .billing(agent_id, &turn_id, before_sequence, limit)
             .await

@@ -129,12 +129,14 @@ server 启动时：
 - worker 每次领取 Job 前也执行相同的 singleton repair，清理运行期间因取消、超时或旧版本缺陷
   留下的无主 Reviewer；修复失败时不领取新 Job，等待下一轮重试，避免反复制造
   `reviewer_slot_busy`。
+- 恢复和停用调度时按项目查询所有未结束的 `Syncing`、`Running` Run。历史页面可独立分页。
 
 ## Reviewer 与 Thread 生命周期
 
 Reviewer 是普通 project agent，但生命周期绑定 Job，而不是单次 Run。
 
 - 首次尝试创建 Reviewer、canonical Thread、精确 head 工作区和只读默认分支上下文。
+- Reviewer 身份和冻结审查上下文同时交给运行时。调用方在 canonical Thread 注册后通过 Agent 列表、项目详情和创建事件发现 Reviewer。
 - Reviewer system prompt 带有不可变的 Job ID、PR 和 head marker。若服务在 Agent 已持久化、但 `reviewer_agent_id` 尚未回写 Job 的窄窗口重启，只能由 marker 完全匹配的同一 Job 认领；不同 head 或不同 generation 不得复用。
 - 可重试失败保留同一个 Reviewer、Thread 和会话笔记；下一次尝试启动新的 continuation turn，不重放失败 turn。
 - 普通重启后，产品先恢复 Reviewer 身份；第一次查询进度或继续尝试时按 ID 惰性恢复持久化

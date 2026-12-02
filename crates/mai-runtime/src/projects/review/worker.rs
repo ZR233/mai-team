@@ -6,8 +6,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::{AbortHandle, Abortable};
 use mai_protocol::{
     AgentId, AgentResourceState, AgentSummary, ProjectCloneStatus, ProjectId,
-    ProjectReviewJobSummary, ProjectReviewRunStatus, ProjectReviewStatus, ProjectStatus,
-    ProjectSummary, TurnId,
+    ProjectReviewJobSummary, ProjectReviewStatus, ProjectStatus, ProjectSummary, TurnId,
 };
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
@@ -38,11 +37,9 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
         project_id: ProjectId,
     ) -> impl Future<Output = Vec<AgentSummary>> + Send;
 
-    fn load_project_review_runs(
+    fn load_active_project_review_runs(
         &self,
         project_id: ProjectId,
-        offset: usize,
-        limit: usize,
     ) -> impl Future<Output = Result<Vec<mai_protocol::ProjectReviewRunSummary>>> + Send;
 
     fn finish_expired_project_review_run(
@@ -54,7 +51,6 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
         &self,
         project_id: ProjectId,
         reviewer_agent_id: Option<AgentId>,
-        run_list_limit: usize,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn record_project_review_startup_failure(
@@ -370,7 +366,6 @@ pub(crate) async fn start_project_review_loop_if_ready(
 pub(crate) async fn stop_project_review_loop(
     ops: impl ProjectReviewWorkerOps,
     project_id: ProjectId,
-    run_list_limit: usize,
 ) {
     let project = match ops.project(project_id).await {
         Ok(project) => project,
@@ -395,13 +390,13 @@ pub(crate) async fn stop_project_review_loop(
         project.relay_review_queue.lock().await.clear();
         project.relay_review_notify.notify_waiters();
     }
-    let mut reviewer_ids = active_project_reviewer_ids(&ops, project_id, run_list_limit).await;
+    let mut reviewer_ids = active_project_reviewer_ids(&ops, project_id).await;
     let reviewer_id = project.summary.read().await.current_reviewer_agent_id;
     if let Some(reviewer_id) = reviewer_id {
         reviewer_ids.insert(reviewer_id);
     }
     let _ = ops
-        .cancel_active_project_review_runs(project_id, None, run_list_limit)
+        .cancel_active_project_review_runs(project_id, None)
         .await;
     // reviewer 是明确授权的删除对象；本函数没有 Result，所以既要留下日志，也要把失败写进
     // 项目可见的 review 终态，不能静默当作清理成功。已经删除过的 reviewer 视为幂等完成。
@@ -572,7 +567,6 @@ async fn run_project_review_pool_worker(
         if let Err(error) = repair_project_review_singleton(
             &ops.ops,
             ops.project_id,
-            50,
             ProjectReviewRepairReason::Runtime,
         )
         .await
@@ -629,7 +623,6 @@ async fn repair_project_review_worker_startup(
         match repair_project_review_singleton(
             &ops.ops,
             ops.project_id,
-            50,
             ProjectReviewRepairReason::Startup,
         )
         .await
@@ -673,22 +666,10 @@ async fn wait_or_cancel(cancellation_token: &CancellationToken, delay: Duration)
 async fn active_project_reviewer_ids(
     ops: &impl ProjectReviewWorkerOps,
     project_id: ProjectId,
-    run_list_limit: usize,
 ) -> HashSet<AgentId> {
     let mut reviewer_ids = HashSet::new();
-    if let Ok(runs) = ops
-        .load_project_review_runs(project_id, 0, run_list_limit)
-        .await
-    {
+    if let Ok(runs) = ops.load_active_project_review_runs(project_id).await {
         for run in runs {
-            if run.finished_at.is_some()
-                || !matches!(
-                    run.status,
-                    ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
-                )
-            {
-                continue;
-            }
             if let Some(reviewer_id) = run.reviewer_agent_id {
                 reviewer_ids.insert(reviewer_id);
             }
@@ -890,13 +871,24 @@ mod tests {
             self.auto_reviewers.lock().await.clone()
         }
 
-        async fn load_project_review_runs(
+        async fn load_active_project_review_runs(
             &self,
             _project_id: Uuid,
-            _offset: usize,
-            _limit: usize,
         ) -> crate::Result<Vec<ProjectReviewRunSummary>> {
-            Ok(self.review_runs.lock().await.clone())
+            Ok(self
+                .review_runs
+                .lock()
+                .await
+                .iter()
+                .filter(|run| {
+                    run.finished_at.is_none()
+                        && matches!(
+                            run.status,
+                            ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
+                        )
+                })
+                .cloned()
+                .collect())
         }
 
         async fn finish_expired_project_review_run(
@@ -923,7 +915,6 @@ mod tests {
             &self,
             _project_id: Uuid,
             _reviewer_agent_id: Option<Uuid>,
-            _run_list_limit: usize,
         ) -> crate::Result<()> {
             Ok(())
         }
@@ -2268,7 +2259,7 @@ mod tests {
         job.active_run_id = Some(kept_run.id);
         ops.review_jobs.lock().await.push(job);
 
-        repair_project_review_singleton(&ops, project_id, 10, ProjectReviewRepairReason::Runtime)
+        repair_project_review_singleton(&ops, project_id, ProjectReviewRepairReason::Runtime)
             .await
             .expect("repair");
 
@@ -2329,7 +2320,7 @@ mod tests {
             .await
             .extend([queued.clone(), job.clone()]);
 
-        repair_project_review_singleton(&ops, project_id, 10, ProjectReviewRepairReason::Startup)
+        repair_project_review_singleton(&ops, project_id, ProjectReviewRepairReason::Startup)
             .await
             .expect("startup repair");
 
@@ -2356,7 +2347,7 @@ mod tests {
         let reviewer_id = reviewer.id;
         ops.set_auto_reviewers(vec![reviewer]).await;
 
-        repair_project_review_singleton(&ops, project_id, 10, ProjectReviewRepairReason::Startup)
+        repair_project_review_singleton(&ops, project_id, ProjectReviewRepairReason::Startup)
             .await
             .expect("startup repair");
 
@@ -2374,7 +2365,7 @@ mod tests {
         reviewer.runtime = None;
         ops.set_auto_reviewers(vec![reviewer]).await;
 
-        repair_project_review_singleton(&ops, project_id, 10, ProjectReviewRepairReason::Startup)
+        repair_project_review_singleton(&ops, project_id, ProjectReviewRepairReason::Startup)
             .await
             .expect("startup repair");
 
@@ -2395,7 +2386,7 @@ mod tests {
         let turn_id = reviewer.active_turn().expect("reviewer turn");
         ops.set_auto_reviewers(vec![reviewer]).await;
 
-        super::stop_project_review_loop(ops.clone(), project_id, 10).await;
+        super::stop_project_review_loop(ops.clone(), project_id).await;
 
         assert_eq!(
             vec![(reviewer_id, turn_id)],
@@ -2417,7 +2408,7 @@ mod tests {
         ops.set_auto_reviewers(vec![reviewer]).await;
         ops.push_delete_agent_error("docker rm -f failed").await;
 
-        super::stop_project_review_loop(ops.clone(), project_id, 10).await;
+        super::stop_project_review_loop(ops.clone(), project_id).await;
 
         let summary = ops.project.summary.read().await.clone();
         assert_eq!(ProjectReviewStatus::Disabled, summary.review_status);
@@ -2665,7 +2656,7 @@ mod tests {
             assert!(worker.relay_selector_abort_handle.is_none());
         }
 
-        super::stop_project_review_loop(ops, project_id, 10).await;
+        super::stop_project_review_loop(ops, project_id).await;
     }
 
     fn test_project_summary(project_id: Uuid) -> ProjectSummary {

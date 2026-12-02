@@ -1262,6 +1262,86 @@ async fn product_event_retention_never_exceeds_configured_batch() {
 }
 
 #[tokio::test]
+async fn active_project_review_runs_are_not_hidden_by_newer_terminal_runs() {
+    let (_dir, store) = store().await;
+    let project_id = Uuid::new_v4();
+    let active_run_id = Uuid::new_v4();
+    let now = Utc::now();
+    for index in 0..51 {
+        let started_at = now - chrono::TimeDelta::seconds(index);
+        store
+            .save_project_review_run(&ProjectReviewRunDetail {
+                summary: ProjectReviewRunSummary {
+                    id: Uuid::new_v4(),
+                    job_id: None,
+                    attempt_index: 1,
+                    project_id,
+                    reviewer_agent_id: None,
+                    turn_id: None,
+                    started_at,
+                    finished_at: Some(started_at + chrono::TimeDelta::milliseconds(1)),
+                    status: ProjectReviewRunStatus::Completed,
+                    outcome: None,
+                    review_event: None,
+                    pr: None,
+                    summary: None,
+                    error: None,
+                    failure: None,
+                    usage: RuntimeUsageSnapshot::default(),
+                    history_status: Default::default(),
+                    history_archive_id: None,
+                    history_archived_at: None,
+                },
+                history: None,
+            })
+            .await
+            .expect("save newer terminal run");
+    }
+    store
+        .save_project_review_run(&ProjectReviewRunDetail {
+            summary: ProjectReviewRunSummary {
+                id: active_run_id,
+                job_id: None,
+                attempt_index: 1,
+                project_id,
+                reviewer_agent_id: Some(Uuid::new_v4()),
+                turn_id: None,
+                started_at: now - chrono::TimeDelta::days(1),
+                finished_at: None,
+                status: ProjectReviewRunStatus::Running,
+                outcome: None,
+                review_event: None,
+                pr: None,
+                summary: None,
+                error: None,
+                failure: None,
+                usage: RuntimeUsageSnapshot::default(),
+                history_status: Default::default(),
+                history_archive_id: None,
+                history_archived_at: None,
+            },
+            history: None,
+        })
+        .await
+        .expect("save old active run");
+
+    let displayed = store
+        .load_project_review_runs(project_id, None, 0, 50)
+        .await
+        .expect("load paginated display runs");
+    assert_eq!(50, displayed.len());
+    assert!(!displayed.iter().any(|run| run.id == active_run_id));
+    let active = store
+        .load_active_project_review_runs(project_id)
+        .await
+        .expect("load active runs");
+    assert_eq!(
+        vec![active_run_id],
+        active.into_iter().map(|run| run.id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn project_review_runs_round_trip_and_prune() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();

@@ -52,20 +52,22 @@ struct ProjectReviewSingletonSnapshot {
 pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>(
     ops: &Ops,
     project_id: ProjectId,
-    run_list_limit: usize,
     reason: ProjectReviewRepairReason,
 ) -> Result<()> {
-    let snapshot = ProjectReviewSingletonSnapshot::load(ops, project_id, run_list_limit).await?;
-    let keep_reviewer_id = snapshot.keep_consistent_reviewer();
-    let stale_activity = snapshot.has_stale_activity(keep_reviewer_id, reason);
-    if !stale_activity {
+    let snapshot = ProjectReviewSingletonSnapshot::load(ops, project_id).await?;
+    let keep_reviewer = snapshot.consistent_reviewer();
+    let keep_reviewer_id = keep_reviewer.map(|(reviewer_id, _)| reviewer_id);
+    let runs_to_cancel = snapshot.runs_to_cancel(keep_reviewer_id, reason);
+    let reviewer_ids_to_delete = snapshot.reviewer_ids_to_delete(keep_reviewer_id);
+    if snapshot.summary.current_reviewer_agent_id == keep_reviewer_id
+        && runs_to_cancel.is_empty()
+        && reviewer_ids_to_delete.is_empty()
+    {
         return Ok(());
     }
 
     let reviewer_count = snapshot.reviewers.len();
     let active_run_count = snapshot.active_runs.len();
-    let runs_to_cancel = snapshot.runs_to_cancel(keep_reviewer_id, reason);
-    let reviewer_ids_to_delete = snapshot.reviewer_ids_to_delete(keep_reviewer_id);
 
     let cancelled_run_count =
         cancel_project_review_runs(ops, project_id, runs_to_cancel, reason.interrupted_error())
@@ -80,18 +82,10 @@ pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>
         delete_project_reviewers(ops, project_id, reviewer_ids_to_delete).await?;
     let cancelled_turn_count =
         preserved_reviewer_cancelled_turn_count + deleted_reviewer_cancelled_turn_count;
-    match keep_reviewer_id {
-        Some(reviewer_id) if snapshot.summary.current_reviewer_agent_id != Some(reviewer_id) => {
-            let reviewer_owned_job = snapshot
-                .reviewer_owned_job
-                .as_ref()
-                .expect("kept reviewer must belong to an active Job");
-            let reviewer_update = if snapshot.summary.current_reviewer_agent_id == Some(reviewer_id)
-            {
-                ReviewerAgentUpdate::Keep
-            } else {
-                ReviewerAgentUpdate::Set(reviewer_id)
-            };
+    match keep_reviewer {
+        Some((reviewer_id, reviewer_owned_job))
+            if snapshot.summary.current_reviewer_agent_id != Some(reviewer_id) =>
+        {
             ops.set_project_review_state(
                 project_id,
                 super::job::project_review_status_for_job(
@@ -99,7 +93,7 @@ pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>
                     Some(reviewer_owned_job),
                 ),
                 ReviewStateUpdate {
-                    current_reviewer_agent_id: reviewer_update,
+                    current_reviewer_agent_id: ReviewerAgentUpdate::Set(reviewer_id),
                     next_review_at: reviewer_owned_job.next_attempt_at,
                     error: reviewer_owned_job
                         .failure
@@ -141,24 +135,14 @@ pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>
 }
 
 impl ProjectReviewSingletonSnapshot {
-    async fn load<Ops: ProjectReviewWorkerOps>(
-        ops: &Ops,
-        project_id: ProjectId,
-        run_list_limit: usize,
-    ) -> Result<Self> {
+    async fn load<Ops: ProjectReviewWorkerOps>(ops: &Ops, project_id: ProjectId) -> Result<Self> {
         let project = ops.project(project_id).await?;
         let summary = project.summary.read().await.clone();
         let reviewers = ops.project_auto_reviewer_agents(project_id).await;
-        let runs = ops
-            .load_project_review_runs(project_id, 0, run_list_limit)
-            .await?;
+        let active_runs = ops.load_active_project_review_runs(project_id).await?;
         let reviewer_owned_job = ops
             .load_reviewer_owned_active_project_review_job(project_id)
             .await?;
-        let active_runs = runs
-            .into_iter()
-            .filter(project_review_run_is_active)
-            .collect();
         Ok(Self {
             summary,
             reviewers,
@@ -167,27 +151,15 @@ impl ProjectReviewSingletonSnapshot {
         })
     }
 
-    fn keep_consistent_reviewer(&self) -> Option<AgentId> {
+    fn consistent_reviewer(&self) -> Option<(AgentId, &ProjectReviewJobSummary)> {
         let reviewer_owned_job = self.reviewer_owned_job.as_ref()?;
         let current_reviewer_id = reviewer_owned_job.reviewer_agent_id?;
         let reviewer = self
             .reviewers
             .iter()
             .find(|reviewer| reviewer.id == current_reviewer_id)?;
-        project_reviewer_agent_can_continue(reviewer).then_some(current_reviewer_id)
-    }
-
-    fn has_stale_activity(
-        &self,
-        keep_reviewer_id: Option<AgentId>,
-        reason: ProjectReviewRepairReason,
-    ) -> bool {
-        self.summary.current_reviewer_agent_id != keep_reviewer_id
-            || !self.runs_to_cancel(keep_reviewer_id, reason).is_empty()
-            || self
-                .reviewers
-                .iter()
-                .any(|reviewer| reviewer_agent_should_be_deleted(reviewer, keep_reviewer_id))
+        project_reviewer_agent_can_continue(reviewer)
+            .then_some((current_reviewer_id, reviewer_owned_job))
     }
 
     fn runs_to_cancel(
@@ -215,7 +187,7 @@ impl ProjectReviewSingletonSnapshot {
             reviewer_ids.insert(reviewer_id);
         }
         for reviewer in &self.reviewers {
-            if reviewer_agent_should_be_deleted(reviewer, keep_reviewer_id) {
+            if Some(reviewer.id) != keep_reviewer_id {
                 reviewer_ids.insert(reviewer.id);
             }
         }
@@ -226,9 +198,6 @@ impl ProjectReviewSingletonSnapshot {
             if let Some(reviewer_id) = run.reviewer_agent_id {
                 reviewer_ids.insert(reviewer_id);
             }
-        }
-        if let Some(keep_reviewer_id) = keep_reviewer_id {
-            reviewer_ids.remove(&keep_reviewer_id);
         }
         let mut reviewer_ids = reviewer_ids.into_iter().collect::<Vec<_>>();
         reviewer_ids.sort();
@@ -315,21 +284,6 @@ async fn cancel_project_reviewer_turn<Ops: ProjectReviewWorkerOps>(
             0
         }
     }
-}
-
-fn project_review_run_is_active(run: &ProjectReviewRunSummary) -> bool {
-    run.finished_at.is_none()
-        && matches!(
-            run.status,
-            ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
-        )
-}
-
-fn reviewer_agent_should_be_deleted(
-    reviewer: &AgentSummary,
-    keep_reviewer_id: Option<AgentId>,
-) -> bool {
-    Some(reviewer.id) != keep_reviewer_id
 }
 
 fn project_reviewer_agent_can_continue(reviewer: &AgentSummary) -> bool {

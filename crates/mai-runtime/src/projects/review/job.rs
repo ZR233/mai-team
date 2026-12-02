@@ -9,7 +9,6 @@ pub(crate) const MAX_REVIEW_JOB_ATTEMPTS: u32 = 5;
 pub(crate) const REVIEW_JOB_RETRY_WINDOW_MINUTES: i64 = 30;
 pub(crate) const REVIEW_JOB_LEASE_SECONDS: i64 = 120;
 pub(crate) const REVIEW_JOB_HEARTBEAT_SECONDS: u64 = 15;
-const RETRY_DELAYS_SECONDS: [i64; 4] = [5, 30, 120, 300];
 pub(super) const GITHUB_RATE_LIMIT_FAILURE: &str = "github_rate_limited";
 
 pub(crate) struct NewProjectReviewJob {
@@ -63,11 +62,12 @@ pub(crate) fn schedule_retry(
         fail_job(job, failure, current_time);
         return false;
     }
-    let delay_index = job.attempt_count.saturating_sub(1) as usize;
-    let local_delay = RETRY_DELAYS_SECONDS
-        .get(delay_index)
-        .copied()
-        .unwrap_or(*RETRY_DELAYS_SECONDS.last().expect("retry delays"));
+    let local_delay = match job.attempt_count {
+        0 | 1 => 5,
+        2 => 30,
+        3 => 120,
+        _ => 300,
+    };
     let jittered = jitter_seconds(local_delay, job.id, job.attempt_count);
     let provider_delay = failure
         .retry
