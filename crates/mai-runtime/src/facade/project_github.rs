@@ -82,9 +82,9 @@ impl AgentRuntime {
         })?;
         let project = self.project(project_id).await?;
         let project_summary = project.summary.read().await.clone();
-        projects::review::validate_project_reviewer_github_api_target(
+        let path = projects::review::resolve_project_reviewer_github_api_path(
             &method,
-            &path,
+            path,
             summary.role.as_ref(),
             &project_summary.owner,
             &project_summary.repo,
