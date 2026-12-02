@@ -6,8 +6,9 @@ pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "Call the current Mai pr
      Use this for PR review submission, issue comments, labels, and other GitHub reads or writes. \
      Reviewer requests target the project's base repository `OWNER/REPO`. For Reviewer GET `/search/issues`, `/search/code`, or `/search/commits`, omit `repo:` from `q`; the tool supplies the project repository. For example, `/search/issues?q=is%3Apr+is%3Aopen`. Separate terms with `+` or `%20` and use separate requests for alternative searches. \
      Read CI annotations at `/repos/OWNER/REPO/check-runs/CHECK_RUN_ID/annotations`. Obtain the check run ID from `/repos/OWNER/REPO/commits/HEAD_SHA/check-runs`. \
-     GET supports JSON and GitHub Actions logs: `/repos/OWNER/REPO/actions/jobs/JOB_ID/logs` (plain text), `/actions/jobs/JOB_ID/steps/STEP_NUMBER/logs`, `/actions/runs/RUN_ID/logs` and `/actions/runs/RUN_ID/attempts/ATTEMPT/logs` (ZIP decoded as named text files). Identify the job and its conclusion from the run's job list or `/repos/OWNER/REPO/actions/jobs/JOB_ID`. A skipped job or step has no logs. Logs are not JSON; omit fields. Full logs exceeding the model preview are saved as outputArtifacts; read them with read_tool_artifact using outputArtifacts[].call_id and outputArtifacts[].id, range=lines. Download and expanded text each have a 64MiB hard limit. \
-     For pull request reviews, submit the final review in one single POST to `/repos/OWNER/REPO/pulls/PR/reviews` with `event`, non-empty `body`, and optional inline comments in the `comments` array; do not create pending reviews, submit `/reviews/ID/events`, or POST inline comments to `/pulls/PR/comments`. \
+     Before requesting CI logs, obtain the job ID and `conclusion` from the workflow run's job list or `/repos/OWNER/REPO/actions/jobs/JOB_ID`. Before requesting step logs, find the step's `number` and `steps[].conclusion` in that same response. A successful job can contain skipped steps. Request logs only for jobs and steps that ran. \
+     Actions log paths are `/repos/OWNER/REPO/actions/jobs/JOB_ID/logs`, `/repos/OWNER/REPO/actions/jobs/JOB_ID/steps/STEP_NUMBER/logs` (plain text), `/repos/OWNER/REPO/actions/runs/RUN_ID/logs` and `/repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT/logs` (ZIP decoded as named text files). Omit `fields` for log responses. Full logs exceeding the preview are saved as outputArtifacts. Read them with read_tool_artifact using outputArtifacts[].call_id and outputArtifacts[].id, range=lines. Download and expanded text each have a 64MiB hard limit. \
+     Submit a final pull request review in a single POST to `/repos/OWNER/REPO/pulls/PR/reviews`. Put `event`, the non-empty review text `body`, and any `comments` array inside the request's `body` object. Example: `{\"method\":\"POST\",\"path\":\"/repos/OWNER/REPO/pulls/PR/reviews\",\"body\":{\"event\":\"COMMENT\",\"body\":\"Review findings\",\"comments\":[]}}`. Submitting the decision and all inline comments together avoids creating a pending review. \
      Credentials are supplied server-side and are not available to the agent container.";
 
 pub(crate) fn github_api_request_description(owner: &str, repo: &str) -> String {
@@ -19,7 +20,9 @@ pub(crate) fn github_api_request_description(owner: &str, repo: &str) -> String 
 fn github_api_request_description_uses_the_project_repository() {
     let description = github_api_request_description("rcore-os", "tgoskits");
     assert!(description.contains("/repos/rcore-os/tgoskits/actions/jobs/JOB_ID/logs"));
+    assert!(description.contains("`steps[].conclusion`"));
     assert!(description.contains("/search/issues?q=is%3Apr+is%3Aopen"));
+    assert!(description.contains("\"body\":{\"event\":\"COMMENT\",\"body\":"));
     assert!(!description.contains("OWNER"));
 }
 
@@ -52,7 +55,7 @@ pub(crate) struct GithubApiRequest {
     pub(crate) method: GithubHttpMethod,
     /// GitHub API path beginning with `/`, optionally including a query string.
     pub(crate) path: String,
-    /// Optional JSON object request body passed to gh api via stdin. Do not provide this field as a JSON-encoded string.
+    /// JSON request payload object. A review nests `event`, review text `body`, and any `comments` here.
     #[serde(default, deserialize_with = "deserialize_optional_json_object")]
     pub(crate) body: Option<serde_json::Map<String, Value>>,
     /// Optional top-level response fields to retain. For array responses the selection is applied to each object. Error and pagination metadata are always retained.
