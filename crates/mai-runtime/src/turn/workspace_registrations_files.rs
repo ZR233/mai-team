@@ -24,7 +24,7 @@ impl<B> ReadBinding<B> {
 
 impl<B: WorkspaceFileReader> TypedTool for ReadBinding<B> {
     const NAME: &'static str = "read_file";
-    const DESCRIPTION: &'static str = "按行读取已知文件路径的 UTF-8 文本。路径不确定时，用 list_files 在目标目录中查找；一个仓库视图中的路径可能不存在于另一视图。startLine 从 1 开始，maxLines 默认 200。每页在响应大小内返回完整行，使用 nextStartLine 继续读取；contentHash 是整个原文件的摘要。";
+    const DESCRIPTION: &'static str = "按行读取已知文件路径的 UTF-8 文本。路径不确定时，用 list_files 在目标目录中查找；一个仓库视图中的路径可能不存在于另一视图。startLine 从 1 开始，maxLines 默认 200。每页在响应大小内返回完整行，使用 nextStartLine 继续读取。超过文件末尾返回空文本，endLine 为文件总行数。单行超过响应大小时，用 exec_command 读取片段。contentHash 是整个原文件的摘要。";
     type Args = read::ReadFileInput;
     type Context = CallContext;
     type Output = ToolOutput;

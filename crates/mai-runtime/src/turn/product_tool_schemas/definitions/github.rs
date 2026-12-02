@@ -53,7 +53,7 @@ impl GithubHttpMethod {
 pub(crate) struct GithubApiRequest {
     /// HTTP method for gh api.
     pub(crate) method: GithubHttpMethod,
-    /// GitHub API path beginning with `/`, optionally including a query string.
+    /// GitHub API path beginning with `/`. Use `/search/issues`, `/search/code`, or `/search/commits` with a `q` query for repository-scoped searches.
     pub(crate) path: String,
     /// JSON request payload object. A review nests `event`, review text `body`, and any `comments` here.
     #[serde(default, deserialize_with = "deserialize_optional_json_object")]

@@ -438,10 +438,19 @@ pub(crate) fn resolve_project_reviewer_github_api_path(
     owner: &str,
     repo: &str,
 ) -> Result<String> {
-    if !matches!(role, Some(AgentRole::Reviewer)) || is_base_repository_api_path(&path, owner, repo)
-    {
+    if !matches!(role, Some(AgentRole::Reviewer)) {
         return Ok(path);
     }
+    let path = match base_repository_api_suffix(&path, owner, repo) {
+        Some(suffix)
+            if method.eq_ignore_ascii_case("GET")
+                && is_project_search_endpoint(github_api_path_without_query(suffix)) =>
+        {
+            format!("/{suffix}")
+        }
+        Some(_) => return Ok(path),
+        None => path,
+    };
     if let Some(path) = project_repository_search_path(method, &path, owner, repo)? {
         return Ok(path);
     }
@@ -450,15 +459,18 @@ pub(crate) fn resolve_project_reviewer_github_api_path(
     )))
 }
 
-fn is_base_repository_api_path(path: &str, owner: &str, repo: &str) -> bool {
-    let segments = github_api_path_without_query(path)
-        .split('/')
-        .collect::<Vec<_>>();
-    segments.len() >= 4
-        && segments[0].is_empty()
-        && segments[1] == "repos"
-        && decoded_path_segment(segments[2]).is_some_and(|value| value.eq_ignore_ascii_case(owner))
-        && decoded_path_segment(segments[3]).is_some_and(|value| value.eq_ignore_ascii_case(repo))
+fn base_repository_api_suffix<'a>(path: &'a str, owner: &str, repo: &str) -> Option<&'a str> {
+    let route = github_api_path_without_query(path);
+    let mut segments = route.strip_prefix("/repos/")?.splitn(3, '/');
+    let path_owner = decoded_path_segment(segments.next()?)?;
+    let path_repo = decoded_path_segment(segments.next()?)?;
+    let suffix = segments.next().unwrap_or_default();
+    (path_owner.eq_ignore_ascii_case(owner) && path_repo.eq_ignore_ascii_case(repo))
+        .then(|| &path[route.len() - suffix.len()..])
+}
+
+fn is_project_search_endpoint(path: &str) -> bool {
+    matches!(path, "search/issues" | "search/code" | "search/commits")
 }
 
 fn project_repository_search_path(
@@ -473,10 +485,10 @@ fn project_repository_search_path(
     let Some((search_path, query_string)) = path.split_once('?') else {
         return Ok(None);
     };
-    if !matches!(
-        search_path,
-        "/search/issues" | "/search/code" | "/search/commits"
-    ) {
+    if !search_path
+        .strip_prefix('/')
+        .is_some_and(is_project_search_endpoint)
+    {
         return Ok(None);
     }
 
@@ -503,6 +515,14 @@ fn project_repository_search_path(
     let [(index, encoded, search_query)] = search_queries.as_slice() else {
         return Ok(None);
     };
+    // 仓库限定必须覆盖整个查询，包括显式提供限定的情况。
+    if search_query.trim().is_empty()
+        || search_query
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .any(|term| term.eq_ignore_ascii_case("OR"))
+    {
+        return Ok(None);
+    }
 
     let repository_qualifiers = search_query
         .split_whitespace()
@@ -516,12 +536,7 @@ fn project_repository_search_path(
         [repository] if repository.eq_ignore_ascii_case(&expected_repository) => {
             Ok(Some(path.to_owned()))
         }
-        // 自动注入的 repo 限定必须覆盖整个查询。
-        [] if !search_query.trim().is_empty()
-            && !search_query
-                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
-                .any(|term| term.eq_ignore_ascii_case("OR")) =>
-        {
+        [] => {
             let scoped = format!(
                 "q=repo%3A{}%2F{}+{encoded}",
                 crate::github::github_path_segment(owner),
@@ -660,15 +675,17 @@ mod tests {
             ),
         ];
         for (path, expected) in examples {
-            let resolved = resolve_project_reviewer_github_api_path(
-                "GET",
-                path.into(),
-                Some(&AgentRole::Reviewer),
-                "rcore-os",
-                "tgoskits",
-            )
-            .expect("search scoped by the project");
-            assert_eq!(resolved, expected);
+            for path in [path.to_owned(), format!("/repos/Rcore-os/tgoskits{path}")] {
+                let resolved = resolve_project_reviewer_github_api_path(
+                    "GET",
+                    path,
+                    Some(&AgentRole::Reviewer),
+                    "rcore-os",
+                    "tgoskits",
+                )
+                .expect("search scoped by the project");
+                assert_eq!(resolved, expected);
+            }
         }
     }
 
@@ -693,6 +710,16 @@ mod tests {
             ("GET", "/search/issues?q="),
             ("GET", "/search/issues?q=is%3Apr&q=is%3Aopen"),
             ("GET", "/search/issues?q=is%3Apr+OR+(is%3Aissue)"),
+            ("GET", "/repos/fork-owner/base-repo/search/issues?q=fix"),
+            (
+                "GET",
+                "/repos/owner/base-repo/search/issues?q=repo%3Aother%2Frepo",
+            ),
+            ("GET", "/repos/owner/base-repo/search/issues"),
+            (
+                "GET",
+                "/repos/owner/base-repo/search/issues?q=repo%3Aowner%2Fbase-repo+fix+OR+is%3Aissue",
+            ),
             (
                 "GET",
                 "/search/issues?q=repo%3Afork-owner%2Fbase-repo+type%3Apr",

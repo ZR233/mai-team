@@ -22,8 +22,10 @@ const MODEL_PREVIEW_BYTES: usize = 64 * 1024;
 pub(crate) struct ReadFileInput {
     pub path: String,
     pub cwd: Option<String>,
+    /// 第一行的行号，从 1 开始。超出文件末尾时返回空页。
     #[schemars(range(min = 1))]
     pub start_line: Option<usize>,
+    /// 最多返回的行数，默认 200。预览预算较小时返回较少的完整行。
     #[schemars(range(min = 1))]
     pub max_lines: Option<usize>,
 }
@@ -97,7 +99,7 @@ pub(super) async fn read_file<B: WorkspaceFileReader>(
         })
         .await
         .map_err(ToolError::new)?;
-    let start = line_start_byte_offset(&content, start_line).map_err(invalid)?;
+    let start = line_start_byte_offset(&content, start_line).unwrap_or(content.len());
     let requested_end = line_end_byte_offset(&content, start, Some(max_lines));
     let mut page = ReadFileOutput {
         path: input.path,
@@ -120,9 +122,7 @@ pub(super) async fn read_file<B: WorkspaceFileReader>(
         };
         if json_bytes > remaining_bytes {
             if last_complete_line == start {
-                return Err(invalid(
-                    "单行超过 read_file 的返回大小，请用 exec_command 读取所需片段",
-                ));
+                return Err(invalid("单行超过 read_file 的返回大小"));
             }
             end = last_complete_line;
             break;
@@ -135,7 +135,7 @@ pub(super) async fn read_file<B: WorkspaceFileReader>(
     let text = &content[start..end];
     let lines = logical_line_count(text);
     page.end_line = if lines == 0 {
-        start_line.saturating_sub(1)
+        logical_line_count(&content)
     } else {
         start_line.saturating_add(lines - 1)
     };

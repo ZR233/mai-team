@@ -444,6 +444,20 @@ async fn typed_read_preserves_source_lines_full_content_hash_and_schema_errors()
         .unwrap();
     assert_eq!(second.data().unwrap()["text"], "丙\n");
     assert_eq!(second.data().unwrap()["nextStartLine"], Value::Null);
+    let after_end = tool
+        .execute(
+            json_input(json!({"path":"a","startLine":220,"maxLines":140})),
+            context("after-end"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_end.data().unwrap(),
+        &json!({
+            "path":"a","startLine":220,"endLine":3,"nextStartLine":null,
+            "contentHash":content_hash("甲\n乙\n丙\n".as_bytes()),"text":"",
+        })
+    );
     assert!(
         tool.execute(
             json_input(json!({"path":"a","startLine":0})),
