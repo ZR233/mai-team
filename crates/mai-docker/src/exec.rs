@@ -596,11 +596,13 @@ pub(crate) fn managed_exec_kill_command(pid_file: &str) -> String {
   fi
   kill -KILL "$1" 2>/dev/null || ! kill -0 "$1" 2>/dev/null
 }}
-if test -r {pid_file}; then
-  pid=$(cat {pid_file}) || exit 1
-  stop_tree "$pid" || exit 1
-  rm -f {pid_file}
-fi"#
+if ! {{ IFS= read -r pid < {pid_file}; }} 2>/dev/null; then
+  # 原命令退出时会删除台账。读取与退出并行时按已结束处理，保留真实读取故障。
+  test ! -e {pid_file}
+  exit $?
+fi
+stop_tree "$pid" || exit 1
+rm -f {pid_file}"#
     )
 }
 
