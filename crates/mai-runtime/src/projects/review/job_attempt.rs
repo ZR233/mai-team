@@ -10,8 +10,7 @@ use uuid::Uuid;
 
 use super::ProjectReviewCycleResult;
 use super::cycle::{
-    ProjectReviewCycleOps, REVIEWER_TURN_CANCEL_TIMEOUT, ReviewTimeoutKind,
-    cancel_reviewer_turn_with_timeout, parse_reviewer_final_response,
+    ProjectReviewCycleOps, ReviewTimeoutKind, parse_reviewer_final_response,
     retryable_review_timeout_result,
 };
 use super::reviewer::PreparedProjectReviewer;
@@ -22,8 +21,6 @@ use crate::{Result, RuntimeError};
 
 const REVIEW_CONTINUATION_PROMPT: &str = "Continue the same pull request review after a retryable interruption. Keep using the existing session note as the append-only findings ledger. Re-check the fixed PR head before submission and do not repeat completed investigation unnecessarily. Treat a GitHub review as already submitted by this logical Job only when it targets the fixed head and contains the exact `mai-review-job:<current job UUID>` marker identified by your system prompt, or when this same Job's final submission call returned an ambiguous network result that you are actively reconciling. Existing reviews without that exact marker, including reviews from another Job or another head, are context only and do not fulfill this Job. Never return `review_submitted` unless this Job submitted the review or you confirmed its exact marker and head. Complete the review and return only the required final JSON object.";
 const REVIEW_PREPARING_TIMEOUT: Duration = Duration::from_secs(16 * 60);
-// 限制一次尝试独占项目审查队列的时间，执行进度、工具期限和持久化由 SDK 管理。
-const REVIEW_RUNNING_DEADLINE: Duration = Duration::from_secs(65 * 60);
 const REVIEW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, PartialEq)]
@@ -376,28 +373,9 @@ async fn execute_turn(
         .await?
     };
     let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-    ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.clone())
+    ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id)
         .await?;
-    let wait_outcome = match tokio::time::timeout(
-        REVIEW_RUNNING_DEADLINE,
-        ops.wait_agent_turn(reviewer_id, cancellation_token),
-    )
-    .await
-    {
-        Ok(outcome) => outcome?,
-        Err(_) => {
-            cancel_reviewer_turn_with_timeout(
-                ops,
-                reviewer_id,
-                &turn_id,
-                REVIEWER_TURN_CANCEL_TIMEOUT,
-            )
-            .await;
-            return Ok(retryable_review_timeout_result(
-                ReviewTimeoutKind::RunningDeadline,
-            ));
-        }
-    };
+    let wait_outcome = ops.wait_agent_turn(reviewer_id, cancellation_token).await?;
     if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
         return Err(RuntimeError::TurnCancelled);
     }
@@ -509,26 +487,6 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-
-    #[test]
-    fn attempt_deadline_is_a_structured_retryable_failure() {
-        let result = retryable_review_timeout_result(ReviewTimeoutKind::RunningDeadline);
-
-        assert_eq!(ProjectReviewOutcome::Failed, result.outcome);
-        assert_eq!(
-            Some(mai_protocol::ProjectReviewFailureCategory::Timeout),
-            result
-                .failure
-                .as_ref()
-                .map(|failure| failure.category.clone())
-        );
-        assert!(
-            result
-                .failure
-                .as_ref()
-                .is_some_and(|failure| failure.retry.is_retryable())
-        );
-    }
 
     #[test]
     fn continuation_requires_the_current_job_marker_before_claiming_submission() {

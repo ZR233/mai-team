@@ -20,12 +20,11 @@ use crate::{Result, RuntimeError};
 
 const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "The previous response did not include the required final JSON object, so the project review scheduler could not record the result. Continue from the existing review state. If the GitHub review has already been submitted, do not submit a duplicate review. If it has not been submitted yet, submit it now using the available GitHub API tool. Then reply with only one JSON object matching this schema exactly and no surrounding text: {\"outcome\":\"review_submitted|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"short result\",\"error\":null|\"failure reason\"}";
 const REVIEWER_FINAL_JSON_REPAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-pub(crate) const REVIEWER_TURN_CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
+const REVIEWER_TURN_CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewTimeoutKind {
     Preparation,
-    RunningDeadline,
     FinalJsonRepair,
 }
 
@@ -33,7 +32,6 @@ impl ReviewTimeoutKind {
     fn code(self) -> &'static str {
         match self {
             Self::Preparation => "review_preparation_timeout",
-            Self::RunningDeadline => "review_running_deadline",
             Self::FinalJsonRepair => "review_final_json_repair_timeout",
         }
     }
@@ -41,7 +39,6 @@ impl ReviewTimeoutKind {
     fn message(self) -> &'static str {
         match self {
             Self::Preparation => "review preparation made no progress for sixteen minutes",
-            Self::RunningDeadline => "reviewer exceeded the total attempt deadline",
             Self::FinalJsonRepair => "reviewer final JSON repair exceeded the five-minute deadline",
         }
     }
@@ -528,7 +525,7 @@ async fn parse_reviewer_final_response_with_timeout(
     }
 }
 
-pub(crate) async fn cancel_reviewer_turn_with_timeout(
+async fn cancel_reviewer_turn_with_timeout(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
     turn_id: &TurnId,
