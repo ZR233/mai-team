@@ -2233,6 +2233,7 @@ dependencies = [
  "mai-sessions",
  "mai-store",
  "percent-encoding",
+ "pl-agent-tool",
  "pl-output",
  "pl-patch",
  "pl-skill-core",

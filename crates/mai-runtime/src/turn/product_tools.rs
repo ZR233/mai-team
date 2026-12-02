@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use any_agent::{
-    TypedTool,
+    ToolDefinition, TypedTool,
     binding::{ToolCallPolicy, prepare_native_tool, prepare_registration},
     context::ContextContent,
     tool::{
@@ -10,6 +10,7 @@ use any_agent::{
     },
 };
 use mai_protocol::{AgentId, AgentRole, AgentSummary, ToolOutputArtifactInfo};
+use pl_agent_tool::typed::input_schema_for;
 use serde::Serialize;
 use serde_json::json;
 
@@ -18,7 +19,7 @@ use crate::turn::product_tool_schemas::definitions::{
     GITHUB_API_REQUEST_DESCRIPTION, QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION,
     QueueProjectReviewPrsInput, READ_TOOL_ARTIFACT_DESCRIPTION, ReadToolArtifactInput,
     SAVE_ARTIFACT_DESCRIPTION, SAVE_TASK_PLAN_DESCRIPTION, SUBMIT_REVIEW_RESULT_DESCRIPTION,
-    SaveArtifactInput, SaveTaskPlanInput, SubmitReviewResultInput,
+    SaveArtifactInput, SaveTaskPlanInput, SubmitReviewResultInput, github_api_request_description,
 };
 use crate::turn::product_tool_schemas::{
     TOOL_GITHUB_API_REQUEST, TOOL_QUEUE_PROJECT_REVIEW_PRS, TOOL_READ_TOOL_ARTIFACT,
@@ -59,8 +60,12 @@ impl MaiProductTools {
     /// 按当前 Agent 角色构造产品动作注册项。
     ///
     /// 注册项所有权会转移给唯一一个 Thread；调用方不得缓存或重复安装同一批实例。
-    pub(crate) fn registrations(&self, summary: &AgentSummary) -> crate::Result<Vec<Registration>> {
-        [
+    pub(crate) async fn registrations(
+        &self,
+        summary: &AgentSummary,
+    ) -> crate::Result<Vec<Registration>> {
+        let mut registrations = Vec::new();
+        for name in [
             TOOL_SAVE_TASK_PLAN,
             TOOL_SUBMIT_REVIEW_RESULT,
             TOOL_SAVE_ARTIFACT,
@@ -70,17 +75,47 @@ impl MaiProductTools {
         ]
         .into_iter()
         .filter(|name| product_tool_is_installed(name, summary))
-        .map(|name| self.registration(name))
-        .collect()
+        {
+            registrations.push(self.registration(name, summary).await?);
+        }
+        Ok(registrations)
     }
 
-    fn registration(&self, name: &str) -> crate::Result<Registration> {
+    async fn registration(
+        &self,
+        name: &str,
+        summary: &AgentSummary,
+    ) -> crate::Result<Registration> {
         match name {
             TOOL_SAVE_TASK_PLAN => register_product(SaveTaskPlanTool(self.clone())),
             TOOL_SUBMIT_REVIEW_RESULT => register_product(SubmitReviewResultTool(self.clone())),
             TOOL_SAVE_ARTIFACT => register_product(SaveArtifactTool(self.clone())),
             TOOL_READ_TOOL_ARTIFACT => register_product(ReadToolArtifactTool(self.clone())),
-            TOOL_GITHUB_API_REQUEST => register_product(GithubApiTool(self.clone())),
+            TOOL_GITHUB_API_REQUEST => {
+                let author = GithubApiTool(self.clone());
+                if let Some(project_id) = summary.project_id
+                    && let Ok(project) = self.runtime.project(project_id).await
+                {
+                    let description = {
+                        let project = project.summary.read().await;
+                        github_api_request_description(&project.owner, &project.repo)
+                    };
+                    let adapter = prepare_native_tool::<GithubApiTool>()
+                        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                    let definition = ToolDefinition::json(
+                        name,
+                        description,
+                        input_schema_for::<GithubApiRequest>(),
+                    )
+                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                    let prepared =
+                        prepare_registration(name, &definition, ToolCallPolicy::DirectOnly)
+                            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                    Ok(prepared.attach(RuntimeTool::new(adapter.attach(author))))
+                } else {
+                    register_product(author)
+                }
+            }
             TOOL_QUEUE_PROJECT_REVIEW_PRS => {
                 register_product(QueueProjectReviewsTool(self.clone()))
             }

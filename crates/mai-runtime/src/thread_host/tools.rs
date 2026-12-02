@@ -88,7 +88,9 @@ pub(crate) async fn assemble_thread_tools(
     let mcp = tool_mcp::registrations(&runtime, &mcp).await?;
     registrations.extend(mcp.registrations);
     registrations.extend(
-        MaiProductTools::new(runtime, Arc::clone(&agent), agent_id).registrations(&summary)?,
+        MaiProductTools::new(runtime, Arc::clone(&agent), agent_id)
+            .registrations(&summary)
+            .await?,
     );
     registrations.extend(control_registrations(&summary)?);
     let search = crate::runtime_tool_settings::search_binding(&config, route)?;
