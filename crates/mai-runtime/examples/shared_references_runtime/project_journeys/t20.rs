@@ -213,11 +213,11 @@ pub async fn scenario(
                 json!({ "path": format!("{private_target}/README.md") }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({ "command": format!("cat {base_label_path}") }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({
                     "command": format!(
                         "if test -e {head_label_path}; then echo head_label_present; else echo head_label_absent; fi"
@@ -225,15 +225,15 @@ pub async fn scenario(
                 }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({ "command": "cd /workspace/repo && git rev-parse HEAD" }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({ "command": "cd /workspace/repo && git rev-parse origin/main" }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({
                     "command": format!(
                         "cd /workspace/repo && git cat-file -p origin/main:{}",
@@ -250,7 +250,7 @@ pub async fn scenario(
                 }),
             ),
             ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({
                     "command": format!("touch {review_path}/runtime-exec-probe.txt; echo write_rc=$?")
                 }),

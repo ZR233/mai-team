@@ -11,7 +11,7 @@ pub(super) fn availability(tag: &str) -> Probe {
     Probe::new(
         format!("t27-debian-tools-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({ "command": "command -v dpkg-deb && command -v dpkg" }),
         )],
     )
@@ -47,7 +47,10 @@ echo t27_data_written
     );
     Probe::new(
         format!("t27-write-{tag}"),
-        vec![ProbeCall::new("exec", json!({ "command": command }))],
+        vec![ProbeCall::new(
+            "exec_command",
+            json!({ "command": command }),
+        )],
     )
 }
 
@@ -62,7 +65,10 @@ printf 'anon=%s\n' "$(cat '{ANON_MARKER}')"
     );
     Probe::new(
         format!("t27-retained-{tag}"),
-        vec![ProbeCall::new("exec", json!({ "command": command }))],
+        vec![ProbeCall::new(
+            "exec_command",
+            json!({ "command": command }),
+        )],
     )
 }
 
@@ -79,7 +85,7 @@ printf 'package_payload=%s\n' "$(cat "$payload")"
     Probe::new(
         format!("t27-package-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": command,
             }),

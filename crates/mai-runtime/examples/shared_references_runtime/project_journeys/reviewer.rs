@@ -100,7 +100,7 @@ pub async fn collect(
     let mut calls: Vec<ProbeCallFacts> = Vec::new();
     let mut state = "not_observed".to_string();
     let mut turn_id = None;
-    let mut disappeared: Option<String> = None;
+    let mut disappeared: Option<String>;
     let mut missing = 0_u32;
     loop {
         let history: mai_runtime::Result<Option<ThreadTurnHistory>> = async {

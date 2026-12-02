@@ -20,4 +20,6 @@
 
 使用迁移后的账号验证真实模型调用。用独立项目和 GitHub 测试环境验证项目工具、只读参考、Actions 日志、产物，以及新建 reviewer、重启恢复和提交幂等。核对两次新 reviewer 的冻结上下文和最终回执。测试期间既有服务继续运行。
 
+隔离服务可通过 `MAI_GITHUB_API_BASE_URL` 使用测试 GitHub API 端点。默认仍连接 `https://api.github.com`。端点配置适用于服务端 GitHub API，Git 工作区仍使用项目仓库的 clone URL。
+
 [PL v2 生产迁移](pl-v2-production-deployment.md) 记录旧的 schema 31→32 升级。当前候选以本页和实机查得的路径、版本为准。

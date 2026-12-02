@@ -74,7 +74,7 @@ async fn scenario(
         let active = Probe::new(
             format!("gate-active-{tag}"),
             vec![ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({ "command": format!("test -r {stale_target}/README.md && test ! -e {gated_target}/README.md && echo gate-fixed-old-lease") }),
             )],
         )
@@ -372,7 +372,7 @@ async fn scenario(
         let active = Probe::new(
             format!("gate-stop-active-{tag}"),
             vec![ProbeCall::new(
-                "exec",
+                "exec_command",
                 json!({ "command": "sleep 40; echo stop-probe-finished" }),
             )],
         )

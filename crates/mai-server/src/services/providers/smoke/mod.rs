@@ -175,6 +175,7 @@ fn committed_usage(turn: &Turn) -> Option<ProviderTestUsage> {
     let mut available = false;
     let mut snapshot = ProviderTestUsage::default();
     for record in &turn.billing {
+        snapshot.inference_count = snapshot.inference_count.saturating_add(1);
         let usage = &record.accounting.usage;
         available |= [
             usage.input_tokens,

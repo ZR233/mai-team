@@ -49,6 +49,7 @@ async fn sdk_smoke_uses_the_resolved_http_route_and_keeps_turn_history() {
         "ok [redacted] [redacted] [redacted]"
     );
     assert_eq!(committed_usage(&turn).unwrap().total_tokens, 7);
+    assert_eq!(committed_usage(&turn).unwrap().inference_count, 1);
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 2);
     for request in &*requests {

@@ -168,7 +168,7 @@ async fn scenario(
     let exec = Probe::new(
         format!("tools-deny-exec-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!(
                     "sh -c 'printf probe >> {private_target}/README.md'; echo rc=$?; touch {private_target}/runtime-exec-probe.txt; echo rc=$?"
@@ -226,7 +226,7 @@ async fn scenario(
     let link = Probe::new(
         format!("tools-symlink-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!("ln -sfn {private_target} {WORKSPACE_ROOT}/runtime-ref-link && echo linked=1")
             }),

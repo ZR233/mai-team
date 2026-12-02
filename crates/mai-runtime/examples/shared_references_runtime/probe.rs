@@ -138,11 +138,6 @@ impl ProbeOutcome {
     pub fn call(&self, index: usize) -> Option<&ProbeCallFacts> {
         self.calls.get(index)
     }
-
-    /// 是否全部期望调用都被观察到。
-    pub fn all_observed(&self) -> bool {
-        self.calls.iter().all(|call| call.observed)
-    }
 }
 
 /// 观察目标。

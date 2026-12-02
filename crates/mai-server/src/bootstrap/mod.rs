@@ -79,7 +79,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         cache_root: paths.cache_dir.clone(),
         artifact_files_root: paths.artifact_files_root.clone(),
         sidecar_image: config.images.sidecar_image,
-        github_api_base_url: None,
+        github_api_base_url: config.github_api_base_url.clone(),
         git_binary: None,
         system_skills_root: Some(system_skills_root),
         system_agents_root: Some(system_agents_root),
@@ -110,7 +110,9 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     let direct_backend = Arc::new(mai_runtime::github::DirectGithubAppBackend::new(
         Arc::clone(&store),
         github_http,
-        mai_runtime::github::DEFAULT_GITHUB_API_BASE_URL.to_string(),
+        config
+            .github_api_base_url
+            .unwrap_or_else(|| mai_runtime::github::DEFAULT_GITHUB_API_BASE_URL.to_string()),
     )) as Arc<dyn mai_runtime::github::GithubAppBackend>;
     let github_backend = Some(Arc::new(DynamicGithubAppBackend::new(
         direct_backend,

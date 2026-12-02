@@ -25,6 +25,7 @@ pub(crate) struct ServerConfig {
     pub(crate) provider_seed: ProviderSeedConfig,
     pub(crate) images: ImageConfig,
     pub(crate) relay: RelayMode,
+    pub(crate) github_api_base_url: Option<String>,
     /// 部署侧参考源码策略文件路径。
     ///
     /// 只接线路径，server 不读取文件内容（由运行时域层读取校验），也不会并入可写的
@@ -37,6 +38,17 @@ impl ServerConfig {
         let bind = env
             .var("MAI_BIND_ADDR")
             .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+        let github_api_base_url = env
+            .var("MAI_GITHUB_API_BASE_URL")
+            .map(|value| {
+                let url = reqwest::Url::parse(&value).context("invalid MAI_GITHUB_API_BASE_URL")?;
+                anyhow::ensure!(
+                    matches!(url.scheme(), "http" | "https"),
+                    "MAI_GITHUB_API_BASE_URL must be an HTTP URL"
+                );
+                Ok::<_, anyhow::Error>(url.to_string())
+            })
+            .transpose()?;
         Ok(Self {
             bind_addr: bind.parse().context("invalid MAI_BIND_ADDR")?,
             data_path: cli.data_path,
@@ -56,6 +68,7 @@ impl ServerConfig {
                     .unwrap_or_else(|| "ghcr.io/zr233/mai-team-sidecar:latest".to_string()),
             },
             relay: RelayMode::from_env(env),
+            github_api_base_url,
             reference_policy: cli
                 .reference_policy
                 .or_else(|| env.var("MAI_REFERENCE_POLICY").map(PathBuf::from)),
