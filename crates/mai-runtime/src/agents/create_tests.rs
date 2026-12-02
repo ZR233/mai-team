@@ -9,11 +9,7 @@ use crate::projects::review::{
     target::ResolvedProjectReviewTarget,
 };
 use crate::projects::workspace::ProjectRepositoryRevision;
-use pl_model::{
-    config::{AgentRoleId, ProviderId, ResolvedModelRoute},
-    model::ModelInfo,
-    provider::ProviderEndpoint,
-};
+use any_agent::model::ResolvedModelRoute;
 use pretty_assertions::assert_eq;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -36,19 +32,11 @@ impl AgentCreateOps for RecordSink {
 
     async fn resolve_provider(
         &self,
-        _role: AgentRole,
+        role: AgentRole,
         _provider_id: Option<&str>,
         _model: Option<&str>,
     ) -> Result<ResolvedModelRoute> {
-        Ok(ResolvedModelRoute {
-            pricing_mode: pl_protocol::PricingMode::Disabled,
-            role: AgentRoleId::new("reviewer").unwrap(),
-            provider_id: ProviderId::new("test-provider").unwrap(),
-            endpoint: ProviderEndpoint::openai(None),
-            model: ModelInfo::compatible("test-model"),
-            auto_compact_limit: None,
-            effort: None,
-        })
+        crate::config::resolve_role(&crate::config::MaiConfig::default().models, role)
     }
 
     async fn insert_agent_row(&self, _summary: &AgentSummary, _prompt: Option<&str>) -> Result<()> {

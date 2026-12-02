@@ -56,6 +56,7 @@ impl AgentRuntime {
             config::save(&self.deps.store, &next).await?;
             *config = next;
         }
+        self.refresh_resident_tools().await?;
         self.web_search_settings().await
     }
 
@@ -240,7 +241,7 @@ impl AgentRuntime {
         while let Some(result) = reconciles.next().await {
             result?;
         }
-        Ok(())
+        self.refresh_resident_tools().await
     }
 }
 

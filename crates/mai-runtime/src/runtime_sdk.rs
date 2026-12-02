@@ -9,7 +9,9 @@ use any_agent::{
 
 use super::*;
 use crate::agent_registry::{AgentLaunchFailure, ResidentAgent};
-use crate::thread_host::ThreadToolRequest;
+use crate::thread_host::{ThreadToolAssembly, ThreadToolRequest};
+
+mod reconfigure;
 
 impl AgentRuntime {
     /// 按业务身份惰性装配。任务工作区交接由 Mai 的任务阶段负责。
@@ -86,17 +88,25 @@ impl AgentRuntime {
         }
         let admission = self.references.admissions.agent(id);
         let _lifecycle = admission.lifecycle.lock().await;
-        let agent = if let Some(route) = route {
+        let (agent, projection) = if let Some(route) = route {
             let lease = self
                 .references
                 .leases
                 .acquire(id)
                 .await
                 .map_err(RuntimeError::from)?;
-            let tools = thread_host::assemble_thread_tools(ThreadToolRequest {
+            let mcp = product.mcp.read().await.clone().ok_or_else(|| {
+                RuntimeError::InvalidInput(format!("Agent {id} 的工作区 MCP 尚未装配"))
+            })?;
+            let ThreadToolAssembly {
+                hosted_tools,
+                registrations,
+                projection,
+            } = thread_host::assemble_thread_tools(ThreadToolRequest {
                 runtime: Arc::clone(self),
                 agent: Arc::clone(&product),
-                thread_id: id.to_string(),
+                lease: Arc::clone(&lease),
+                mcp,
                 route: &route,
             })
             .await?;
@@ -105,10 +115,10 @@ impl AgentRuntime {
             if let Some(policy) = compaction(&route) {
                 builder = builder.compaction(policy);
             }
-            for tool in tools.hosted_tools {
+            for tool in hosted_tools {
                 builder = builder.hosted_tool(tool);
             }
-            for registration in tools.registrations {
+            for registration in registrations {
                 builder = builder.register_tool(registration);
             }
             if let Some(manifest) =
@@ -116,7 +126,7 @@ impl AgentRuntime {
             {
                 builder = builder.runtime_fact("mai.references", manifest);
             }
-            match saved {
+            let agent = match saved {
                 Some(state) => builder.restore(state).await,
                 None => {
                     thread_host::with_initial_instructions(
@@ -129,11 +139,13 @@ impl AgentRuntime {
                     .await
                 }
             }
-            .map_err(|error| failed_sdk_build(error, input_driver))?
+            .map_err(|error| failed_sdk_build(error, input_driver))?;
+            (agent, Some(projection))
         } else {
             let state = saved.ok_or_else(|| RuntimeError::ThreadNotFound(id.to_string()))?;
-            Agent::restore_without_model(state)
-                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
+            let agent = Agent::restore_without_model(state)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            (agent, None)
         };
         let resident = ResidentAgent {
             handle: agent.host().clone(),
@@ -156,6 +168,9 @@ impl AgentRuntime {
                 .expect("新 Agent 的会话租约")
                 .attach(&resident.handle)
                 .await?;
+            if let Some(projection) = projection {
+                projection.publish(&product).await;
+            }
             if restoring && model_ready && admission.pending_revision().is_none() {
                 resident
                     .handle

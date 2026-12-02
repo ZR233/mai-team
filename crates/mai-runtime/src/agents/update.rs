@@ -45,26 +45,23 @@ pub(crate) async fn update_agent(
         .resolve_provider(current.role.unwrap_or_default(), provider_id, model)
         .await?;
     let requested_reasoning_effort = if request.reasoning_effort.is_some()
-        || provider_selection.model.slug != current.model
-        || provider_selection.provider_id.as_str() != current.provider_id
+        || provider_selection.model.base.slug != current.model
+        || provider_selection.account_id.as_str() != current.provider_id
     {
         request.reasoning_effort
     } else {
         current.reasoning_effort
     };
-    let reasoning_effort = normalize_reasoning_effort(
-        &provider_selection.model,
-        requested_reasoning_effort.as_deref(),
-        true,
-    )?;
+    let reasoning_effort =
+        normalize_reasoning_effort(&provider_selection, requested_reasoning_effort.as_deref())?;
     let updated = {
         let mut summary = agent.summary.write().await;
         if !summary.can_reconfigure() {
             return Err(RuntimeError::AgentBusy(agent_id));
         }
-        summary.provider_id = provider_selection.provider_id.to_string();
+        summary.provider_id = provider_selection.account_id.to_string();
         summary.provider_name = provider_selection.endpoint.name.clone();
-        summary.model = provider_selection.model.slug.clone();
+        summary.model = provider_selection.model.base.slug.clone();
         summary.reasoning_effort = reasoning_effort;
         summary.updated_at = now();
         summary.clone()

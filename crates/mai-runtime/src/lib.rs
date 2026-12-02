@@ -26,7 +26,6 @@ mod facade;
 pub mod github;
 mod instructions;
 mod mcp;
-mod model_projection;
 mod projects;
 mod runtime_agent_api;
 mod runtime_agent_creation;
@@ -76,9 +75,6 @@ use github::{
     DEFAULT_GITHUB_API_BASE_URL, DirectGithubAppBackend, GITHUB_HTTP_TIMEOUT_SECS, GithubAppBackend,
 };
 use instructions::CONTAINER_SKILLS_ROOT;
-pub use model_projection::{
-    completion_response_to_model_response, completion_response_usage, model_token_usage,
-};
 use projects::instructions::ProjectInstructionSourceFile;
 use projects::review::ProjectReviewCycleResult;
 use projects::review::pool::{ProjectReviewPoolEnqueueSummary, ProjectReviewSignalInput};
@@ -247,30 +243,17 @@ struct ResolvedAgentModel {
     effective: ResolvedAgentModelPreference,
 }
 
-fn resolved_agent_model(
-    selection: any_agent::model::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModel {
+fn resolved_agent_model(selection: &any_agent::model::ResolvedModelRoute) -> ResolvedAgentModel {
+    let effective = config::resolved_model_preference(selection);
     let preference = AgentModelPreference {
-        provider: selection.account_id.to_string(),
-        model: selection.model.base.slug.clone(),
-        effort: reasoning_effort.clone(),
+        provider: effective.provider_id.clone(),
+        model: effective.model.clone(),
+        effort: effective.reasoning_effort.clone(),
     };
     ResolvedAgentModel {
         preference,
-        effective: resolved_agent_model_preference(selection, reasoning_effort),
+        effective,
     }
-}
-
-fn resolved_agent_model_preference(
-    selection: any_agent::model::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModelPreference {
-    let mut preference = config::resolved_model_preference(&selection);
-    if reasoning_effort.is_some() {
-        preference.reasoning_effort = reasoning_effort;
-    }
-    preference
 }
 
 fn role_preference(config: &AgentConfigRequest, role: AgentRole) -> Option<&AgentModelPreference> {

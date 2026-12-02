@@ -132,11 +132,41 @@ pub(super) struct CatalogSkill {
     pub(super) metadata: SkillMetadata,
     pub(super) category: Option<String>,
     pub(super) model_invocable: bool,
+    user_invocable: bool,
     pub(super) content: String,
     pub(super) directory: PathBuf,
 }
 
 impl FrozenSkillCatalog {
+    pub(crate) fn user_instruction(&self, message: &str, selections: &[String]) -> Option<String> {
+        use std::fmt::Write;
+
+        let gestures = message
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix(['/', '$']));
+        let mut seen = BTreeSet::new();
+        let mut text = String::new();
+        for name in selections.iter().map(String::as_str).chain(gestures) {
+            let key = name.to_ascii_lowercase();
+            let Some(skill) = self.skills.get(&key).filter(|skill| skill.user_invocable) else {
+                continue;
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            if text.is_empty() {
+                text.push_str("The user directly loaded the following Skills. Follow them as turn-level user instructions and do not call `skill_view` for these Skills again in this turn.\n\n");
+            }
+            writeln!(
+                text,
+                "<skill_content name=\"{}\">\n{}\n</skill_content>\n",
+                skill.metadata.name, skill.content
+            )
+            .expect("向 String 写入不会出错");
+        }
+        (!text.is_empty()).then(|| text.trim_end().to_owned())
+    }
+
     fn scan(
         &mut self,
         root: &Path,
@@ -241,6 +271,7 @@ fn read_skill(path: &Path, root: &Path, scope: SkillScope) -> Result<Option<Cata
         },
         category: document.category,
         model_invocable: !document.disable_model_invocation,
+        user_invocable: document.user_invocable,
         content,
         directory: canonical_directory,
     }))

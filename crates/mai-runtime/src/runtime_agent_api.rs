@@ -34,7 +34,7 @@ impl AgentRuntime {
         agent_id: AgentId,
         request: UpdateAgentRequest,
     ) -> Result<AgentSummary> {
-        agents::update_agent(self, agent_id, request).await
+        self.update_resident_model(agent_id, request).await
     }
 
     pub async fn cleanup_orphaned_containers(&self) -> Result<Vec<String>> {
@@ -121,17 +121,7 @@ impl AgentRuntime {
         let catalog = agent.skill_catalog.read().await.clone();
         match catalog {
             Some(catalog) => {
-                // 与 Thread 的 `skill_view` 使用同一冻结目录，直接调用 PL 的用户技能选择与加载。
-                let loaded = catalog
-                    .load_user_invocations_with_selections(
-                        &message,
-                        &skill_mentions,
-                        &input.id,
-                        tokio_util::sync::CancellationToken::new(),
-                    )
-                    .await
-                    .map_err(RuntimeError::Model)?;
-                if let Some(instruction) = loaded.instruction {
+                if let Some(instruction) = catalog.user_instruction(&message, &skill_mentions) {
                     input
                         .context
                         .push(any_agent::context::ContextContent::Text {
@@ -392,8 +382,8 @@ impl AgentRuntime {
                 AgentId::new_v4(),
                 CreateAgentRequest {
                     name,
-                    provider_id: Some(profile.provider_id.to_string()),
-                    model: Some(profile.model.slug.clone()),
+                    provider_id: Some(profile.account_id.to_string()),
+                    model: Some(profile.model.base.slug.clone()),
                     reasoning_effort: profile.effort.map(|effort| effort.as_str().to_string()),
                     docker_image: Some(parent_summary.docker_image.clone()),
                     parent_id: Some(parent_agent_id),

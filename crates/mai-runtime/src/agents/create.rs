@@ -74,11 +74,8 @@ pub(crate) async fn create_agent_record(
             request.model.as_deref(),
         )
         .await?;
-    let reasoning_effort = normalize_reasoning_effort(
-        &provider_selection.model,
-        request.reasoning_effort.as_deref(),
-        true,
-    )?;
+    let reasoning_effort =
+        normalize_reasoning_effort(&provider_selection, request.reasoning_effort.as_deref())?;
     let default_docker_image = ops.default_docker_image();
     let docker_image = resolve_docker_image(&default_docker_image, request.docker_image.as_deref());
     let system_prompt = request.system_prompt;
@@ -100,9 +97,9 @@ pub(crate) async fn create_agent_record(
         last_turn: None,
         container_id: None,
         docker_image,
-        provider_id: provider_selection.provider_id.to_string(),
+        provider_id: provider_selection.account_id.to_string(),
         provider_name: provider_selection.endpoint.name.clone(),
-        model: provider_selection.model.slug.clone(),
+        model: provider_selection.model.base.slug.clone(),
         reasoning_effort,
         created_at,
         updated_at: created_at,
@@ -117,6 +114,7 @@ pub(crate) async fn create_agent_record(
         container: RwLock::new(None),
         mcp: RwLock::new(None),
         active_mcp_servers: RwLock::new(Vec::new()),
+        command_processes: Default::default(),
         review_context: RwLock::new(context.review_context),
         skill_catalog: RwLock::new(None),
         system_prompt,

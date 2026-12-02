@@ -131,11 +131,9 @@ impl AgentRuntime {
 
     pub(super) async fn sync_agent_skills_to_container(
         &self,
-        agent: &Arc<AgentRecord>,
+        container_id: &str,
         response: &SkillsListResponse,
     ) -> Result<()> {
-        let agent_id = agent.summary.read().await.id;
-        let container_id = self.container_id(agent_id).await?;
         let skills = response
             .skills
             .iter()

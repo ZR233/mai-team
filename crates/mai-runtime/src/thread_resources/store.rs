@@ -182,20 +182,6 @@ impl ResourceReader for MaiResourceStore {
     }
 }
 
-impl pl_tool::exec::CommandOutputArchive for MaiResourceStore {
-    async fn retain(
-        &self,
-        _thread_id: &str,
-        snapshot: &pl_tool::command::CommandOutputSnapshot,
-    ) -> Result<ResourceReference, ToolError> {
-        // 身份只来自归档字节的摘要，不来自 Thread/call 字符串；调用方不需要、也不允许用这些
-        // 字符串参与文件系统路径。
-        self.retain_command_capture(&snapshot.capture_file)
-            .await
-            .map_err(MaiResourceStoreError::tool_error)
-    }
-}
-
 impl MaiResourceStoreError {
     /// 把存储失败映射到 PL 工具边界。
     ///

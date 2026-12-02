@@ -22,6 +22,7 @@ impl AgentRuntime {
         let normalized = crate::skills::normalize_config(&request)?;
         self.deps.store.save_skills_config(&normalized).await?;
         let policy = self.mai_config.read().await.skills.clone();
+        self.refresh_resident_tools().await?;
         self.deps.skills.list(&normalized, &policy).await
     }
 

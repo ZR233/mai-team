@@ -60,15 +60,12 @@ impl AgentRuntime {
         let mut models = self.mai_config.read().await.models.clone();
         let role_id = any_agent::model::AgentRoleId::new(agent_role_label(role))?;
         if let Some(preference) = preference {
-            models.routes.insert(role_id.clone(), preference.clone());
+            models
+                .routes
+                .insert(role_id.clone(), config::route_config(preference)?);
         }
-        let selection = models.resolve(&role_id).map_err(RuntimeError::Model)?;
-        let reasoning_effort = agents::normalize_reasoning_effort(
-            &selection.model,
-            selection.effort.as_ref().map(|effort| effort.as_str()),
-            true,
-        )?;
-        Ok(resolved_agent_model(selection, reasoning_effort))
+        let selection = config::resolve_role(&models, role)?;
+        Ok(resolved_agent_model(&selection))
     }
 
     pub(super) async fn agent(&self, agent_id: AgentId) -> Result<Arc<AgentRecord>> {

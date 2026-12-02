@@ -6,13 +6,16 @@ use any_agent::{
     model::{HostedTool, ResolvedModelRoute},
     tool::opaque::Registration,
 };
+use mai_references::AgentEnvironmentLease;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MaiConfig;
+use crate::mcp::ContainerMcpRuntime;
+use crate::skills::FrozenSkillCatalog;
 use crate::state::AgentRecord;
 use crate::tools::git::native_git_tool_runtime;
 use crate::turn::{product_tools::MaiProductTools, tool_sets::control_registrations};
-use crate::{AgentRuntime, Result, RuntimeError};
+use crate::{AgentRuntime, Result};
 
 mod tool_mcp;
 mod tool_workspace;
@@ -24,15 +27,29 @@ pub(crate) struct ThreadToolRequest<'a> {
     /// 产品运行时所有者；装配时用于读取容器、MCP、Skill 与产品配置。
     pub(crate) runtime: Arc<AgentRuntime>,
     pub(crate) agent: Arc<AgentRecord>,
-    pub(crate) thread_id: String,
+    pub(crate) lease: Arc<AgentEnvironmentLease>,
+    pub(crate) mcp: Arc<ContainerMcpRuntime>,
     pub(crate) route: &'a ResolvedModelRoute,
 }
 
 /// 一个 Thread 独占的完整工具集。
-#[derive(Debug, Default)]
 pub(crate) struct ThreadToolAssembly {
     pub(crate) hosted_tools: Vec<HostedTool>,
     pub(crate) registrations: Vec<Registration>,
+    pub(crate) projection: ToolProjection,
+}
+
+pub(crate) struct ToolProjection {
+    skill_catalog: Option<Arc<FrozenSkillCatalog>>,
+    active_mcp_servers: Vec<String>,
+}
+
+impl ToolProjection {
+    /// 在 SDK 接受同一工具目录后同步产品读取端点。
+    pub(crate) async fn publish(self, agent: &AgentRecord) {
+        *agent.skill_catalog.write().await = self.skill_catalog;
+        *agent.active_mcp_servers.write().await = self.active_mcp_servers;
+    }
 }
 
 /// 请求装配一个产品 Thread 的工具。
@@ -46,44 +63,39 @@ pub(crate) async fn assemble_thread_tools(
     let ThreadToolRequest {
         runtime,
         agent,
-        thread_id,
+        lease,
+        mcp,
         route,
     } = request;
     let summary = agent.summary.read().await.clone();
     let agent_id = summary.id;
 
-    // 命令、文件与 Git 都在 Agent 容器内执行，MCP runtime 也随容器启动；先确保容器驻留，缺少物理
-    // 后端时在这里显式失败，而不是装配一个之后必然报错的工具目录。
-    runtime.container_id(agent_id).await?;
-
     let config = runtime.mai_config.read().await.clone();
-    let workspace = MaiThreadWorkspaceTools::new(Arc::clone(&runtime), agent_id, &summary).await?;
+    let workspace =
+        MaiThreadWorkspaceTools::new(Arc::clone(&runtime), Arc::clone(&lease), &summary).await?;
     let mut registrations = workspace.command_registrations()?;
     registrations.extend(workspace.workspace_file_registrations()?);
-    if let Some(git) = native_git_tool_runtime(Arc::clone(&runtime), &agent).await? {
+    if let Some(git) =
+        native_git_tool_runtime(Arc::clone(&runtime), &agent, Arc::clone(&lease)).await?
+    {
         registrations.extend(git.registrations(workspace.authorization())?);
     }
-    let skill_catalog = skill_catalog(&runtime, &agent, &config).await?;
+    let skill_catalog = skill_catalog(&runtime, &agent, lease.container_id(), &config).await?;
     if let Some(catalog) = &skill_catalog {
-        registrations.extend(crate::skills::registrations(catalog)?);
+        registrations.extend(crate::skills::skill_registrations(catalog)?);
     }
-    let mcp = tool_mcp::registrations(&runtime, &agent).await?;
+    let mcp = tool_mcp::registrations(&runtime, &mcp).await?;
     registrations.extend(mcp.registrations);
     registrations.extend(
         MaiProductTools::new(runtime, Arc::clone(&agent), agent_id).registrations(&summary)?,
     );
     registrations.extend(control_registrations(&summary)?);
-    let plans = crate::runtime_tool_settings::product_web_search_plans(&config, route)?;
-    let search = plans.build_thread(&config.web_search).map_err(|error| {
-        RuntimeError::InvalidInput(format!("cannot bind web search for Thread: {error}"))
-    })?;
-    registrations.extend(search.tools);
-    let hosted_tools = search.hosted;
-    *agent.skill_catalog.write().await = skill_catalog;
-    *agent.active_mcp_servers.write().await = mcp.active_servers;
+    let search = crate::runtime_tool_settings::search_binding(&config, route)?;
+    registrations.extend(search.registrations);
+    let hosted_tools = search.hosted_tools;
     tracing::debug!(
         agent_id = %agent_id,
-        thread_id = %thread_id,
+        generation = %lease.generation(),
         hosted_tools = hosted_tools.len(),
         registrations = registrations.len(),
         "assembled product thread tools"
@@ -91,6 +103,10 @@ pub(crate) async fn assemble_thread_tools(
     Ok(ThreadToolAssembly {
         hosted_tools,
         registrations,
+        projection: ToolProjection {
+            skill_catalog,
+            active_mcp_servers: mcp.active_servers,
+        },
     })
 }
 
@@ -101,8 +117,9 @@ pub(crate) async fn assemble_thread_tools(
 async fn skill_catalog(
     runtime: &Arc<AgentRuntime>,
     agent: &Arc<AgentRecord>,
+    container_id: &str,
     config: &MaiConfig,
-) -> Result<Option<Arc<pl_tool::skill::FrozenSkillCatalog>>> {
+) -> Result<Option<Arc<FrozenSkillCatalog>>> {
     if !config.skills.enabled {
         return Ok(None);
     }
@@ -123,7 +140,7 @@ async fn skill_catalog(
             .await;
     }
     runtime
-        .sync_agent_skills_to_container(agent, &projected)
+        .sync_agent_skills_to_container(container_id, &projected)
         .await?;
     Ok(Some(catalog))
 }

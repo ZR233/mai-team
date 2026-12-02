@@ -183,6 +183,7 @@ fn project_git_output(output: &GitOutput) -> ToolOutput {
 pub(crate) async fn native_git_tool_runtime(
     runtime: Arc<AgentRuntime>,
     agent: &AgentRecord,
+    lease: Arc<mai_references::AgentEnvironmentLease>,
 ) -> Result<Option<NativeGitToolRuntime>> {
     let summary = agent.summary.read().await.clone();
     let Some(project_id) = summary.project_id else {
@@ -194,7 +195,6 @@ pub(crate) async fn native_git_tool_runtime(
         project_agent_workspace_volume(&project_id.to_string(), &summary.id.to_string());
     // Git 工具与命令/文件工具一样冻结本 Thread 的环境 generation：装配时取一次租约，
     // 运行前确认它仍然有效，运行中被撤销则清理本次 sidecar（见 `git_execution`）。
-    let lease = runtime.environment_lease(summary.id).await?;
     let mut workspace_info = BTreeMap::new();
     workspace_info.insert("project_id".to_string(), json!(project_id));
     workspace_info.insert("workspace_volume".to_string(), json!(workspace_volume));

@@ -16,8 +16,7 @@ use pl_tool_mcp::{
 };
 use pl_tool_media_support::{ImageOutputLimits, Media, MediaHost, MediaKind, Retained};
 
-use crate::mcp::McpLease;
-use crate::state::AgentRecord;
+use crate::mcp::{ContainerMcpRuntime, McpLease};
 use crate::thread_resources::{MaiResourceStore, MaiResourceStoreError, thread_resources_root};
 use crate::{AgentRuntime, Result, RuntimeError};
 
@@ -26,14 +25,8 @@ type ToolResult<T> = std::result::Result<T, ToolError>;
 
 pub(super) async fn registrations(
     runtime: &Arc<AgentRuntime>,
-    agent: &AgentRecord,
+    mcp: &ContainerMcpRuntime,
 ) -> Result<McpThreadTools> {
-    let Some(mcp) = agent.mcp.read().await.clone() else {
-        return Err(invalid(format!(
-            "agent {} has no resident MCP runtime",
-            agent.summary.read().await.id
-        )));
-    };
     let lease = mcp.acquire_turn_lease().await?;
     let active_servers = lease.server_ids().cloned().collect();
     let media = Arc::new(MaiToolMediaHost {
