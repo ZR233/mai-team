@@ -29,7 +29,7 @@ pub(crate) use model::normalize_reasoning_effort;
 pub(crate) use observability::{
     AgentObservabilityOps, agent_logs, tool_output_artifact, tool_trace, tool_traces,
 };
-pub(crate) use output_artifacts::find as find_tool_output_artifact;
+pub(crate) use output_artifacts::{ArtifactSelection, find as find_tool_output_artifact};
 pub(crate) use purge::{AgentPurgeOps, descendant_delete_order, purge_agent_records};
 pub(crate) use recovery::{
     AgentResourceRecoveryOps, AgentResourceRecoveryRequest, PreparedAgentWorkspace,

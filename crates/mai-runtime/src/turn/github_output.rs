@@ -1,5 +1,7 @@
 //! 完整 GitHub 输出与有界模型投影；日志附件保留真实文本换行。
 
+const TRUNCATED: &str = "\n[响应已截断；完整内容已保存为工具输出附件]";
+
 pub(crate) enum GithubOutputKind {
     Json,
     ActionsLog,
@@ -21,10 +23,8 @@ impl GithubApiExecution {
         let model_output = if full_output.len() <= limit {
             full_output.clone()
         } else {
-            let note =
-                "\n[响应已截断；完整内容已保存为工具输出附件，用 read_tool_artifact 分段读取]";
-            let boundary = full_output.floor_char_boundary(limit - note.len());
-            format!("{}{note}", &full_output[..boundary])
+            let boundary = full_output.floor_char_boundary(limit - TRUNCATED.len());
+            format!("{}{TRUNCATED}", &full_output[..boundary])
         };
         Self {
             full_output,
@@ -52,15 +52,14 @@ impl GithubApiExecution {
                     "GitHub output artifact receipt exceeds model output budget".to_owned(),
                 )
             })?;
-        let note = "\n[响应已截断；完整内容已保存为工具输出附件，用 read_tool_artifact 分段读取]";
-        let budget = remaining.checked_sub(note.len()).ok_or_else(|| {
+        let budget = remaining.checked_sub(TRUNCATED.len()).ok_or_else(|| {
             crate::RuntimeError::InvalidInput(
                 "GitHub output artifact receipt leaves no preview budget".to_owned(),
             )
         })?;
         let boundary = self.full_output.floor_char_boundary(budget);
         Ok(format!(
-            "{}{note}\n{receipt}",
+            "{}{TRUNCATED}\n{receipt}",
             &self.full_output[..boundary]
         ))
     }
@@ -79,7 +78,7 @@ mod tests {
             (log, "github-actions-log.txt")
         );
         assert!(result.model_output.len() <= 32 * 1024);
-        assert!(result.model_output.ends_with("分段读取]"));
+        assert!(result.model_output.ends_with(TRUNCATED));
     }
 
     #[test]

@@ -76,13 +76,13 @@ impl AgentRuntime {
         agents::tool_trace(self, agent_id, call_id).await
     }
 
-    pub async fn tool_output_artifact(
+    pub(crate) async fn tool_output_artifact(
         &self,
         agent_id: AgentId,
-        call_id: String,
-        artifact_id: String,
+        call_id: &str,
+        selection: agents::ArtifactSelection<'_>,
     ) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
-        agents::tool_output_artifact(self, agent_id, call_id, artifact_id).await
+        agents::tool_output_artifact(self, agent_id, call_id, selection).await
     }
 
     pub async fn agent_logs(

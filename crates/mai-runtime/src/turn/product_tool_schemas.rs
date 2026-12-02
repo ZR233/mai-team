@@ -83,7 +83,7 @@ mod tests {
 
         assert_eq!(
             input_schema.get("required"),
-            Some(&json!(["callId", "artifactId", "range"]))
+            Some(&json!(["callId", "range"]))
         );
         assert_eq!(
             input_schema.pointer("/$defs/ToolArtifactRange/enum"),
@@ -91,6 +91,7 @@ mod tests {
         );
         assert!(properties.contains_key("offset"));
         assert!(properties.contains_key("limit"));
+        assert!(properties.contains_key("artifactId"));
         for ambiguous in ["startLine", "maxLines", "startByte", "maxBytes"] {
             assert!(!properties.contains_key(ambiguous), "{ambiguous}");
         }

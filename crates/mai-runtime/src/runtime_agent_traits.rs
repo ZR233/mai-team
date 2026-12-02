@@ -210,13 +210,13 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         &self,
         agent_id: AgentId,
         call_id: &str,
-        artifact_id: &str,
+        selection: agents::ArtifactSelection<'_>,
     ) -> Result<Option<ToolOutputArtifactInfo>> {
         if let Some(resident) = self.resident_thread(agent_id) {
             crate::session_history::flush_resident_history(&resident).await?;
         }
         let reader = self.session_history.read(agent_id).await?;
-        agents::find_tool_output_artifact(&reader, agent_id, call_id, artifact_id).await
+        agents::find_tool_output_artifact(&reader, agent_id, call_id, selection).await
     }
 
     fn tool_output_artifact_file_path(

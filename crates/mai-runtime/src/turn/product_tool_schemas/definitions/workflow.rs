@@ -11,9 +11,9 @@ pub(crate) const SAVE_ARTIFACT_DESCRIPTION: &str = "Register a file as a downloa
      Use this when you have produced a deliverable file (report, code output, data export, generated document, etc.) \
      that the user should be able to download from the web interface.";
 
-pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "Read one bounded range from a full output artifact returned by exec, write_stdin, or github_api_request. \
-     Copy outputArtifacts[].call_id to callId and outputArtifacts[].id to artifactId exactly; \
-     use the receipt values, not outputFile, a tool item ID, or a provider call ID. \
+pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "Read one bounded range from a full output artifact returned by exec_command, write_stdin, or github_api_request. \
+     Copy outputArtifacts[].call_id to callId. Omit artifactId for github_api_request, which returns one artifact per call. \
+     For exec_command and write_stdin, also copy outputArtifacts[].id to artifactId. Use the receipt values, not outputFile, a tool item ID, or a provider call ID. \
      Select exactly one range kind: lines are UTF-8 text with a 1-based offset and a limit of at most 500; \
      bytes are base64 with a 0-based offset and a limit of at most 65536.";
 
@@ -51,8 +51,8 @@ pub(crate) struct SaveArtifactInput {
 pub(crate) struct ReadToolArtifactInput {
     /// Call id copied from outputArtifacts[].call_id.
     pub(crate) call_id: String,
-    /// Artifact id copied from outputArtifacts[].id.
-    pub(crate) artifact_id: String,
+    /// Omit for github_api_request. For exec_command or write_stdin, copy outputArtifacts[].id.
+    pub(crate) artifact_id: Option<String>,
     /// Use lines for text output and bytes for binary output.
     pub(crate) range: ToolArtifactRange,
     /// 1-based first line for range=lines; 0-based first byte for range=bytes. Defaults to 1 or 0 respectively.

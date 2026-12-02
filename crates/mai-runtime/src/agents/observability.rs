@@ -11,6 +11,8 @@ use mai_store::{AgentLogFilter, ToolTraceFilter};
 use crate::state::AgentRecord;
 use crate::{Result, RuntimeError};
 
+use super::output_artifacts::ArtifactSelection;
+
 /// Provides persisted logs, tool trace records, recent event metadata, and
 /// agent history access needed by read-only observability APIs.
 pub(crate) trait AgentObservabilityOps: Send + Sync {
@@ -39,7 +41,7 @@ pub(crate) trait AgentObservabilityOps: Send + Sync {
         &self,
         agent_id: AgentId,
         call_id: &str,
-        artifact_id: &str,
+        selection: ArtifactSelection<'_>,
     ) -> impl Future<Output = Result<Option<ToolOutputArtifactInfo>>> + Send;
 
     fn tool_output_artifact_file_path(
@@ -64,12 +66,12 @@ pub(crate) async fn tool_trace(
 pub(crate) async fn tool_output_artifact(
     ops: &impl AgentObservabilityOps,
     agent_id: AgentId,
-    call_id: String,
-    artifact_id: String,
+    call_id: &str,
+    selection: ArtifactSelection<'_>,
 ) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
     ops.agent(agent_id).await?;
     let artifact = ops
-        .load_tool_output_artifact(agent_id, &call_id, &artifact_id)
+        .load_tool_output_artifact(agent_id, call_id, selection)
         .await?
         .ok_or_else(|| RuntimeError::InvalidInput("tool output artifact not found".to_string()))?;
     let path = ops.tool_output_artifact_file_path(
