@@ -643,8 +643,12 @@ if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
     test -d "$snapshot" && test ! -L "$snapshot" && test -f "$snapshot/.git" || exit 1
     common_dir="$(git -C "$snapshot" rev-parse --path-format=absolute --git-common-dir)"
     test "$common_dir" = /workspace/repo.git
-    status="$(git -C "$snapshot" status --porcelain)"
-    test -z "$status"
+    # 冻结快照只提供主仓库文件。未初始化的子模块目录可由维护任务移除。
+    status="$(git -C "$snapshot" status --porcelain --ignore-submodules=all)"
+    if [ -n "$status" ]; then
+        printf '%s\n' 'frozen review snapshot contains uncommitted changes' >&2
+        exit 1
+    fi
     original_sha="$(git -C "$snapshot" rev-parse HEAD)"
     if git -C "$snapshot" symbolic-ref --quiet HEAD; then exit 1; fi
     printf 'existing %s\n' "$original_sha"
@@ -804,6 +808,17 @@ mod tests {
         std::fs::write(source.join("AGENTS.md"), "base constraints\n").expect("base rules");
         run(Command::new("git").args(["-C", &path(&source), "add", "AGENTS.md"]));
         run(Command::new("git").args(["-C", &path(&source), "commit", "-m", "base"]));
+        let linked_commit =
+            output(Command::new("git").args(["-C", &path(&source), "rev-parse", "HEAD"]));
+        run(Command::new("git").args([
+            "-C",
+            &path(&source),
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{linked_commit},assets"),
+        ]));
+        run(Command::new("git").args(["-C", &path(&source), "commit", "-m", "assets gitlink"]));
         run(Command::new("git").args([
             "-C",
             &path(&source),
@@ -838,6 +853,11 @@ mod tests {
             base_sha: output(Command::new("git").args(["-C", &path(&source), "rev-parse", "HEAD"])),
             ..view.clone()
         };
+        std::fs::remove_dir(snapshot.join("assets")).expect("丢失未初始化的子模块目录");
+        assert_eq!(
+            output(Command::new("git").args(["-C", &path(&snapshot), "status", "--porcelain"])),
+            "D assets"
+        );
         assert_eq!(
             output(Command::new("/bin/sh").args([
                 "-c",
@@ -864,6 +884,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(source.join("AGENTS.md")).expect("proposed rules"),
             "proposed constraints\n"
+        );
+        std::fs::write(snapshot.join("AGENTS.md"), "changed rules\n").expect("修改冻结文件");
+        let dirty_snapshot = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+            ])
+            .output()
+            .expect("核对冻结文件");
+        assert_eq!(
+            (dirty_snapshot.status.code(), dirty_snapshot.stderr),
+            (
+                Some(1),
+                b"frozen review snapshot contains uncommitted changes\n".to_vec(),
+            )
         );
 
         run_shell(&host_command(
