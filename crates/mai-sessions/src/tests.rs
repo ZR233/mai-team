@@ -181,7 +181,8 @@ async fn cancelled_cold_query_keeps_its_lease_until_sqlite_returns() {
                 )?;
                 db.execute_batch("BEGIN; SELECT count(*) FROM events;")?;
                 started.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                // 测试发出释放信号或失败后丢弃发送端，再结束 SQLite 读事务。
+                let _ = blocked.recv();
                 drop(db);
                 Ok(())
             })
@@ -198,8 +199,12 @@ async fn cancelled_cold_query_keeps_its_lease_until_sqlite_returns() {
             .await
             .is_err()
     );
-    let other = stores.open(AgentId::new_v4()).await.unwrap();
-    other.close().await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        let other = stores.open(AgentId::new_v4()).await.unwrap();
+        other.close().await.unwrap();
+    })
+    .await
+    .expect("另一个会话应能在被取消的读事务持有租约时打开和关闭");
     finish.send(()).unwrap();
     assert!(
         timeout(Duration::from_secs(15), deletion)
