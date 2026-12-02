@@ -2,23 +2,8 @@
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkspaceFileListRequest {
-    pub path: String,
-    pub cwd: Option<String>,
-    pub glob: String,
-    pub max_files: usize,
-    pub include_dirs: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkspaceFileListResult {
-    pub files: Vec<String>,
-    pub truncated: bool,
-}
-
 impl MaiWorkspaceFileBackend {
-    pub(crate) async fn list(
+    pub(super) async fn list_files(
         &self,
         request: WorkspaceFileListRequest,
     ) -> pl_protocol::Result<WorkspaceFileListResult> {
@@ -33,14 +18,7 @@ impl MaiWorkspaceFileBackend {
         );
         let mut output = self
             .backend
-            .exec(ContainerExecRequest {
-                call_id: None,
-                command,
-                cwd: Some("/".into()),
-                timeout_secs: Some(20),
-                output_bytes_cap: None,
-                cancellation_token: None,
-            })
+            .exec(&command)
             .await
             .map_err(|error| file_error("list_files", error))?;
         let missing_rg = output.status == 127;
@@ -50,15 +28,10 @@ impl MaiWorkspaceFileBackend {
                 (true, false) => "-type f ",
                 (false, true) | (false, false) => "-type d ",
             };
-            let output_dirs = self.backend.exec(ContainerExecRequest {
-                call_id: None,
-                command: format!(
+            let output_dirs = self.backend.exec(&format!(
                     "if test -e {path}; then find {path} {type_filter}-name {glob} | sort | head -n {limit}; fi",
                     path = shell_quote_word(&path), glob = shell_quote_word(&request.glob),
-                ),
-                cwd: Some("/".into()), timeout_secs: Some(20),
-                output_bytes_cap: None, cancellation_token: None,
-            }).await.map_err(|error| file_error("list_files", error))?;
+                )).await.map_err(|error| file_error("list_files", error))?;
             if output_dirs.status != 0 {
                 return Err(file_error("list_files", output_dirs.stderr));
             }

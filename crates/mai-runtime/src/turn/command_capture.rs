@@ -108,3 +108,38 @@ impl CommandCapture {
 fn invalid(error: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::InvalidInput(error.to_string())
 }
+
+impl super::workspace_registrations::CommandCaptureArchive
+    for crate::thread_resources::MaiResourceStore
+{
+    async fn retain(
+        &self,
+        source: &std::path::Path,
+        confirmed_bytes: u64,
+    ) -> std::result::Result<
+        any_agent::context::ResourceReference,
+        any_agent::tool::opaque::ToolError,
+    > {
+        use any_agent::tool::opaque::ToolError;
+        let length = tokio::fs::metadata(source)
+            .await
+            .map_err(|error| {
+                ToolError::new(any_agent::thread::cold::OutputStorageFault::new(
+                    any_agent::thread::cold::StorageFaultKind::BlobFailed,
+                    std::sync::Arc::new(any_agent::thread::cold::ColdStoreError {
+                        source: Box::new(error),
+                    }),
+                ))
+            })?
+            .len();
+        if length != confirmed_bytes {
+            return Err(ToolError::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "捕获文件长度与确认前缀不一致，拒绝归档未确认字节",
+            )));
+        }
+        self.retain_command_capture(source)
+            .await
+            .map_err(|error| error.tool_error())
+    }
+}

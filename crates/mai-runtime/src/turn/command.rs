@@ -4,9 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::workspace_registrations::{CommandCapabilities, MaiWorkspaceAccess, WorkspaceReadScope};
 use mai_docker::{DockerInputTarget, DockerProcessOwner};
 use mai_references::AgentEnvironmentLease;
-use pl_tool::workspace::{AgentWorkspace, WorkspaceBoundary};
 use pl_tool_command::process::{
     CommandOutputSnapshot, InputRequest, InputTarget, ProcessExecutor, ProcessInput, ProcessRequest,
 };
@@ -19,7 +19,7 @@ pub(crate) struct MaiCommandBackend {
     runtime: Arc<AgentRuntime>,
     lease: Arc<AgentEnvironmentLease>,
     workspace_root: PathBuf,
-    boundary: WorkspaceBoundary,
+    boundary: WorkspaceReadScope,
     processes: DockerProcessOwner,
 }
 
@@ -38,14 +38,14 @@ impl MaiCommandBackend {
     pub(crate) fn new(
         runtime: Arc<AgentRuntime>,
         lease: Arc<AgentEnvironmentLease>,
-        workspace: &AgentWorkspace,
+        workspace: &MaiWorkspaceAccess,
     ) -> Self {
         let processes = DockerProcessOwner::new(runtime.deps.docker.clone(), lease.container_id());
         Self {
             runtime,
             lease,
             workspace_root: workspace.root().to_path_buf(),
-            boundary: workspace.boundary(),
+            boundary: workspace.scope(),
             processes,
         }
     }
@@ -66,11 +66,11 @@ impl MaiCommandBackend {
     async fn resolve_cwd(&self, cwd: Option<&Path>) -> Result<String> {
         ensure_lease_active(&self.lease)?;
         let candidate = match self.boundary {
-            WorkspaceBoundary::Confined => cwd.map_or_else(
+            WorkspaceReadScope::Project => cwd.map_or_else(
                 || Ok(self.workspace_root.clone()),
                 |path| resolve_workspace_path(&self.workspace_root, path),
             )?,
-            WorkspaceBoundary::HostPermitted => cwd.map_or_else(
+            WorkspaceReadScope::Container => cwd.map_or_else(
                 || self.workspace_root.clone(),
                 |path| {
                     if path.is_absolute() {
@@ -95,7 +95,7 @@ impl MaiCommandBackend {
         let resolved = PathBuf::from(output.stdout.trim());
         if output.status != 0
             || !resolved.is_absolute()
-            || matches!(self.boundary, WorkspaceBoundary::Confined)
+            || matches!(self.boundary, WorkspaceReadScope::Project)
                 && !resolved.starts_with(&self.workspace_root)
         {
             return Err(invalid("exec cwd 不存在或超出冻结工作区"));
@@ -202,6 +202,16 @@ impl ProcessInput for MaiCommandInput {
     }
 }
 
+impl CommandCapabilities for Arc<MaiCommandBackend> {
+    type Executor = MaiCommandInvocation;
+    type Input = MaiCommandInput;
+    fn invocation(&self, receipt: String) -> Self::Executor {
+        MaiCommandBackend::invocation(self, receipt)
+    }
+    fn input(&self) -> Self::Input {
+        MaiCommandBackend::input(self)
+    }
+}
 impl std::fmt::Debug for MaiCommandBackend {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

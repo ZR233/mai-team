@@ -10,18 +10,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use any_agent::tool::opaque::Registration;
+use any_agent::tool::opaque::{Registration, ToolAuthorization};
 use mai_protocol::{AgentId, AgentRole, AgentSummary};
 use pl_protocol::{AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode};
-use pl_tool::workspace::{AgentWorkspace, ToolWorkspace, WorkspaceBoundary, WorkspaceMutability};
 
 use crate::thread_resources::{MaiResourceStore, thread_resources_root};
 use crate::turn::command::MaiCommandBackend;
 use crate::turn::container::MaiContainerBackend;
-use crate::turn::tool_sets::{
-    ThreadWorkspaceTools, command_registrations, workspace_file_registrations,
-};
+use crate::turn::tool_sets::ThreadWorkspaceTools;
 use crate::turn::workspace_file::MaiWorkspaceFileBackend;
+use crate::turn::workspace_registrations::{
+    MaiWorkspaceAccess, command_registrations, workspace_file_registrations,
+};
 use crate::{AgentRuntime, Result, RuntimeError};
 
 /// 没有绑定项目仓库的 Agent 容器内工作区根；这是容器 workspace volume 的挂载点。
@@ -29,7 +29,7 @@ pub(crate) const AGENT_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
 
 /// 一个 Thread 独占的容器工作区工具集合。
 pub(crate) struct MaiThreadWorkspaceTools {
-    workspace: ToolWorkspace,
+    workspace: MaiWorkspaceAccess,
     commands: Arc<MaiCommandBackend>,
     archive: Arc<MaiResourceStore>,
     files: Arc<MaiWorkspaceFileBackend>,
@@ -81,7 +81,7 @@ impl MaiThreadWorkspaceTools {
             &runtime.artifact_files_root,
         )));
         Ok(Self {
-            workspace: ToolWorkspace::new(workspace),
+            workspace,
             commands,
             archive,
             files,
@@ -97,6 +97,11 @@ impl MaiThreadWorkspaceTools {
     pub(crate) fn file_capability(&self) -> MaiWorkspaceFileBackend {
         self.files.as_ref().clone()
     }
+
+    /// Git 变更适配可共享许可身份，并在受理写操作时使目录游标失效。
+    pub(crate) fn access(&self) -> MaiWorkspaceAccess {
+        self.workspace.clone()
+    }
 }
 
 impl std::fmt::Debug for MaiThreadWorkspaceTools {
@@ -109,8 +114,8 @@ impl std::fmt::Debug for MaiThreadWorkspaceTools {
 }
 
 impl ThreadWorkspaceTools for MaiThreadWorkspaceTools {
-    fn tool_workspace(&self) -> &ToolWorkspace {
-        &self.workspace
+    fn authorization(&self) -> ToolAuthorization {
+        self.workspace.authorization()
     }
 
     fn command_registrations(&self) -> Result<Vec<Registration>> {
@@ -119,10 +124,12 @@ impl ThreadWorkspaceTools for MaiThreadWorkspaceTools {
             Arc::clone(&self.archive),
             self.workspace.clone(),
         )
+        .map_err(|error| RuntimeError::InvalidInput(format!("命令工具注册失败：{error}")))
     }
 
     fn workspace_file_registrations(&self) -> Result<Vec<Registration>> {
         workspace_file_registrations(Arc::clone(&self.files), self.workspace.clone())
+            .map_err(|error| RuntimeError::InvalidInput(format!("文件工具注册失败：{error}")))
     }
 }
 
@@ -133,14 +140,14 @@ impl ThreadWorkspaceTools for MaiThreadWorkspaceTools {
 /// 根 Agent 的受控范围固定在项目根内；由产品创建的 child 按角色获得 Profile 语义：
 /// `executor` 是受写目录约束的 `directory` 工作区，其余角色是 `unrestricted` 工作区。
 /// Project Review Thread 无论角色如何都固定为只读受限工作区，审查期间不得改动仓库。
-pub(crate) fn agent_workspace(summary: &AgentSummary) -> AgentWorkspace {
+pub(crate) fn agent_workspace(summary: &AgentSummary) -> MaiWorkspaceAccess {
     let root: PathBuf = if summary.project_id.is_some() {
         crate::projects::workspace::AGENT_WORKSPACE_REPO_PATH.into()
     } else {
         AGENT_CONTAINER_WORKSPACE_ROOT.into()
     };
     if summary.review_run_id.is_some() {
-        return AgentWorkspace::confined(root, WorkspaceMutability::ReadOnly);
+        return MaiWorkspaceAccess::readonly(root);
     }
     // 协作 child 在创建时冻结了自己的工作区收据；只要有收据，它就是这个 Thread 的唯一权威，
     // 不再按角色重新猜测边界。
@@ -148,36 +155,36 @@ pub(crate) fn agent_workspace(summary: &AgentSummary) -> AgentWorkspace {
         return workspace_from_assignment(assignment);
     }
     if summary.parent_id.is_none() {
-        return AgentWorkspace::confined(root, WorkspaceMutability::ReadWrite);
+        return MaiWorkspaceAccess::confined(root);
     }
     match summary.role.unwrap_or_default() {
         // `None` 表示整个项目可写；executor 的具体 writablePaths 由父 Agent 在创建 child 时给出，
         // 产品当前没有持久化该 receipt，因此这里只能表达“项目内可写”。
-        AgentRole::Executor => AgentWorkspace::directory(root, None),
+        AgentRole::Executor => MaiWorkspaceAccess::container(root),
         AgentRole::Planner | AgentRole::Explorer | AgentRole::Reviewer => {
-            AgentWorkspace::local(root)
+            MaiWorkspaceAccess::container(root)
         }
     }
 }
 
-/// 把创建时冻结的工作区收据投影成 PL 的 canonical [`AgentWorkspace`]。
+/// 把创建时冻结的工作区收据投影成 Mai 的容器许可配置。
 ///
 /// `Directory` 保留项目相对写策略，`Unrestricted` 不额外限制目录，`Worktree` 表达物理隔离的
 /// worktree；mai 的协作 spawn 只冻结前两种，`Worktree` 只会在恢复一份外部写入的产品事实时出现。
-fn workspace_from_assignment(assignment: &AgentWorkspaceAssignmentSnapshot) -> AgentWorkspace {
+fn workspace_from_assignment(assignment: &AgentWorkspaceAssignmentSnapshot) -> MaiWorkspaceAccess {
     let root = PathBuf::from(&assignment.root);
     let project_root = PathBuf::from(&assignment.project_root);
     match assignment.mode {
-        AgentWorkspaceMode::Directory => AgentWorkspace::directory(
-            project_root,
-            assignment
-                .writable_paths
-                .as_ref()
-                .map(|paths| paths.iter().map(PathBuf::from).collect()),
-        ),
-        AgentWorkspaceMode::Unrestricted => AgentWorkspace::local(root),
-        AgentWorkspaceMode::Worktree => AgentWorkspace::worktree(project_root, root),
-        AgentWorkspaceMode::Review => AgentWorkspace::confined(root, WorkspaceMutability::ReadOnly),
+        AgentWorkspaceMode::Directory => match &assignment.writable_paths {
+            Some(paths) => MaiWorkspaceAccess::directory(
+                project_root,
+                paths.iter().map(PathBuf::from).collect(),
+            ),
+            None => MaiWorkspaceAccess::container(project_root),
+        },
+        AgentWorkspaceMode::Unrestricted => MaiWorkspaceAccess::container(root),
+        AgentWorkspaceMode::Worktree => MaiWorkspaceAccess::confined(root),
+        AgentWorkspaceMode::Review => MaiWorkspaceAccess::readonly(root),
     }
 }
 
@@ -274,10 +281,13 @@ mod tests {
         let workspace = workspace_from_assignment(&assignment);
 
         assert_eq!(workspace.root(), std::path::Path::new("/workspace/repo"));
-        assert_eq!(workspace.boundary(), WorkspaceBoundary::HostPermitted);
         assert_eq!(
-            workspace.writable_paths(),
-            Some([PathBuf::from("/workspace/repo/src")].as_slice())
+            workspace.scope(),
+            crate::turn::workspace_registrations::WorkspaceReadScope::Container
+        );
+        assert_eq!(
+            workspace.writable_roots(),
+            [PathBuf::from("/workspace/repo/src")].as_slice()
         );
     }
 
@@ -294,8 +304,11 @@ mod tests {
 
         let workspace = workspace_from_assignment(&assignment);
 
-        assert_eq!(workspace.boundary(), WorkspaceBoundary::HostPermitted);
-        assert_eq!(workspace.writable_paths(), None);
+        assert_eq!(
+            workspace.scope(),
+            crate::turn::workspace_registrations::WorkspaceReadScope::Container
+        );
+        assert_eq!(workspace.writable_roots(), [PathBuf::from("/")].as_slice());
     }
 
     #[test]

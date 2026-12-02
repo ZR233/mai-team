@@ -1,15 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::shell_quote_word;
-use mai_docker::ExecCaptureOptions;
+use mai_docker::{ExecOutput, shell_quote_word};
 use mai_protocol::{AgentId, ToolOutputArtifactInfo, now};
 use mai_references::AgentEnvironmentLease;
-use pl_tool::container::{
-    ContainerBackend, ContainerCopyFromRequest, ContainerCopyToRequest, ContainerExecOutput,
-    ContainerExecRequest,
-};
-use uuid::Uuid;
 
 use crate::{AgentRuntime, Result, RuntimeError};
 
@@ -121,42 +115,44 @@ impl std::fmt::Debug for MaiContainerBackend {
     }
 }
 
-impl ContainerBackend for MaiContainerBackend {
-    type Error = RuntimeError;
-
-    async fn exec(&self, request: ContainerExecRequest) -> Result<ContainerExecOutput> {
-        let agent_id = self.lease.agent_id();
-        execute_with_container_backend(
-            &self.runtime.deps.docker,
-            &self.runtime.artifact_files_root,
-            self.container_id(),
-            agent_id,
-            request,
-        )
-        .await
+impl MaiContainerBackend {
+    /// 文件传输的内部控制命令固定在容器根运行，不暴露另一套命令工具协议。
+    pub(crate) async fn exec(&self, command: &str) -> Result<ExecOutput> {
+        self.runtime
+            .deps
+            .docker
+            .exec_shell(&self.container_id()?, command, Some("/"), Some(20))
+            .await
+            .map_err(Into::into)
     }
 
-    async fn copy_from(&self, request: ContainerCopyFromRequest) -> Result<Vec<u8>> {
-        copy_from_container_backend(&self.runtime.deps.docker, self.container_id(), request).await
+    pub(crate) async fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let files = tempfile::tempdir()?;
+        let local = files.path().join("source");
+        self.runtime
+            .deps
+            .docker
+            .copy_from_container_to_file(&self.container_id()?, path, &local)
+            .await?;
+        Ok(tokio::fs::read(local).await?)
     }
 
-    async fn copy_to(&self, request: ContainerCopyToRequest) -> Result<()> {
+    pub(crate) async fn write_bytes(&self, path: &str, content: &[u8]) -> Result<()> {
         // `docker cp` 是文件写入与上传的公共落点，因此这里再走一次同一套规则：
         // 直接或经符号链接指向 `/references` 一律拒绝，其余沿用调用方自己的写许可。
         let policy = ContainerWritePolicy::references_denied("/");
         let path = self
-            .authorize_container_write(&policy, None, &request.path)
+            .authorize_container_write(&policy, None, path)
             .await
             .map_err(write_refusal_error)?;
-        copy_to_container_backend(
-            &self.runtime.deps.docker,
-            self.container_id()?,
-            ContainerCopyToRequest {
-                path,
-                content: request.content,
-            },
-        )
-        .await
+        let file = tempfile::NamedTempFile::new()?;
+        tokio::fs::write(file.path(), content).await?;
+        self.runtime
+            .deps
+            .docker
+            .copy_to_container(&self.container_id()?, file.path(), &path)
+            .await?;
+        Ok(())
     }
 }
 
@@ -317,132 +313,6 @@ pub(crate) fn ensure_lease_active(lease: &AgentEnvironmentLease) -> Result<()> {
     })
 }
 
-async fn execute_with_container_backend(
-    docker: &mai_docker::DockerClient,
-    artifact_files_root: &Path,
-    container_id: Result<String>,
-    agent_id: AgentId,
-    request: ContainerExecRequest,
-) -> Result<ContainerExecOutput> {
-    let container_id = container_id?;
-    let cancellation_token = request.cancellation_token.unwrap_or_default();
-    if let Some(output_bytes_cap) = request.output_bytes_cap {
-        let call_id = request
-            .call_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let stdout_id = Uuid::new_v4().to_string();
-        let stderr_id = Uuid::new_v4().to_string();
-        let namespace = agent_id.to_string();
-        let capture = MaiToolOutputCapture::prepare(
-            artifact_files_root,
-            &namespace,
-            &call_id,
-            &stdout_id,
-            &stderr_id,
-            &request.command,
-        )
-        .await?;
-        let output = docker
-            .exec_shell_captured_with_cancel(
-                &container_id,
-                &request.command,
-                request.cwd.as_deref(),
-                request.timeout_secs,
-                ExecCaptureOptions {
-                    stdout_path: capture.stdout_path(),
-                    stderr_path: capture.stderr_path(),
-                    output_bytes_cap,
-                },
-                &cancellation_token,
-            )
-            .await?;
-        if let Some(failure) = &output.capture_failure {
-            return Err(mai_references::ReferenceError::new(
-                mai_protocol::ReferenceErrorCode::OutputLimitExceeded,
-                failure.message(),
-            )
-            .into());
-        }
-        let artifacts = capture
-            .collect_artifacts(
-                agent_id,
-                MaiToolOutputStreamSizes {
-                    stdout_bytes: output.stdout_bytes,
-                    stderr_bytes: output.stderr_bytes,
-                },
-            )
-            .await?;
-        let output_artifacts = artifacts
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(runtime_invalid_input)?;
-        return Ok(ContainerExecOutput {
-            status: output.output.status,
-            stdout: output.output.stdout,
-            stderr: output.output.stderr,
-            stdout_truncated: output.stdout_truncated,
-            stderr_truncated: output.stderr_truncated,
-            stdout_bytes: output.stdout_bytes,
-            stderr_bytes: output.stderr_bytes,
-            output_artifacts,
-        });
-    }
-
-    let output = docker
-        .exec_shell_with_cancel(
-            &container_id,
-            &request.command,
-            request.cwd.as_deref(),
-            request.timeout_secs,
-            &cancellation_token,
-        )
-        .await?;
-    Ok(ContainerExecOutput {
-        status: output.status,
-        stdout_bytes: output.stdout.len() as u64,
-        stderr_bytes: output.stderr.len() as u64,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        stdout_truncated: false,
-        stderr_truncated: false,
-        output_artifacts: Vec::new(),
-    })
-}
-
-async fn copy_from_container_backend(
-    docker: &mai_docker::DockerClient,
-    container_id: Result<String>,
-    request: ContainerCopyFromRequest,
-) -> Result<Vec<u8>> {
-    let container_id = container_id?;
-    if request.archive {
-        return Ok(docker
-            .copy_from_container_tar(&container_id, &request.path)
-            .await?);
-    }
-    let dir = tempfile::tempdir()?;
-    let host_path = dir.path().join("file");
-    docker
-        .copy_from_container_to_file(&container_id, &request.path, &host_path)
-        .await?;
-    Ok(tokio::fs::read(&host_path).await?)
-}
-
-async fn copy_to_container_backend(
-    docker: &mai_docker::DockerClient,
-    container_id: String,
-    request: ContainerCopyToRequest,
-) -> Result<()> {
-    let temp = tempfile::NamedTempFile::new()?;
-    std::fs::write(temp.path(), &request.content)?;
-    docker
-        .copy_to_container(&container_id, temp.path(), &request.path)
-        .await?;
-    Ok(())
-}
-
 /// 单个输出流的累计原始字节数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MaiToolOutputStreamSizes {
@@ -452,10 +322,9 @@ pub(super) struct MaiToolOutputStreamSizes {
 
 /// Mai 侧容器命令输出的 artifact 捕获。
 ///
-/// pl-core 原有的 `tool::output_format::capture` 已整体删除，Mai 仍需为统一命令 backend
-/// 与容器 exec 保留同一套 artifact 语义：stdout/stderr 各自一个宿主文件，路径布局保持
+/// Docker 驱动直接写入 stdout/stderr 原始文件；Mai 只准备路径并记录产物，路径布局保持
 /// `tool-output/<namespace>/<call>/<artifact>/<name>`，空流在收集时删除、不生成 artifact。
-/// 这里只实现 Mai 需要的这部分边界，不复制 PL 的通用命令/文件工具。
+/// 内部控制命令不生成产品产物，也不经过另一套捕获实现。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MaiToolOutputCapture {
     call_id: String,
@@ -648,8 +517,4 @@ fn safe_path_component_or(raw: &str, fallback: &str) -> String {
     } else {
         safe
     }
-}
-
-fn runtime_invalid_input(error: impl std::fmt::Display) -> RuntimeError {
-    RuntimeError::InvalidInput(error.to_string())
 }
