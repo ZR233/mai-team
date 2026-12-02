@@ -48,6 +48,7 @@ pub enum ProjectReviewCleanupTaskStatus {
     Running,
     RetryWaiting,
     Succeeded,
+    Cancelled,
 }
 
 impl fmt::Display for ProjectReviewCleanupTaskStatus {
@@ -57,6 +58,7 @@ impl fmt::Display for ProjectReviewCleanupTaskStatus {
             Self::Running => "running",
             Self::RetryWaiting => "retry_waiting",
             Self::Succeeded => "succeeded",
+            Self::Cancelled => "cancelled",
         })
     }
 }
@@ -70,6 +72,7 @@ impl FromStr for ProjectReviewCleanupTaskStatus {
             "running" => Ok(Self::Running),
             "retry_waiting" => Ok(Self::RetryWaiting),
             "succeeded" => Ok(Self::Succeeded),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(StoreError::InvalidConfig(format!(
                 "unknown project review cleanup task status: {other}"
             ))),

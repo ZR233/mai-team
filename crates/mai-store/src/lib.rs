@@ -22,7 +22,9 @@ pub(crate) use uuid::Uuid;
 
 use thiserror::Error;
 
+mod any_agent_migration;
 mod artifacts;
+pub use any_agent_migration::{AnyAgentProductMigration, migrate_any_agent_product_copy};
 mod cleanup_tasks;
 mod config_document;
 mod convert;

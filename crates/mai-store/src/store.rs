@@ -68,7 +68,7 @@ impl MaiStore {
             })?;
             if version.as_deref() != Some(SCHEMA_VERSION) {
                 return Err(StoreError::InvalidConfig(format!(
-                    "数据库 schema 为 {}，mai-server 仅支持 {SCHEMA_VERSION}；请停服后使用 mai-migrate-references check/migrate 备份并迁移，保留原数据目录",
+                    "数据库 schema 为 {}，mai-server 仅支持 {SCHEMA_VERSION}；请停服后使用 mai-migrate-any-agent migrate 创建新数据目录，保留原数据目录",
                     version.as_deref().unwrap_or("未标记")
                 )));
             }

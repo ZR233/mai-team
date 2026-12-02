@@ -1876,7 +1876,7 @@ async fn schema_version_mismatch_is_rejected_without_data_loss() {
             .to_string()
             .contains(&format!("仅支持 {}", crate::schema::SCHEMA_VERSION))
     );
-    assert!(error.to_string().contains("mai-migrate-references"));
+    assert!(error.to_string().contains("mai-migrate-any-agent"));
     let connection = rusqlite::Connection::open(db_path).expect("inspect preserved database");
     let preserved: i64 = connection
         .query_row(

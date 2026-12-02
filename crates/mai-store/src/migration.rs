@@ -151,7 +151,7 @@ fn inspect(connection: &Connection, path: &Path) -> Result<ProductMigrationRepor
         params![crate::schema::SETTING_SCHEMA_VERSION],
         |row| row.get(0),
     )?;
-    if !matches!(schema.as_str(), "37" | "38") {
+    if !matches!(schema.as_str(), "37" | "38" | "39") {
         return Err(StoreError::InvalidConfig(format!("不支持 schema {schema}")));
     }
     let count = |table: &str| -> Result<u64> {
@@ -214,8 +214,7 @@ mod tests {
             b"PL history must survive\0\xff"
         );
         assert!(migrate_product_database(&path, &backup).is_err());
-        MaiStore::open_in_data_dir(directory.path())
-            .await
-            .expect("新服务可打开迁移库");
+        // 37→38 只是历史产品迁移；当前服务还要求完成 any-agent 的副本升级。
+        assert!(MaiStore::open_in_data_dir(directory.path()).await.is_err());
     }
 }

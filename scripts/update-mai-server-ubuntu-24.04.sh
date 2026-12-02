@@ -260,12 +260,14 @@ install_source_binary() {
   built_binary="$(source_binary_path)"
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "DRY RUN: install built mai-server from $built_binary to $BIN_PATH"
+    echo "DRY RUN: install built mai-migrate-any-agent to $BIN_DIR/mai-migrate-any-agent"
     echo "DRY RUN: chown -R mai-server:mai-server $BIN_DIR"
     echo "DRY RUN: ln -sfn $BIN_PATH $LEGACY_BIN_PATH"
     return 0
   fi
 
   install -m 0755 "$built_binary" "$BIN_PATH"
+  install -m 0755 "$SOURCE_DIR/target/release/mai-migrate-any-agent" "$BIN_DIR/mai-migrate-any-agent"
   chown -R mai-server:mai-server "$BIN_DIR"
   ln -sfn "$BIN_PATH" "$LEGACY_BIN_PATH"
 }
@@ -493,6 +495,7 @@ if [[ -n "$SOURCE_DIR" ]]; then
 elif [[ "$DRY_RUN" != "true" ]]; then
   curl -fsSL "$DOWNLOAD_URL" -o "$tmpdir/$ASSET"
   tar -xzf "$tmpdir/$ASSET" -C "$tmpdir"
+  (cd "$tmpdir" && sha256sum --check --strict SHA256SUMS)
 else
   echo "DRY RUN: download $DOWNLOAD_URL"
 fi
@@ -504,10 +507,12 @@ if [[ -n "$SOURCE_DIR" ]]; then
   install_source_binary
 elif [[ "$DRY_RUN" != "true" ]]; then
   install -m 0755 "$tmpdir/mai-server" "$BIN_PATH"
+  install -m 0755 "$tmpdir/mai-migrate-any-agent" "$BIN_DIR/mai-migrate-any-agent"
   chown -R mai-server:mai-server "$BIN_DIR"
   ln -sfn "$BIN_PATH" "$LEGACY_BIN_PATH"
 else
   echo "DRY RUN: install extracted mai-server to $BIN_PATH"
+  echo "DRY RUN: install mai-migrate-any-agent to $BIN_DIR/mai-migrate-any-agent"
   echo "DRY RUN: chown -R mai-server:mai-server $BIN_DIR"
   echo "DRY RUN: ln -sfn $BIN_PATH $LEGACY_BIN_PATH"
 fi
