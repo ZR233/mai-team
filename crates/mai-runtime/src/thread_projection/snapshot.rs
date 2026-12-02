@@ -3,10 +3,7 @@
 //! 所有输入都是 PL core 的 typed 事实；产品元数据（Mode、工作区、标题、角色）来自 mai。任何
 //! core 事实都无法投影时返回 [`ProjectionError`]，不填占位值，也不从错误文本推断类别。
 
-use mai_protocol::{
-    AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
-};
-use pl_core::thread::{
+use any_agent::thread::{
     ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState, UsageCost,
     UsageSummary,
     cold::{PersistenceState, StorageExecutionPhase, StorageFaultKind},
@@ -14,8 +11,11 @@ use pl_core::thread::{
     interactions::{InteractionRecord, InteractionState},
     permissions::PermissionState,
 };
-use pl_protocol::studio::HistoryFault;
-use pl_protocol::{
+use mai_protocol::HistoryFault;
+use mai_protocol::{
+    AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
+};
+use mai_protocol::{
     CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount, ThreadModeId,
     ThreadStorageExecution, ThreadStorageState, ThreadWorkspaceMode, UserQuestion,
 };
@@ -57,7 +57,7 @@ pub(crate) fn project_snapshot(
     let thread = project_thread_metadata(summary, state, metadata);
     let updated_at = thread.updated_at;
     Ok(ThreadSnapshot {
-        schema_version: pl_protocol::THREAD_SCHEMA_VERSION,
+        schema_version: mai_protocol::THREAD_SCHEMA_VERSION,
         revision: state.commit_sequence,
         thread,
         active_turn: project_active_turn(&thread_id, state, updated_at)?,
@@ -341,8 +341,8 @@ fn runtime_costs(costs: &[UsageCost]) -> Vec<RuntimeCostAmount> {
 
 #[cfg(test)]
 mod tests {
-    use pl_core::context::OpaquePayload;
-    use pl_core::thread::extensions::ExtensionRecord;
+    use any_agent::context::OpaquePayload;
+    use any_agent::thread::extensions::ExtensionRecord;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 

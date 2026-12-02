@@ -13,7 +13,7 @@ use crate::{Result, RuntimeError};
 /// 从 reviewer 唯一拥有的 canonical Thread 读取 Run 终态快照。
 ///
 /// 历史来自 typed SessionHistory 的已提交 effect；用量来自同一 Thread 的 canonical 累计
-/// [`pl_core::thread::UsageSummary`]，不从旧 timeline CAS 或仍驻留的 attempts 重新聚合。
+/// [`any_agent::thread::UsageSummary`]，不从旧 timeline CAS 或仍驻留的 attempts 重新聚合。
 pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
     fn snapshot(
         &self,
@@ -35,7 +35,7 @@ pub(crate) struct ReviewRunSnapshot {
 /// 这里的映射与 `runtime_agent_api::canonical_usage` 相同；两处应合并为一个共享投影，避免核对
 /// 口径时出现漂移。
 pub(crate) fn runtime_usage_snapshot(
-    usage: &pl_core::thread::UsageSummary,
+    usage: &any_agent::thread::UsageSummary,
     updated_at: i64,
 ) -> RuntimeUsageSnapshot {
     RuntimeUsageSnapshot {
@@ -69,8 +69,8 @@ pub(crate) fn runtime_usage_snapshot(
     }
 }
 
-fn runtime_cost_amount(cost: &pl_core::thread::UsageCost) -> pl_protocol::RuntimeCostAmount {
-    pl_protocol::RuntimeCostAmount {
+fn runtime_cost_amount(cost: &any_agent::thread::UsageCost) -> mai_protocol::RuntimeCostAmount {
+    mai_protocol::RuntimeCostAmount {
         currency: cost.currency.clone(),
         amount: cost.amount,
     }
@@ -474,12 +474,12 @@ pub(crate) async fn archive_expired_project_review_runs(
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, Utc};
+    use mai_protocol::{CompletedTurnState, TurnCompletion};
     use mai_protocol::{
         ProjectReviewJobSource, ProjectReviewJobStatus, ProjectReviewJobSummary,
         ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ThreadContextDisposition,
         Turn, TurnState,
     };
-    use pl_protocol::{CompletedTurnState, TurnCompletion};
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
@@ -1013,7 +1013,7 @@ mod tests {
 
     #[test]
     fn runtime_usage_projects_canonical_thread_totals() {
-        let usage = pl_core::thread::UsageSummary {
+        let usage = any_agent::thread::UsageSummary {
             has_incomplete_usage: true,
             model: "test-model".to_string(),
             context_window: Some(200_000),
@@ -1028,11 +1028,11 @@ mod tests {
             cache_read_tokens: 20,
             latest_context_tokens: 88,
             has_unpriced_usage: true,
-            estimated_costs: vec![pl_core::thread::UsageCost {
+            estimated_costs: vec![any_agent::thread::UsageCost {
                 currency: "USD".to_string(),
                 amount: 1.5,
             }],
-            ..pl_core::thread::UsageSummary::default()
+            ..any_agent::thread::UsageSummary::default()
         };
 
         assert_eq!(
@@ -1049,7 +1049,7 @@ mod tests {
                 reasoning_tokens: 11,
                 inference_count: 3,
                 total_tokens: 150,
-                estimated_costs: vec![pl_protocol::RuntimeCostAmount {
+                estimated_costs: vec![mai_protocol::RuntimeCostAmount {
                     currency: "USD".to_string(),
                     amount: 1.5,
                 }],

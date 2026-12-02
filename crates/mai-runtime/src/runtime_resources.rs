@@ -58,7 +58,7 @@ impl AgentRuntime {
         preference: Option<&AgentModelPreference>,
     ) -> Result<ResolvedAgentModel> {
         let mut models = self.mai_config.read().await.models.clone();
-        let role_id = pl_model::config::AgentRoleId::new(agent_role_label(role))?;
+        let role_id = any_agent::model::AgentRoleId::new(agent_role_label(role))?;
         if let Some(preference) = preference {
             models.routes.insert(role_id.clone(), preference.clone());
         }

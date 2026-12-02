@@ -2,8 +2,8 @@
 //!
 //! 本模块把 PL core 的 canonical 事实投影成 `mai_protocol` 重导出的 `pl_protocol` 产品 DTO。
 //! 输入都是调用方通过 pl-core typed API 取得的事实：当前状态是
-//! [`pl_core::thread::ThreadSnapshot`]，已提交的 history 批次是
-//! [`pl_core::thread::ThreadEffectBatch`]；输出是 [`mai_protocol::ThreadSnapshot`]、
+//! [`any_agent::thread::ThreadSnapshot`]，已提交的 history 批次是
+//! [`any_agent::thread::ThreadEffectBatch`]；输出是 [`mai_protocol::ThreadSnapshot`]、
 //! [`mai_protocol::Turn`]、[`mai_protocol::ThreadTurnPage`] 等产品 DTO。
 //!
 //! 设计边界：

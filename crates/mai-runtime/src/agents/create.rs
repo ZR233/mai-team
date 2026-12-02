@@ -1,11 +1,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use mai_protocol::AgentWorkspaceAssignmentSnapshot;
 use mai_protocol::{
     AgentId, AgentRole, AgentSummary, CreateAgentRequest, ProjectId, RuntimeUsageSnapshot, TaskId,
     now,
 };
-use pl_protocol::AgentWorkspaceAssignmentSnapshot;
 use tokio::sync::RwLock;
 
 use super::normalize_reasoning_effort;
@@ -42,7 +42,7 @@ pub(crate) trait AgentCreateOps: Send + Sync {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> impl Future<Output = Result<pl_model::config::ResolvedModelRoute>> + Send;
+    ) -> impl Future<Output = Result<any_agent::model::ResolvedModelRoute>> + Send;
 
     /// 创建新的产品 Agent 行；ID 已存在或仍在退休流程里时必须显式失败。
     ///

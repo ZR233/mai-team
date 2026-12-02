@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::MaiSkillsConfig;
+use crate::shell_quote_word;
 use crate::skills::SkillCatalogService;
 use mai_protocol::{ProjectId, SkillScope, SkillsListResponse};
 use mai_store::MaiStore;
-use pl_tool::shell::shell_quote_word;
 use tokio::sync::RwLock;
 
 use crate::projects::mcp::PROJECT_WORKSPACE_PATH;

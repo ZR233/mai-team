@@ -176,7 +176,7 @@ pub(super) async fn run_claimed_project_review_job(
                     code: Some("attempt_interrupted".to_string()),
                     http_status: None,
                     message: "review attempt was interrupted before completion".to_string(),
-                    retry: pl_protocol::RetryDisposition::Retryable {
+                    retry: mai_protocol::RetryDisposition::Retryable {
                         retry_after_ms: None,
                     },
                 },
@@ -258,7 +258,7 @@ fn apply_review_cycle_result(
                     message:
                         "reviewer reported a submitted review without a persisted GitHub receipt"
                             .to_string(),
-                    retry: pl_protocol::RetryDisposition::Permanent,
+                    retry: mai_protocol::RetryDisposition::Permanent,
                 },
                 Utc::now(),
             );
@@ -375,7 +375,7 @@ fn begin_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<
             code: None,
             http_status: None,
             message: error,
-            retry: pl_protocol::RetryDisposition::Retryable {
+            retry: mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(retry_after_ms),
             },
         });
@@ -419,7 +419,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
             if error.retryable() {
                 retryable_disposition(None)
             } else {
-                pl_protocol::RetryDisposition::Permanent
+                mai_protocol::RetryDisposition::Permanent
             },
         ),
         RuntimeError::GithubUnavailable {
@@ -470,7 +470,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
                 ProjectReviewFailureCategory::Validation,
                 Some("invalid_workspace_configuration".to_string()),
                 None,
-                pl_protocol::RetryDisposition::Permanent,
+                mai_protocol::RetryDisposition::Permanent,
             ),
         },
         RuntimeError::Model(error) => model_runtime_failure(error),
@@ -540,7 +540,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
             ProjectReviewFailureCategory::Validation,
             Some("permanent_runtime_error".to_string()),
             None,
-            pl_protocol::RetryDisposition::Permanent,
+            mai_protocol::RetryDisposition::Permanent,
         ),
     };
     ProjectReviewFailure {
@@ -553,27 +553,27 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
 }
 
 fn model_runtime_failure(
-    error: &pl_protocol::PureError,
+    error: &any_agent::model::PureError,
 ) -> (
     ProjectReviewFailureCategory,
     Option<String>,
     Option<u16>,
-    pl_protocol::RetryDisposition,
+    mai_protocol::RetryDisposition,
 ) {
     match error {
-        pl_protocol::PureError::Provider(failure) => (
+        any_agent::model::PureError::Provider(failure) => (
             ProjectReviewFailureCategory::Provider,
             failure.code.clone(),
             failure.http_status,
             failure.retry.clone(),
         ),
-        pl_protocol::PureError::ProviderCapacity { .. } => (
+        any_agent::model::PureError::ProviderCapacity { .. } => (
             ProjectReviewFailureCategory::ProviderCapacity,
             Some("provider_capacity".to_string()),
             None,
             retryable_disposition(None),
         ),
-        pl_protocol::PureError::TransientModelTransport {
+        any_agent::model::PureError::TransientModelTransport {
             retry_after_ms,
             code,
             http_status,
@@ -584,39 +584,39 @@ fn model_runtime_failure(
             *http_status,
             retryable_disposition(*retry_after_ms),
         ),
-        pl_protocol::PureError::Io(_) | pl_protocol::PureError::HttpError(_) => (
+        any_agent::model::PureError::Io(_) | any_agent::model::PureError::HttpError(_) => (
             ProjectReviewFailureCategory::Provider,
             Some("provider_transport".to_string()),
             None,
             retryable_disposition(None),
         ),
-        pl_protocol::PureError::Protocol(_) => (
+        any_agent::model::PureError::Protocol(_) => (
             ProjectReviewFailureCategory::Protocol,
             Some("model_protocol_error".to_string()),
             None,
-            pl_protocol::RetryDisposition::Permanent,
+            mai_protocol::RetryDisposition::Permanent,
         ),
-        pl_protocol::PureError::LlmError(_)
-        | pl_protocol::PureError::ContextOverflow(_)
-        | pl_protocol::PureError::ToolNotFound(_)
-        | pl_protocol::PureError::ToolExecutionFailed { .. }
-        | pl_protocol::PureError::AgentLimitReached { .. }
-        | pl_protocol::PureError::AgentDepthLimitReached { .. }
-        | pl_protocol::PureError::PermissionDenied(_)
-        | pl_protocol::PureError::SandboxError(_)
-        | pl_protocol::PureError::MemoryError(_)
-        | pl_protocol::PureError::ConfigError(_)
-        | pl_protocol::PureError::SerdeJson(_) => (
+        any_agent::model::PureError::LlmError(_)
+        | any_agent::model::PureError::ContextOverflow(_)
+        | any_agent::model::PureError::ToolNotFound(_)
+        | any_agent::model::PureError::ToolExecutionFailed { .. }
+        | any_agent::model::PureError::AgentLimitReached { .. }
+        | any_agent::model::PureError::AgentDepthLimitReached { .. }
+        | any_agent::model::PureError::PermissionDenied(_)
+        | any_agent::model::PureError::SandboxError(_)
+        | any_agent::model::PureError::MemoryError(_)
+        | any_agent::model::PureError::ConfigError(_)
+        | any_agent::model::PureError::SerdeJson(_) => (
             ProjectReviewFailureCategory::Validation,
             Some("permanent_model_error".to_string()),
             None,
-            pl_protocol::RetryDisposition::Permanent,
+            mai_protocol::RetryDisposition::Permanent,
         ),
     }
 }
 
-fn retryable_disposition(retry_after_ms: Option<u64>) -> pl_protocol::RetryDisposition {
-    pl_protocol::RetryDisposition::Retryable { retry_after_ms }
+fn retryable_disposition(retry_after_ms: Option<u64>) -> mai_protocol::RetryDisposition {
+    mai_protocol::RetryDisposition::Retryable { retry_after_ms }
 }
 
 fn duration_millis(duration: Duration) -> u64 {
@@ -646,7 +646,7 @@ fn permanent_failure(
         code: None,
         http_status: None,
         message,
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: mai_protocol::RetryDisposition::Permanent,
     }
 }
 
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(None, job.lease_expires_at);
         assert!(job.next_attempt_at.is_some());
         assert_eq!(
-            Some(pl_protocol::RetryDisposition::Retryable {
+            Some(mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(10_000),
             }),
             job.failure.as_ref().map(|failure| failure.retry.clone())
@@ -802,7 +802,7 @@ mod tests {
         assert_eq!(
             Some((
                 "sidecar timed out after sending the request".to_string(),
-                pl_protocol::RetryDisposition::Retryable {
+                mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(10_000),
                 },
             )),
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_structured_provider_capacity_retry() {
-        let error = RuntimeError::Model(pl_protocol::PureError::TransientModelTransport {
+        let error = RuntimeError::Model(any_agent::model::PureError::TransientModelTransport {
             message: "server is overloaded".to_string(),
             retry_after_ms: Some(12_000),
             code: Some("server_is_overloaded".to_string()),
@@ -857,7 +857,7 @@ mod tests {
                 http_status: Some(503),
                 message: "model error: transient model transport error: server is overloaded"
                     .to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(12_000),
                 },
             },
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_model_protocol_category() {
-        let error = RuntimeError::Model(pl_protocol::PureError::Protocol(
+        let error = RuntimeError::Model(any_agent::model::PureError::Protocol(
             "response.failed is missing error.message".to_string(),
         ));
 
@@ -878,7 +878,7 @@ mod tests {
                 http_status: None,
                 message: "model error: protocol error: response.failed is missing error.message"
                     .to_string(),
-                retry: pl_protocol::RetryDisposition::Permanent,
+                retry: mai_protocol::RetryDisposition::Permanent,
             },
             runtime_failure(&error)
         );
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(ProjectReviewFailureCategory::Github, failure.category);
         assert_eq!(Some(503), failure.http_status);
         assert_eq!(
-            pl_protocol::RetryDisposition::Retryable {
+            mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(9_000),
             },
             failure.retry
@@ -912,7 +912,7 @@ mod tests {
         ));
 
         assert_eq!(ProjectReviewFailureCategory::Validation, failure.category);
-        assert_eq!(pl_protocol::RetryDisposition::Permanent, failure.retry);
+        assert_eq!(mai_protocol::RetryDisposition::Permanent, failure.retry);
     }
 
     #[test]
@@ -925,7 +925,7 @@ mod tests {
                 code: Some("reviewer_slot_busy".to_string()),
                 http_status: None,
                 message: format!("project reviewer slot is still occupied by agent: {reviewer_id}"),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: None,
                 },
             },

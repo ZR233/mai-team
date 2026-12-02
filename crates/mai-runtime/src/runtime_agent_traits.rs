@@ -247,7 +247,7 @@ impl agents::AgentUpdateOps for AgentRuntime {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> Result<pl_model::config::ResolvedModelRoute> {
+    ) -> Result<any_agent::model::ResolvedModelRoute> {
         self.resolve_role_provider_selection(role, provider_id, model)
             .await
     }
@@ -273,7 +273,7 @@ impl agents::AgentCreateOps for AgentRuntime {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> Result<pl_model::config::ResolvedModelRoute> {
+    ) -> Result<any_agent::model::ResolvedModelRoute> {
         self.resolve_role_provider_selection(role, provider_id, model)
             .await
     }

@@ -26,20 +26,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mai_protocol::{ThreadContextDisposition, ThreadTurnHistory, Turn};
-use pl_core::context::{ContextContent, ContextRecord, ContextSource};
-use pl_core::thread::{
+use any_agent::context::{ContextContent, ContextRecord, ContextSource};
+use any_agent::thread::{
     AttemptOutcome, AttemptStatus, ContextReplacementReason, RequestAttempt, ThreadEffectBatch,
     TurnRecord, TurnState as CoreTurnState,
     input::{InputChange, InputDelivery, InputRecord, InputState},
     journal::{AttemptUpdate, ContextChange},
     task::TaskRecord,
 };
-use pl_protocol::{
+use mai_protocol::{
     ThreadContentLifecycle, ThreadItem, ThreadItemState, ThreadRawItem, ThreadSkillItem,
     ThreadTextChannel, ThreadTextItem, ThreadToolInvocation, ThreadToolItem, ThreadToolState,
     ThreadTurnItem,
 };
+use mai_protocol::{ThreadContextDisposition, ThreadTurnHistory, Turn};
 
 use super::effect_items::{
     completion_item_id, context_text, delivery_state, raw_payload, response_text_id, running_tool,
@@ -196,7 +196,7 @@ struct TurnAccumulator {
     ranks: BTreeMap<String, u8>,
     attempts: Vec<RequestAttempt>,
     attempt_index: BTreeMap<String, usize>,
-    attempt_failure: Option<Arc<pl_core::model::ModelError>>,
+    attempt_failure: Option<Arc<any_agent::model::ModelError>>,
     tasks: BTreeMap<String, TaskRecord>,
 }
 
@@ -300,16 +300,16 @@ impl TurnAccumulator {
         self.push(item, rank);
     }
 
-    fn push_skill_activation(&mut self, delivery: &pl_core::thread::ToolDelivery) {
+    fn push_skill_activation(&mut self, delivery: &any_agent::thread::ToolDelivery) {
         if delivery.tool_id != "skill_view"
-            || !matches!(delivery.outcome, pl_core::thread::ToolOutcome::Succeeded)
+            || !matches!(delivery.outcome, any_agent::thread::ToolOutcome::Succeeded)
         {
             return;
         }
         let Ok(Some(mut activation)) = pl_tool::skill::saved_skill_activation(
             delivery.output.payload(),
             self.turn_id.clone(),
-            pl_protocol::SkillActivationCause::Tool {
+            mai_protocol::SkillActivationCause::Tool {
                 tool_call_id: delivery.call_id.clone(),
             },
         ) else {
@@ -324,9 +324,9 @@ impl TurnAccumulator {
     }
 
     /// `finish_turn` 的保存回执是显式终态正文，与自然 final 具有相同产品语义。
-    fn push_completion(&mut self, delivery: &pl_core::thread::ToolDelivery) {
-        if !matches!(delivery.outcome, pl_core::thread::ToolOutcome::Succeeded)
-            || delivery.output.control() != pl_core::tool::ToolControl::EndTurn
+    fn push_completion(&mut self, delivery: &any_agent::thread::ToolDelivery) {
+        if !matches!(delivery.outcome, any_agent::thread::ToolOutcome::Succeeded)
+            || delivery.output.control() != any_agent::tool::ToolControl::EndTurn
         {
             return;
         }
@@ -458,11 +458,11 @@ impl TurnAccumulator {
     }
 
     /// 用归并到的 attempts/tasks 构造 canonical 快照，供 [`project_turn`] 派生失败与预算用量。
-    fn synthetic_snapshot(&self) -> pl_core::thread::ThreadSnapshot {
-        pl_core::thread::ThreadSnapshot {
+    fn synthetic_snapshot(&self) -> any_agent::thread::ThreadSnapshot {
+        any_agent::thread::ThreadSnapshot {
             attempts: self.attempts.clone().into(),
             tasks: self.tasks.clone(),
-            ..pl_core::thread::ThreadSnapshot::default()
+            ..any_agent::thread::ThreadSnapshot::default()
         }
     }
 
@@ -803,15 +803,15 @@ fn input_state_turn(state: &InputState) -> Option<&str> {
 mod tests {
     use std::sync::Arc;
 
-    use pl_core::context::{ContextContent, ContextRecord, ContextSnapshot, OpaquePayload};
-    use pl_core::model::{ModelStepOutput, ModelToolCall, ModelUsage};
-    use pl_core::thread::input::{InputDelivery, ThreadInput};
-    use pl_core::thread::journal::AttemptUpdate;
-    use pl_core::thread::{
+    use any_agent::context::{ContextContent, ContextRecord, ContextSnapshot, OpaquePayload};
+    use any_agent::model::{ModelStepOutput, ModelToolCall, ModelUsage};
+    use any_agent::thread::input::{InputDelivery, ThreadInput};
+    use any_agent::thread::journal::AttemptUpdate;
+    use any_agent::thread::{
         ContextReplacement, ContextReplacementReason, RequestAttempt, ToolDelivery, ToolOutcome,
         TurnOutcome as CoreTurnOutcome,
     };
-    use pl_protocol::{
+    use mai_protocol::{
         SkillActivation, SkillActivationCause, SkillActivationResourceBase, ThreadTextItem,
         ThreadToolState,
     };
@@ -979,10 +979,10 @@ mod tests {
             thread_id: THREAD.to_owned(),
             sequence,
             deliveries: vec![ToolDelivery {
-                target: pl_core::thread::ToolDeliveryTarget::CallResult,
+                target: any_agent::thread::ToolDeliveryTarget::CallResult,
                 call_id: call_id.to_owned(),
                 tool_id: "exec".to_owned(),
-                output: pl_core::tool::ToolOutput::new(
+                output: any_agent::tool::ToolOutput::new(
                     OpaquePayload::text(result),
                     vec![text(result)],
                 ),
@@ -1166,10 +1166,10 @@ mod tests {
                 thread_id: THREAD.to_owned(),
                 sequence: 3,
                 deliveries: vec![ToolDelivery {
-                    target: pl_core::thread::ToolDeliveryTarget::CallResult,
+                    target: any_agent::thread::ToolDeliveryTarget::CallResult,
                     call_id: "finish-call".to_owned(),
                     tool_id: "finish_turn".to_owned(),
-                    output: pl_core::tool::ToolOutput::new(payload, vec![text(message)])
+                    output: any_agent::tool::ToolOutput::new(payload, vec![text(message)])
                         .ending_turn(),
                     delivered_context: vec![text(message)],
                     outcome: ToolOutcome::Succeeded,
@@ -1241,10 +1241,10 @@ mod tests {
                 thread_id: THREAD.to_owned(),
                 sequence: 3,
                 deliveries: vec![ToolDelivery {
-                    target: pl_core::thread::ToolDeliveryTarget::CallResult,
+                    target: any_agent::thread::ToolDeliveryTarget::CallResult,
                     call_id: "skill-call-1".to_owned(),
                     tool_id: "skill_view".to_owned(),
-                    output: pl_core::tool::ToolOutput::new(
+                    output: any_agent::tool::ToolOutput::new(
                         skill_payload,
                         vec![text("Skill: rust-code-quality")],
                     ),
@@ -1330,7 +1330,7 @@ mod tests {
         let failed = delivery_effect(
             3,
             "call-fail",
-            ToolOutcome::Failed(Arc::new(pl_core::tool::opaque::ToolError::new(
+            ToolOutcome::Failed(Arc::new(any_agent::tool::opaque::ToolError::new(
                 std::io::Error::other("boom"),
             ))),
             "failed",
@@ -1472,9 +1472,9 @@ mod tests {
             retry_of: None,
             input_revision: 1,
             tools: Vec::new().into(),
-            outcome: AttemptOutcome::Failed(Arc::new(pl_core::model::ModelError {
+            outcome: AttemptOutcome::Failed(Arc::new(any_agent::model::ModelError {
                 details: None,
-                kind: pl_core::model::ModelFailureKind::Unavailable,
+                kind: any_agent::model::ModelFailureKind::Unavailable,
                 usage: Box::new(ModelUsage::default()),
                 source: None,
             })),
@@ -1492,7 +1492,7 @@ mod tests {
         assert_eq!(histories.len(), 1);
         assert!(matches!(
             histories[0].turn.state,
-            pl_protocol::TurnState::Failed(_)
+            mai_protocol::TurnState::Failed(_)
         ));
         // 归并出的 attempt 让结构化失败而不是仅描述文本。
         assert!(histories[0].turn.failure().is_some());

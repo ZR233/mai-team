@@ -1,3 +1,4 @@
+mod agent_registry;
 use crate::agents::profiles::AgentProfilesManager;
 use crate::skills::SkillCatalogService;
 use chrono::{DateTime, Utc};
@@ -45,6 +46,7 @@ mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
 mod runtime_review_traits;
+mod runtime_sdk;
 mod runtime_skills;
 mod runtime_task_traits;
 mod runtime_thread_events;
@@ -55,7 +57,6 @@ mod skills;
 mod state;
 mod tasks;
 mod thread_host;
-mod thread_kernel;
 mod thread_projection;
 mod thread_resources;
 mod thread_subscriptions;
@@ -76,7 +77,6 @@ use instructions::CONTAINER_SKILLS_ROOT;
 pub use model_projection::{
     completion_response_to_model_response, completion_response_usage, model_token_usage,
 };
-use pl_tool::shell::shell_quote_word;
 use projects::instructions::ProjectInstructionSourceFile;
 use projects::review::ProjectReviewCycleResult;
 use projects::review::pool::{ProjectReviewPoolEnqueueSummary, ProjectReviewSignalInput};
@@ -170,11 +170,11 @@ pub enum RuntimeError {
     #[error("docker error: {0}")]
     Docker(#[from] mai_docker::DockerError),
     #[error("model error: {0}")]
-    Model(#[from] pl_protocol::PureError),
+    Model(#[from] any_agent::model::PureError),
     #[error("store error: {0}")]
     Store(#[from] mai_store::StoreError),
     #[error("Thread error: {0}")]
-    Thread(#[from] pl_core::thread::ThreadError),
+    Thread(#[from] any_agent::ThreadError),
     #[error("session storage error: {0}")]
     SessionStore(#[from] pl_core::persistence::SessionStoreError),
     #[error("invalid input: {0}")]
@@ -223,7 +223,7 @@ pub struct AgentRuntime {
     state: RuntimeState,
     events: RuntimeEvents,
     mai_config: Arc<RwLock<MaiConfig>>,
-    thread_kernel: thread_kernel::ThreadKernel,
+    agent_registry: agent_registry::AgentRegistry,
     session_history: session_history::SessionHistory,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
@@ -236,13 +236,17 @@ pub struct AgentRuntime {
     workspace_manager: projects::workspace::LocalProjectWorkspaceManager,
 }
 
+fn shell_quote_word(word: &str) -> String {
+    shell_words::quote(word).into_owned()
+}
+
 struct ResolvedAgentModel {
     preference: AgentModelPreference,
     effective: ResolvedAgentModelPreference,
 }
 
 fn resolved_agent_model(
-    selection: pl_model::config::ResolvedModelRoute,
+    selection: any_agent::model::ResolvedModelRoute,
     reasoning_effort: Option<String>,
 ) -> ResolvedAgentModel {
     let effective = resolved_agent_model_preference(selection.clone(), reasoning_effort.clone());
@@ -250,14 +254,14 @@ fn resolved_agent_model(
         preference: pl_model::config::ModelRouteConfig {
             provider: selection.provider_id.clone(),
             model: selection.model.slug.clone(),
-            effort: reasoning_effort.map(pl_model::config::ReasoningEffort::new),
+            effort: reasoning_effort.map(any_agent::model::ReasoningEffort::new),
         },
         effective,
     }
 }
 
 fn resolved_agent_model_preference(
-    selection: pl_model::config::ResolvedModelRoute,
+    selection: any_agent::model::ResolvedModelRoute,
     reasoning_effort: Option<String>,
 ) -> ResolvedAgentModelPreference {
     ResolvedAgentModelPreference {

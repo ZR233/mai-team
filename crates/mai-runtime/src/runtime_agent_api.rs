@@ -23,7 +23,7 @@ impl AgentRuntime {
             if durable_through(&snapshot, revision) {
                 return Ok(());
             }
-            if snapshot.lifecycle == pl_core::thread::ThreadLifecycle::Closed {
+            if snapshot.lifecycle == any_agent::thread::ThreadLifecycle::Closed {
                 return Err(durable_wait_closed(agent_id, revision));
             }
         }
@@ -114,7 +114,7 @@ impl AgentRuntime {
         }
         let resident = self.ensure_thread(agent_id).await?;
         let state = resident.handle.snapshot();
-        if state.lifecycle != pl_core::thread::ThreadLifecycle::Open {
+        if state.lifecycle != any_agent::thread::ThreadLifecycle::Open {
             return Err(RuntimeError::ThreadNotFound(summary.id.to_string()));
         }
         let mut input = product_message_input(message.clone(), skill_mentions.clone())?;
@@ -132,9 +132,11 @@ impl AgentRuntime {
                     .await
                     .map_err(RuntimeError::Model)?;
                 if let Some(instruction) = loaded.instruction {
-                    input.context.push(pl_core::context::ContextContent::Text {
-                        text: instruction.into(),
-                    });
+                    input
+                        .context
+                        .push(any_agent::context::ContextContent::Text {
+                            text: instruction.into(),
+                        });
                 }
             }
             None if !skill_mentions.is_empty() => {
@@ -144,10 +146,12 @@ impl AgentRuntime {
             }
             None => {}
         }
-        let accepted = resident
-            .handle
-            .submit_input_and_continue(input, resident.input_driver)
-            .await?;
+        let agent_admission = self.references.admissions.agent(agent_id);
+        let driver = agent_admission
+            .pending_revision()
+            .is_none()
+            .then_some(resident.input_driver);
+        let accepted = resident.handle.submit_input(input, driver).await?;
         // 受理回执的身份就是 canonical InputRecord 的身份：Turn 只在后续执行时创建，
         // 因此这里返回输入身份而不是当时的空 turn id。
         Ok(accepted.input.id)
@@ -372,7 +376,7 @@ impl AgentRuntime {
         self.ensure_thread(parent_agent_id).await?;
         let parent = self.agent(parent_agent_id).await?;
         let parent_summary = parent.summary.read().await.clone();
-        let role_id = pl_model::config::AgentRoleId::new(agent_role_label(role))?;
+        let role_id = any_agent::model::AgentRoleId::new(agent_role_label(role))?;
         let profile = self
             .mai_config
             .read()
@@ -450,7 +454,7 @@ impl AgentRuntime {
         &self,
         agent_id: AgentId,
         cancellation: Option<&CancellationToken>,
-    ) -> Result<pl_core::thread::ThreadSnapshot> {
+    ) -> Result<any_agent::thread::ThreadSnapshot> {
         let resident = self.ensure_thread(agent_id).await?;
         let mut snapshots = resident.handle.subscribe();
         loop {
@@ -481,12 +485,12 @@ impl AgentRuntime {
 
     /// 把一个驻留 Thread 的 canonical 状态投影成产品摘要与权威首帧。
     ///
-    /// typed 累计用量来自 core 的 [`pl_core::thread::UsageSummary`]，产品摘要里不保留任何
+    /// typed 累计用量来自 core 的 [`any_agent::thread::UsageSummary`]，产品摘要里不保留任何
     /// 从旧 `thread_runtime` 或 SQLite 原始表反推的用量。
     async fn project_agent_thread(
         &self,
         agent: &crate::state::AgentRecord,
-        state: &pl_core::thread::ThreadSnapshot,
+        state: &any_agent::thread::ThreadSnapshot,
     ) -> Result<(AgentSummary, ThreadSnapshot)> {
         let mut summary = agent.summary.read().await.clone();
         summary.usage = canonical_usage(&state.usage_summary, summary.updated_at.timestamp());
@@ -516,7 +520,7 @@ impl ThreadWaitOutcome {
     }
 }
 
-/// 产品消息在 [`pl_core::thread::input::ThreadInput`] 中的 payload 格式。
+/// 产品消息在 [`any_agent::thread::input::ThreadInput`] 中的 payload 格式。
 ///
 /// `context` 承载模型可见的用户文本，payload 只承载产品路由事实（技能提及）。消费这条
 /// payload 的 turn 准备路径由 Thread 装配所有权负责读取；它必须按格式与版本解码，不得
@@ -531,29 +535,30 @@ struct ProductMessagePayload<'a> {
     skill_mentions: &'a [String],
 }
 
-/// 由一条产品消息构造 canonical [`pl_core::thread::input::ThreadInput`]。
+/// 由一条产品消息构造 canonical [`any_agent::thread::input::ThreadInput`]。
 ///
 /// 输入身份由产品生成，正文同时进入模型可见 context；技能提及只进入 payload，不改变模型
 /// 可见文本。
 fn product_message_input(
     message: String,
     skill_mentions: Vec<String>,
-) -> Result<pl_core::thread::input::ThreadInput> {
+) -> Result<any_agent::thread::input::ThreadInput> {
     let content = serde_json::to_string(&ProductMessagePayload {
         text: &message,
         skill_mentions: &skill_mentions,
     })
     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    let payload = pl_core::context::OpaquePayload::new(
+    let payload = any_agent::context::OpaquePayload::new(
         PRODUCT_MESSAGE_FORMAT,
         PRODUCT_MESSAGE_VERSION,
         content,
     )
     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    Ok(pl_core::thread::input::ThreadInput {
+    Ok(any_agent::thread::input::ThreadInput {
+        purpose: any_agent::thread::input::InputPurpose::Message,
         id: Uuid::new_v4().to_string(),
         payload,
-        context: vec![pl_core::context::ContextContent::Text {
+        context: vec![any_agent::context::ContextContent::Text {
             text: message.into(),
         }],
     })
@@ -564,30 +569,30 @@ fn product_message_input(
 /// 会话级位置取产品容器工作区；child 的冻结工作区收据优先于根 Agent 的项目默认路径。
 pub(crate) fn project_thread_snapshot(
     summary: &AgentSummary,
-    state: &pl_core::thread::ThreadSnapshot,
+    state: &any_agent::thread::ThreadSnapshot,
     active_mcp_servers: &[String],
 ) -> Result<ThreadSnapshot> {
     let mode = product_thread_mode(summary);
     let (workspace_mode, workspace_path) = match summary.workspace.as_ref() {
         Some(assignment) => {
             let mode = match assignment.mode {
-                pl_protocol::AgentWorkspaceMode::Worktree
-                | pl_protocol::AgentWorkspaceMode::Review => {
-                    pl_protocol::ThreadWorkspaceMode::Worktree
+                mai_protocol::AgentWorkspaceMode::Worktree
+                | mai_protocol::AgentWorkspaceMode::Review => {
+                    mai_protocol::ThreadWorkspaceMode::Worktree
                 }
-                pl_protocol::AgentWorkspaceMode::Unrestricted
-                | pl_protocol::AgentWorkspaceMode::Directory => {
-                    pl_protocol::ThreadWorkspaceMode::Local
+                mai_protocol::AgentWorkspaceMode::Unrestricted
+                | mai_protocol::AgentWorkspaceMode::Directory => {
+                    mai_protocol::ThreadWorkspaceMode::Local
                 }
             };
             (mode, assignment.root.clone())
         }
         None if summary.project_id.is_some() => (
-            pl_protocol::ThreadWorkspaceMode::Local,
+            mai_protocol::ThreadWorkspaceMode::Local,
             crate::projects::workspace::AGENT_WORKSPACE_REPO_PATH.to_string(),
         ),
         None => (
-            pl_protocol::ThreadWorkspaceMode::Local,
+            mai_protocol::ThreadWorkspaceMode::Local,
             "/workspace".to_string(),
         ),
     };
@@ -615,7 +620,10 @@ fn product_thread_mode(summary: &AgentSummary) -> ThreadModeId {
 }
 
 /// 把 core 的 typed 累计用量投影成产品用量快照。
-fn canonical_usage(usage: &pl_core::thread::UsageSummary, updated_at: i64) -> RuntimeUsageSnapshot {
+fn canonical_usage(
+    usage: &any_agent::thread::UsageSummary,
+    updated_at: i64,
+) -> RuntimeUsageSnapshot {
     RuntimeUsageSnapshot {
         has_incomplete_usage: usage.has_incomplete_usage,
         model: usage.model.clone(),
@@ -640,11 +648,11 @@ fn canonical_usage(usage: &pl_core::thread::UsageSummary, updated_at: i64) -> Ru
 }
 
 fn runtime_cost_amounts(
-    costs: &[pl_core::thread::UsageCost],
-) -> Vec<pl_protocol::RuntimeCostAmount> {
+    costs: &[any_agent::thread::UsageCost],
+) -> Vec<mai_protocol::RuntimeCostAmount> {
     costs
         .iter()
-        .map(|cost| pl_protocol::RuntimeCostAmount {
+        .map(|cost| mai_protocol::RuntimeCostAmount {
             currency: cost.currency.clone(),
             amount: cost.amount,
         })
@@ -665,7 +673,7 @@ impl AgentRuntime {
 }
 
 /// 提交水位已覆盖 `revision`，且挂载存储时 durable 水位也已追上。
-fn durable_through(snapshot: &pl_core::thread::ThreadSnapshot, revision: u64) -> bool {
+fn durable_through(snapshot: &any_agent::thread::ThreadSnapshot, revision: u64) -> bool {
     snapshot.commit_sequence >= revision
         && (!snapshot.persistence.attached || snapshot.persistence.durable_sequence >= revision)
 }

@@ -3,7 +3,7 @@
 //! 命令编排属于 mai 的 sidecar 传输层：本模块只复用 pl-tool 公开的 askpass 脚本文本,
 //! 不重建 pl-tool 已经提供的 Git 能力,也不保留旧 pl-core 接口的兼容层。
 
-use pl_tool::git::git_askpass_script;
+use pl_tool_git::git_askpass_script;
 
 /// 生成在 sidecar shell 内安装 git askpass 凭据的脚本前置片段。
 ///

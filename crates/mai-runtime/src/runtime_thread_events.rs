@@ -1,11 +1,11 @@
 //! 产品 Thread 快照、订阅帧与 Turn 历史的运行时门面。
 //!
 //! 事实来源只有 PL core 的 typed API：
-//! - 权威状态来自 [`pl_core::thread::ThreadHandle::snapshot`] 与
-//!   [`pl_core::thread::ThreadSubscription`]；
+//! - 权威状态来自 [`any_agent::AgentHost::snapshot`] 与
+//!   [`any_agent::thread::ThreadSubscription`]；
 //! - 已提交历史来自 [`crate::session_history::SessionHistory`] 的 Thread effect 查询。
 //!
-//! 本模块不读取任何会话 SQLite 表或存储键，也不再从旧的 `pl_core::AgentSnapshot` 或
+//! 本模块不读取任何会话 SQLite 表或存储键，也不再从旧的 `any_agent::AgentSnapshot` 或
 //! `mai-store` 的 Turn 列表反推 Thread 状态。投影全部经由 [`crate::thread_projection`]；
 //! 无法由 typed 事实确定的内容显式报错，绝不填占位值。
 //!
@@ -19,15 +19,15 @@
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
+use any_agent::persistence::ThreadEffectQuery;
+use any_agent::thread::{
+    ThreadEffectBatch, ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot,
+    ThreadSubscription as CoreThreadSubscription,
+};
 use mai_protocol::{
     AgentId, AgentResourceState, AgentSummary, ThreadContextDisposition, ThreadNotification,
     ThreadNotificationEnvelope, ThreadSnapshot, ThreadSubscriptionUpdate, ThreadTurnHistory,
     ThreadTurnPage, Turn,
-};
-use pl_core::persistence::ThreadEffectQuery;
-use pl_core::thread::{
-    ThreadEffectBatch, ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot,
-    ThreadSubscription as CoreThreadSubscription,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -252,7 +252,8 @@ impl AgentRuntime {
                 .await?;
             let started = page.effects.iter().any(|effect| {
                 effect.turn.as_ref().is_some_and(|record| {
-                    record.turn_id == turn.id && record.state == pl_core::thread::TurnState::Running
+                    record.turn_id == turn.id
+                        && record.state == any_agent::thread::TurnState::Running
                 })
             });
             effects.extend(page.effects);
@@ -590,12 +591,12 @@ fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
 
 #[cfg(test)]
 mod tests {
+    use any_agent::thread::ThreadSnapshot as CoreThreadSnapshot;
     use chrono::Utc;
     use mai_protocol::{
         AgentResourceSnapshot, AgentSummary, RuntimeUsageSnapshot, ThreadNotification,
         ThreadNotificationEnvelope, Turn,
     };
-    use pl_core::thread::ThreadSnapshot as CoreThreadSnapshot;
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
 

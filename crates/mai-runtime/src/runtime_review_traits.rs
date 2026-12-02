@@ -921,14 +921,14 @@ fn redact_url_userinfo(word: &str) -> String {
 /// 默认十分钟以上的停顿都算无进展；当 canonical Thread 里仍有正在运行的 exec 任务时，按该任务
 /// 声明的 `timeoutSeconds` 加固定宽限延长，避免把正常的长工具执行误判为卡死。所有事实都来自
 /// typed core 快照，不从旧 AgentSnapshot 或工具文本反推。
-fn reviewer_inactivity_timeout(state: &pl_core::thread::ThreadSnapshot) -> std::time::Duration {
+fn reviewer_inactivity_timeout(state: &any_agent::thread::ThreadSnapshot) -> std::time::Duration {
     const RUNNING_INACTIVITY_SECS: u64 = 10 * 60;
     const TOOL_TIMEOUT_GRACE_SECS: u64 = 60;
     let mut timeout = std::time::Duration::from_secs(RUNNING_INACTIVITY_SECS);
     let declared_timeout = state
         .tasks
         .values()
-        .filter(|task| task.status == pl_core::thread::task::TaskStatus::Running)
+        .filter(|task| task.status == any_agent::thread::task::TaskStatus::Running)
         .filter(|task| task.tool_id == pl_tool::exec::TOOL_EXEC)
         .find_map(|task| running_tool_timeout_seconds(state, &task.call_id));
     if let Some(declared_timeout) = declared_timeout {
@@ -941,7 +941,7 @@ fn reviewer_inactivity_timeout(state: &pl_core::thread::ThreadSnapshot) -> std::
 
 /// 在仍驻留的 attempt 输出里找到指定 call 的声明超时秒数。
 fn running_tool_timeout_seconds(
-    _state: &pl_core::thread::ThreadSnapshot,
+    _state: &any_agent::thread::ThreadSnapshot,
     _call_id: &str,
 ) -> Option<u64> {
     // pl-core 的驻留快照不再保留已提交模型输出；工具超时参数由执行任务的产品配置负责。

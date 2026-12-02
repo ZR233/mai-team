@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::shell_quote_word;
 use mai_docker::ExecCaptureOptions;
 use mai_protocol::{AgentId, ToolOutputArtifactInfo, now};
 use mai_references::AgentEnvironmentLease;
@@ -8,7 +9,6 @@ use pl_tool::container::{
     ContainerBackend, ContainerCopyFromRequest, ContainerCopyToRequest, ContainerExecOutput,
     ContainerExecRequest,
 };
-use pl_tool::shell::shell_quote_word;
 use uuid::Uuid;
 
 use crate::{AgentRuntime, Result, RuntimeError};

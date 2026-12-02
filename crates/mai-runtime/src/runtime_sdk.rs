@@ -1,0 +1,207 @@
+//! Mai 产品资源与 SDK Agent 的启动接线。
+
+use std::{num::NonZeroU64, sync::atomic::Ordering};
+
+use any_agent::{
+    Agent, AgentBuildError, CompactionOptions, ModelStepLimit, ModelTarget,
+    context::ResourceAccess, model::ResolvedModelRoute, thread::input::InputDriverOptions,
+};
+
+use super::*;
+use crate::agent_registry::{AgentLaunchFailure, ResidentAgent};
+use crate::thread_host::{ProductRoute, ThreadToolRequest};
+
+impl AgentRuntime {
+    /// 按业务身份惰性装配。任务工作区交接由 Mai 的任务阶段负责。
+    pub(crate) async fn ensure_thread(&self, id: AgentId) -> Result<ResidentAgent> {
+        if let Some(resident) = self.resident_thread(id) {
+            return Ok(resident);
+        }
+        let product = self.agent(id).await?;
+        if product.registration_pending.load(Ordering::Acquire) {
+            return Err(RuntimeError::ThreadNotFound(id.to_string()));
+        }
+        let runtime = self
+            .self_ref
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| RuntimeError::InvalidInput("Agent 运行时所有者已释放".into()))?;
+        runtime.assemble_agent(id).await
+    }
+
+    pub(crate) async fn register_prepared_thread(
+        self: &Arc<Self>,
+        resource: &mut runtime_agent_creation::PreparedAgentResource,
+    ) -> Result<ResidentAgent> {
+        resource.include_canonical_runtime();
+        self.assemble_agent(resource.id()).await
+    }
+
+    pub(crate) fn resident_thread(&self, id: AgentId) -> Option<ResidentAgent> {
+        self.agent_registry.lookup(id)
+    }
+
+    pub(crate) async fn close_thread(&self, id: AgentId) -> Result<()> {
+        self.agent_registry.close(id).await?;
+        self.session_history.close_idle(id).await?;
+        Ok(())
+    }
+
+    async fn assemble_agent(self: &Arc<Self>, id: AgentId) -> Result<ResidentAgent> {
+        let runtime = Arc::clone(self);
+        self.agent_registry
+            .get_or_start(id, async move { runtime.launch_sdk_agent(id).await })
+            .await
+    }
+
+    async fn launch_sdk_agent(
+        self: &Arc<Self>,
+        id: AgentId,
+    ) -> std::result::Result<ResidentAgent, AgentLaunchFailure> {
+        let product = self.agent(id).await?;
+        let summary = product.summary.read().await.clone();
+        let storage = self
+            .session_history
+            .open(id)
+            .await
+            .map_err(RuntimeError::from)?;
+        let saved = storage.load_state().await.map_err(RuntimeError::from)?;
+        let restoring = saved.is_some();
+        let config = self.mai_config.read().await.clone();
+        let route = match thread_host::resolve_agent_route(&config.models, &summary) {
+            ProductRoute::Available(route) => Some(*route),
+            ProductRoute::Unavailable { reason, .. } if !restoring => {
+                return Err(RuntimeError::InvalidInput(reason).into());
+            }
+            ProductRoute::Unavailable { reason, .. } => {
+                tracing::warn!(%id, %reason, "会话以暂停状态恢复，等待可用模型");
+                None
+            }
+        };
+        let input_driver = InputDriverOptions {
+            max_model_steps: ModelStepLimit::Unlimited,
+        };
+        let model_ready = route.is_some();
+        // 容器的首次准备可以调用产品生命周期入口。工具装配和注册发生在准备完成以后。
+        if model_ready {
+            self.environment_lease(id).await?;
+        }
+        let admission = self.references.admissions.agent(id);
+        let _lifecycle = admission.lifecycle.lock().await;
+        let agent = if let Some(route) = route {
+            let lease = self
+                .references
+                .leases
+                .acquire(id)
+                .await
+                .map_err(RuntimeError::from)?;
+            let tools = thread_host::assemble_thread_tools(ThreadToolRequest {
+                runtime: Arc::clone(self),
+                agent: Arc::clone(&product),
+                thread_id: id.to_string(),
+            })
+            .await?;
+            let mut builder =
+                Agent::builder(ModelTarget::from_route(route.clone())).id(id.to_string());
+            if let Some(policy) = compaction(&route) {
+                builder = builder.compaction(policy);
+            }
+            for tool in tools.hosted_tools {
+                builder = builder.hosted_tool(tool);
+            }
+            for registration in tools.registrations {
+                builder = builder.register_tool(registration);
+            }
+            if let Some(manifest) =
+                mai_references::render_model_manifest(&lease.shared_references())
+            {
+                builder = builder.runtime_fact("mai.references", manifest);
+            }
+            match saved {
+                Some(state) => builder.restore(state).await,
+                None => {
+                    thread_host::with_initial_instructions(
+                        builder,
+                        &summary,
+                        product.system_prompt.as_deref(),
+                        &config.instructions,
+                    )
+                    .build()
+                    .await
+                }
+            }
+            .map_err(|error| failed_sdk_build(error, input_driver))?
+        } else {
+            let state = saved.ok_or_else(|| RuntimeError::ThreadNotFound(id.to_string()))?;
+            Agent::restore_without_model(state)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
+        };
+        let resident = ResidentAgent {
+            handle: agent.host().clone(),
+            input_driver,
+        };
+        let setup = async {
+            resident
+                .handle
+                .set_resources(ResourceAccess::new(
+                    thread_resources::MaiResourceStore::new(
+                        thread_resources::thread_resources_root(&self.artifact_files_root),
+                    ),
+                ))
+                .await
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            storage.attach(&resident.handle).await?;
+            if restoring && model_ready && admission.pending_revision().is_none() {
+                resident
+                    .handle
+                    .drive_pending(input_driver)
+                    .await
+                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            }
+            Ok::<(), RuntimeError>(())
+        }
+        .await;
+        if let Err(error) = setup {
+            let cleanup = match resident.handle.close().await {
+                Ok(()) => None,
+                Err(cleanup_error) => {
+                    tracing::error!(%id, error = %cleanup_error, "装配失败后的 Agent 等待关闭重试");
+                    Some(resident)
+                }
+            };
+            return Err(AgentLaunchFailure { error, cleanup });
+        }
+        Ok(resident)
+    }
+}
+
+pub(crate) fn compaction(route: &ResolvedModelRoute) -> Option<CompactionOptions> {
+    route
+        .context
+        .auto_compact_limit
+        .and_then(NonZeroU64::new)
+        .map(|threshold| {
+            CompactionOptions::new(
+                threshold,
+                "保留当前目标、已核验的工作区事实、工具回执及待解决事项。",
+            )
+        })
+}
+
+fn failed_sdk_build(
+    error: AgentBuildError,
+    input_driver: InputDriverOptions,
+) -> AgentLaunchFailure {
+    let description = error.to_string();
+    let cleanup = match error {
+        AgentBuildError::Cleanup { agent, .. } => Some(ResidentAgent {
+            handle: agent.host().clone(),
+            input_driver,
+        }),
+        _ => None,
+    };
+    AgentLaunchFailure {
+        error: RuntimeError::InvalidInput(description),
+        cleanup,
+    }
+}

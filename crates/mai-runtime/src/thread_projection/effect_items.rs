@@ -2,12 +2,12 @@
 //!
 //! 这些函数只做类型转换，不读存储、不持有状态；归并逻辑见 [`super::history`]。
 
-use pl_core::context::{ContextContent, OpaquePayload};
-use pl_core::thread::{
+use any_agent::context::{ContextContent, OpaquePayload};
+use any_agent::thread::{
     ToolDelivery, ToolOutcome,
     task::{TaskRecord, TaskStatus},
 };
-use pl_protocol::{
+use mai_protocol::{
     CancelledThreadTool, FailedThreadTool, InterruptedThreadTool, RunningThreadTool,
     SucceededThreadTool, ThreadContentLifecycle, ThreadItemState, ThreadRawPayload,
     ThreadTextChannel, ThreadTextItem, ThreadToolFailure, ThreadToolFailureKind, ThreadToolOutput,

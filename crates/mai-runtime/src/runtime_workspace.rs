@@ -1,7 +1,7 @@
 use super::*;
 
-use pl_tool::git::GIT_TOKEN_ENV;
-use pl_tool::shell::shell_quote_word;
+use crate::shell_quote_word;
+use pl_tool_git::GIT_TOKEN_ENV;
 
 use crate::projects::workspace::{git_shell_credential_prelude, git_shell_retry_function};
 

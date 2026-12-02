@@ -50,18 +50,6 @@ impl AgentRuntime {
         self.finish_agent_registration(resource, registered).await
     }
 
-    /// 注册一个已经准备好产品资源的协作 child。
-    ///
-    /// child 的 Profile 指令由自身装配，初始任务通过 PL inbox 投递。注册失败时整棵创建
-    /// 被回滚，不会留下半成品 child。
-    pub(super) async fn register_prepared_child_agent(
-        self: &Arc<Self>,
-        mut resource: runtime_agent_creation::PreparedAgentResource,
-    ) -> Result<AgentSummary> {
-        let registered = self.register_prepared_child_thread(&mut resource).await;
-        self.finish_agent_registration(resource, registered).await
-    }
-
     /// 统一收尾：注册成功后提交创建租约并公布事件，失败则回滚全部产品资源。
     ///
     /// `commit` 之前还有一道非阻塞的父退役检查：注册可能跨越"删除采样确认 → 提交"的窗口，
@@ -71,7 +59,7 @@ impl AgentRuntime {
     async fn finish_agent_registration(
         self: &Arc<Self>,
         resource: runtime_agent_creation::PreparedAgentResource,
-        registered: Result<thread_kernel::ResidentThread>,
+        registered: Result<agent_registry::ResidentAgent>,
     ) -> Result<AgentSummary> {
         match registered {
             Ok(_) => {

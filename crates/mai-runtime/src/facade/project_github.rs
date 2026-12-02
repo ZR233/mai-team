@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::shell_quote_word;
 use chrono::{DateTime, Utc};
 use mai_docker::{SidecarParams, project_agent_workspace_volume};
 use mai_protocol::{
@@ -7,7 +8,6 @@ use mai_protocol::{
     ProjectReviewFailureCategory, ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt,
     ProjectSummary, now,
 };
-use pl_tool::shell::shell_quote_word;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -526,7 +526,7 @@ fn review_submission_intent(
         job_id,
         head_sha: head_sha.to_string(),
         event,
-        body_hash: pl_core::context::content_hash(review_body.as_bytes()),
+        body_hash: any_agent::context::content_hash(review_body.as_bytes()),
         comment_count,
         created_at: now(),
     })
