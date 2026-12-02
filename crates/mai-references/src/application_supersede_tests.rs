@@ -9,19 +9,26 @@ use uuid::Uuid;
 
 struct Host;
 impl ReferenceEnvironmentHost for Host {
+    type Prepared = ();
+
     async fn quiesce(&self, _: AgentId, _: ReferenceApplyPolicy) -> Result<()> {
         Ok(())
     }
-    async fn rebind(
+    async fn prepare(
         &self,
-        _: PersistedReferenceBinding,
-        _: mai_docker::ContainerHandle,
+        _: Arc<AgentEnvironmentLease>,
+        _: ContainerHandle,
+        _: ReferenceEnvironmentUpdate,
     ) -> Result<()> {
         Ok(())
     }
-    async fn activate(&self, _: PersistedReferenceBinding) -> Result<()> {
+    async fn install(&self, _: &PersistedReferenceBinding, _: &mut Self::Prepared) -> Result<()> {
         Ok(())
     }
+    async fn activate(&self, _: &PersistedReferenceBinding, _: &mut Self::Prepared) -> Result<()> {
+        Ok(())
+    }
+    async fn discard(&self, _: Self::Prepared) {}
 }
 
 enum Publication {

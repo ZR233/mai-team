@@ -14,7 +14,10 @@ use std::sync::Arc;
 use chrono::Utc;
 use mai_docker::{AgentMcpSidecarPlan, ContainerHandle, ContainerMountType, DockerClient};
 use mai_protocol::{AgentId, ReferenceApplyPolicy, ReferenceErrorCode};
-use mai_references::{ReferenceEnvironmentHost, ReferenceError, reference_mounts};
+use mai_references::{
+    AgentEnvironmentLease, ReferenceEnvironmentHost, ReferenceEnvironmentUpdate, ReferenceError,
+    reference_mounts,
+};
 use mai_store::PersistedReferenceBinding;
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -106,6 +109,8 @@ impl ProbeHost {
 }
 
 impl ReferenceEnvironmentHost for ProbeHost {
+    type Prepared = Option<String>;
+
     async fn quiesce(
         &self,
         agent_id: AgentId,
@@ -157,17 +162,21 @@ impl ReferenceEnvironmentHost for ProbeHost {
         Ok(())
     }
 
-    async fn rebind(
+    async fn prepare(
         &self,
-        binding: PersistedReferenceBinding,
+        lease: std::sync::Arc<AgentEnvironmentLease>,
         container: ContainerHandle,
-    ) -> mai_references::Result<()> {
-        let agent = binding.agent_id.to_string();
+        update: ReferenceEnvironmentUpdate,
+    ) -> mai_references::Result<Self::Prepared> {
+        if update == ReferenceEnvironmentUpdate::Metadata {
+            return Ok(None);
+        }
+        let agent = lease.agent_id().to_string();
         let before = self.sidecars_of(&agent).await?;
-        let mounts = reference_mounts(&binding.snapshot)?;
+        let mounts = reference_mounts(lease.references())?;
         let plan = AgentMcpSidecarPlan::new(
             agent.clone(),
-            binding.generation,
+            lease.generation(),
             container.id.clone(),
             self.sidecar_image.clone(),
             mounts,
@@ -241,14 +250,37 @@ impl ReferenceEnvironmentHost for ProbeHost {
             &agent,
             format!(
                 "generation={} 候选容器={} sidecar={}（旧 sidecar {:?} 已退出）",
-                binding.generation, container.id, sidecar.id, stale
+                lease.generation(),
+                container.id,
+                sidecar.id,
+                stale
             ),
         )
         .await;
+        Ok(Some(sidecar.id))
+    }
+
+    async fn install(
+        &self,
+        _: &PersistedReferenceBinding,
+        _: &mut Self::Prepared,
+    ) -> mai_references::Result<()> {
         Ok(())
     }
 
-    async fn activate(&self, binding: PersistedReferenceBinding) -> mai_references::Result<()> {
+    async fn discard(&self, prepared: Self::Prepared) {
+        if let Some(id) = prepared
+            && let Err(error) = self.docker.delete_container(&id).await
+        {
+            tracing::warn!(%id, %error, "未发布的测试 sidecar 清理失败");
+        }
+    }
+
+    async fn activate(
+        &self,
+        binding: &PersistedReferenceBinding,
+        _: &mut Self::Prepared,
+    ) -> mai_references::Result<()> {
         let agent = binding.agent_id.to_string();
         if let Ok(bytes) = std::fs::read(&self.fault_control) {
             let control: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();

@@ -1,7 +1,10 @@
 //! 可重放的应用状态机；每个副作用之前先落阶段收据，发布前再次检查目标修订。
 
+mod publication;
+
 use crate::{
-    AgentEnvironmentLease, ReferenceApplications, ReferenceEnvironmentHost, ReferenceError, Result,
+    AgentEnvironmentLease, ReferenceApplications, ReferenceEnvironmentHost,
+    ReferenceEnvironmentUpdate, ReferenceError, Result,
 };
 use crate::{
     catalog::storage_error,
@@ -16,51 +19,41 @@ use mai_store::{PersistedReferenceBinding, PersistedReferenceOperation};
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 
+pub(crate) fn worker_error(error: tokio::task::JoinError) -> ReferenceError {
+    ReferenceError::new(
+        ReferenceErrorCode::EnvironmentApplyFailed,
+        "参考应用任务结束异常",
+    )
+    .with_cause(error)
+}
+
 impl ReferenceApplications {
     /// 同一 Agent 的恢复、新建、换代、删除共用生命周期锁；并发应用最多两个。
-    pub async fn run_operation(
+    pub async fn run_operation<H: ReferenceEnvironmentHost>(
         &self,
-        host: &impl ReferenceEnvironmentHost,
+        host: &H,
         mut receipt: PersistedReferenceOperation,
     ) -> Result<()> {
         let operation = &receipt.operation;
         let admission = self.admissions.agent(operation.agent_id);
         let _lifecycle = admission.lifecycle.lock().await;
-        admission.block(operation.target_revision);
+        if admission.is_retired() {
+            return Ok(());
+        }
+        admission.block_online(operation.target_revision).await?;
+        let mut prepared = None;
+        let result = self.apply_inner(host, &mut receipt, &mut prepared).await;
+        let had_candidate = prepared.is_some();
+        if let Some(candidate) = prepared {
+            host.discard(candidate).await;
+        }
         let shutdown = self.shutdown_token();
-        let result = tokio::select! {
-            result = self.apply_inner(host, &mut receipt) => result,
-            _ = shutdown.cancelled() => Err(ReferenceError::new(ReferenceErrorCode::EnvironmentBusy, "服务关闭，应用收据保留至下次启动恢复")),
-        };
+        if shutdown.is_cancelled() && receipt.operation.phase == ReferenceApplyPhase::WaitingIdle {
+            return result;
+        }
         if let Err(error) = &result {
-            match timeout(
-                Duration::from_secs(60),
-                host.quiesce(
-                    receipt.operation.agent_id,
-                    ReferenceApplyPolicy::StopAndApply,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(close)) => {
-                    tracing::error!(%close, "应用失败后关闭候选资源失败，保持准入关闭")
-                }
-                Err(close) => tracing::error!(%close, "应用失败后关闭候选资源超时，保持准入关闭"),
-            }
-            if let Err(cleanup) = self.leases.remove(receipt.operation.agent_id).await {
-                tracing::error!(%cleanup, "旧 generation 清理未完成，保持阻塞");
-            }
-            for id in [
-                &receipt.operation.candidate_container_id,
-                &receipt.operation.old_container_id,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Err(stop) = self.docker.stop_container(id).await {
-                    tracing::error!(container_id = %id, %stop, "应用失败后停止容器失败，保持准入关闭");
-                }
+            if had_candidate || receipt.operation.phase != ReferenceApplyPhase::WaitingIdle {
+                self.close_failed_application(host, &receipt).await;
             }
             if shutdown.is_cancelled() {
                 return result;
@@ -77,14 +70,14 @@ impl ReferenceApplications {
         result
     }
 
-    async fn apply_inner(
+    async fn apply_inner<H: ReferenceEnvironmentHost>(
         &self,
-        host: &impl ReferenceEnvironmentHost,
+        host: &H,
         receipt: &mut PersistedReferenceOperation,
+        prepared: &mut Option<H::Prepared>,
     ) -> Result<()> {
         let agent_id = receipt.operation.agent_id;
         let operation_id = receipt.operation.id;
-        let admission = self.admissions.agent(agent_id);
         let current = self
             .store
             .project_reference_configuration(receipt.operation.project_id)
@@ -141,99 +134,61 @@ impl ReferenceApplications {
                     .leases
                     .acquire_generation(agent_id, binding.generation)
                     .await
-                    .is_ok();
-                if !resident_lease {
-                    let _capacity = self.concurrency.acquire().await.map_err(|error| {
-                        ReferenceError::new(
-                            ReferenceErrorCode::EnvironmentApplyFailed,
-                            "应用调度已关闭",
-                        )
-                        .with_cause(error)
-                    })?;
-                    timeout(
-                        Duration::from_secs(60),
-                        host.quiesce(agent_id, receipt.operation.policy),
+                    .ok();
+                if !self
+                    .wait_for_application_boundary(receipt, ReferenceEnvironmentUpdate::Metadata)
+                    .await?
+                {
+                    return Ok(());
+                }
+                let _capacity = self.concurrency.acquire().await.map_err(|error| {
+                    ReferenceError::new(
+                        ReferenceErrorCode::EnvironmentApplyFailed,
+                        "应用调度已关闭",
                     )
-                    .await
-                    .map_err(|error| {
-                        ReferenceError::new(
-                            ReferenceErrorCode::EnvironmentBusy,
-                            "恢复相同环境时关闭线程超时",
-                        )
-                        .with_cause(error)
-                    })??;
-                    let container = self
-                        .docker
-                        .prepare_verified_container(&verified)
-                        .await
-                        .map_err(docker_error)?;
-                    self.leases
-                        .publish(AgentEnvironmentLease::new(
+                    .with_cause(error)
+                })?;
+                let (lease, update) = if let Some(lease) = resident_lease {
+                    (
+                        lease.with_references(Arc::clone(&snapshot)),
+                        ReferenceEnvironmentUpdate::Metadata,
+                    )
+                } else {
+                    (
+                        AgentEnvironmentLease::new(
                             agent_id,
                             &binding.container_id,
                             binding.generation,
                             Arc::clone(&snapshot),
-                        ))
-                        .await?;
-                    host.rebind(binding.clone(), container).await?;
-                }
+                        ),
+                        ReferenceEnvironmentUpdate::Replacement,
+                    )
+                };
+                let lease = Arc::new(lease);
+                let container = self
+                    .docker
+                    .prepare_verified_container(&verified)
+                    .await
+                    .map_err(docker_error)?;
                 binding.applied_revision = current.revision;
                 binding.snapshot = (*snapshot).clone();
                 binding.updated_at = Utc::now();
-                self.store
-                    .publish_reference_binding(binding.clone())
-                    .await
-                    .map_err(storage_error)?;
-                self.leases
-                    .publish(AgentEnvironmentLease::new(
-                        agent_id,
-                        &binding.container_id,
-                        binding.generation,
-                        Arc::clone(&snapshot),
-                    ))
-                    .await?;
-                if !resident_lease {
-                    host.activate(binding.clone()).await?;
+                *prepared = Some(host.prepare(Arc::clone(&lease), container, update).await?);
+                if self
+                    .publish_environment(host, receipt, prepared, &binding, lease)
+                    .await?
+                {
+                    self.finish_application(receipt, &binding).await?;
                 }
-                self.retire_previous_operations(receipt, &binding.container_id)
-                    .await?;
-                self.phase(receipt, ReferenceApplyPhase::Succeeded).await?;
-                admission.published(current.revision);
                 return Ok(());
             }
             // 配置指纹相同并不代表实际环境匹配。漂移仍走完整换代，不能永久卡在同修订。
         }
-        if receipt.operation.phase == ReferenceApplyPhase::WaitingIdle {
-            loop {
-                // StopAndApply 可由同一目标的后续请求升级；等待期间不持有应用并发额度。
-                if let Some(latest) = self
-                    .store
-                    .reference_operations()
-                    .await
-                    .map_err(storage_error)?
-                    .into_iter()
-                    .find(|item| item.operation.id == operation_id)
-                {
-                    receipt.operation.policy = latest.operation.policy;
-                }
-                if receipt.operation.policy == ReferenceApplyPolicy::StopAndApply
-                    || admission.gate.admitted_turns() == 0
-                {
-                    break;
-                }
-                if self
-                    .store
-                    .project_reference_configuration(receipt.operation.project_id)
-                    .await
-                    .map_err(storage_error)?
-                    .revision
-                    != receipt.operation.target_revision
-                {
-                    self.phase(receipt, ReferenceApplyPhase::Superseded).await?;
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        if !self
+            .wait_for_application_boundary(receipt, ReferenceEnvironmentUpdate::Replacement)
+            .await?
+        {
+            return Ok(());
         }
         let _capacity = self.concurrency.acquire().await.map_err(|error| {
             ReferenceError::new(ReferenceErrorCode::EnvironmentApplyFailed, "应用调度已关闭")
@@ -252,7 +207,7 @@ impl ReferenceApplications {
             )
             .with_cause(error)
         })??;
-        self.leases.remove(agent_id).await?;
+        self.leases.drain_current(agent_id).await?;
         let old_id = receipt.operation.old_container_id.clone().ok_or_else(|| {
             ReferenceError::new(
                 ReferenceErrorCode::EnvironmentRecoveryUnavailable,
@@ -362,37 +317,26 @@ impl ReferenceApplications {
             updated_at: Utc::now(),
         };
         self.phase(receipt, ReferenceApplyPhase::Rebinding).await?;
-        // 此租约仅供被 gate 阻挡的资源装配使用；发布 fence 失败会撤销并停止候选。
-        self.leases
-            .publish(AgentEnvironmentLease::new(
-                agent_id,
-                &container.id,
-                operation_id,
-                Arc::clone(&snapshot),
-            ))
-            .await?;
-        host.rebind(binding.clone(), container).await?;
-        self.phase(receipt, ReferenceApplyPhase::Publishing).await?;
-        let project_lock = self.project_lock(snapshot.project_id);
-        let publication = project_lock.lock().await;
-        let current = self
-            .store
-            .project_reference_configuration(snapshot.project_id)
-            .await
-            .map_err(storage_error)?;
-        let verified_snapshot = self.catalog.snapshot(snapshot.project_id, &current).await?;
-        if verified_snapshot.configuration_revision != snapshot.configuration_revision
-            || verified_snapshot.fingerprint != snapshot.fingerprint
+        let lease = Arc::new(AgentEnvironmentLease::new(
+            agent_id,
+            &container.id,
+            operation_id,
+            snapshot,
+        ));
+        *prepared = Some(
+            host.prepare(
+                Arc::clone(&lease),
+                container,
+                ReferenceEnvironmentUpdate::Replacement,
+            )
+            .await?,
+        );
+        if !self
+            .publish_environment(host, receipt, prepared, &binding, lease)
+            .await?
         {
-            drop(publication);
-            return self.supersede(host, receipt).await;
+            return Ok(());
         }
-        self.store
-            .publish_reference_binding(binding.clone())
-            .await
-            .map_err(storage_error)?;
-        drop(publication);
-        host.activate(binding.clone()).await?;
         self.phase(receipt, ReferenceApplyPhase::CleanupPending)
             .await?;
         self.docker
@@ -403,11 +347,7 @@ impl ReferenceApplications {
             )
             .await
             .map_err(docker_error)?;
-        self.retire_previous_operations(receipt, &binding.container_id)
-            .await?;
-        self.phase(receipt, ReferenceApplyPhase::Succeeded).await?;
-        admission.published(snapshot.configuration_revision);
-        Ok(())
+        self.finish_application(receipt, &binding).await
     }
 
     async fn supersede(

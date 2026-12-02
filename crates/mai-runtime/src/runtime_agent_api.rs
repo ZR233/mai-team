@@ -136,12 +136,11 @@ impl AgentRuntime {
             }
             None => {}
         }
-        let agent_admission = self.references.admissions.agent(agent_id);
-        let driver = agent_admission
-            .pending_revision()
-            .is_none()
-            .then_some(resident.input_driver);
-        let accepted = resident.handle.submit_input(input, driver).await?;
+        // 消息依旧授权队列驱动。参考换代的 SDK hold 独立推迟执行，并在发布后唤醒原队列。
+        let accepted = resident
+            .handle
+            .submit_input(input, Some(resident.input_driver))
+            .await?;
         // 受理回执的身份就是 canonical InputRecord 的身份：Turn 只在后续执行时创建，
         // 因此这里返回输入身份而不是当时的空 turn id。
         Ok(accepted.input.id)

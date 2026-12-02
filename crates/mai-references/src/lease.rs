@@ -26,7 +26,7 @@ use crate::error::{ReferenceError, Result};
 pub use lifecycle::{GenerationLifecycle, TrackedTask};
 
 /// 某个 Agent 在一个 generation 上生效的环境租约。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AgentEnvironmentLease {
     agent_id: AgentId,
     container_id: String,
@@ -75,6 +75,13 @@ impl AgentEnvironmentLease {
     /// 参考快照的共享句柄。
     pub fn shared_references(&self) -> Arc<AppliedReferenceSnapshot> {
         Arc::clone(&self.references)
+    }
+
+    pub(crate) fn with_references(&self, references: Arc<AppliedReferenceSnapshot>) -> Self {
+        Self {
+            references,
+            ..self.clone()
+        }
     }
 
     /// 本 generation 的异步资源生命周期：登记后台任务、撤销与等待真实收敛都走它。
@@ -222,14 +229,17 @@ impl ReferenceLeaseRegistry {
     /// fail closed，不得据此提交或发布候选环境，重试也无法绕过。同一 generation 的发布遇到
     /// 已撤销的生命周期返回 `environment_superseded`，遇到不同的容器返回
     /// `environment_apply_failed`。
-    pub async fn publish(&self, mut lease: AgentEnvironmentLease) -> Result<LeasePublication> {
+    pub async fn publish(
+        &self,
+        lease: impl Into<Arc<AgentEnvironmentLease>>,
+    ) -> Result<LeasePublication> {
+        let mut lease = lease.into();
         let agent_id = lease.agent_id();
         let change = self.change_gate(agent_id).await;
         let _change = change.lock().await;
 
         let current = self.leases.read().await.get(&agent_id).map(Arc::clone);
         let Some(previous) = current else {
-            let lease = Arc::new(lease);
             self.leases
                 .write()
                 .await
@@ -260,8 +270,9 @@ impl ReferenceLeaseRegistry {
                     ),
                 ));
             }
-            lease.adopt_lifecycle(Arc::clone(previous.lifecycle()));
-            let lease = Arc::new(lease);
+            if !Arc::ptr_eq(lease.lifecycle(), previous.lifecycle()) {
+                Arc::make_mut(&mut lease).adopt_lifecycle(Arc::clone(previous.lifecycle()));
+            }
             self.leases
                 .write()
                 .await
@@ -275,7 +286,6 @@ impl ReferenceLeaseRegistry {
         // 因此等待期间 acquire 会拿到 typed superseded）。
         let superseded_generation = previous.generation();
         previous.revoke_and_drain().await?;
-        let lease = Arc::new(lease);
         self.leases
             .write()
             .await
@@ -321,6 +331,17 @@ impl ReferenceLeaseRegistry {
             ));
         }
         Ok(lease)
+    }
+
+    /// 换代前撤销并排空旧资源，但保留旧代次的登记直到通过发布 fence。
+    pub(crate) async fn drain_current(&self, agent_id: AgentId) -> Result<()> {
+        let change = self.change_gate(agent_id).await;
+        let _change = change.lock().await;
+        let current = self.leases.read().await.get(&agent_id).map(Arc::clone);
+        if let Some(current) = current {
+            current.revoke_and_drain().await?;
+        }
+        Ok(())
     }
 
     /// 撤销指定 generation 的租约，并等它登记的后台资源真实收敛；generation 不匹配时不动作。
@@ -456,6 +477,46 @@ mod tests {
             .expect_err("没有租约");
         assert_eq!(ReferenceErrorCode::EnvironmentNotReady, error.code());
         assert_eq!(409, error.http_status());
+    }
+
+    #[tokio::test]
+    async fn prepublication_drain_keeps_old_identity_and_installs_the_prepared_lease() {
+        let registry = ReferenceLeaseRegistry::new();
+        let agent_id = Uuid::new_v4();
+        let previous_generation = Uuid::new_v4();
+        registry
+            .publish(AgentEnvironmentLease::new(
+                agent_id,
+                "previous",
+                previous_generation,
+                snapshot(),
+            ))
+            .await
+            .expect("发布旧环境");
+
+        let candidate = Arc::new(AgentEnvironmentLease::new(
+            agent_id,
+            "candidate",
+            Uuid::new_v4(),
+            snapshot(),
+        ));
+        registry.drain_current(agent_id).await.expect("排空旧环境");
+        assert_eq!(
+            (
+                registry.current_generation(agent_id).await,
+                registry.acquire(agent_id).await.unwrap_err().code(),
+            ),
+            (
+                Some(previous_generation),
+                ReferenceErrorCode::EnvironmentSuperseded,
+            ),
+        );
+
+        let published = registry
+            .publish(Arc::clone(&candidate))
+            .await
+            .expect("候选通过发布校验");
+        assert!(Arc::ptr_eq(published.lease(), &candidate));
     }
 
     #[tokio::test]

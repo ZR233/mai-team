@@ -19,7 +19,7 @@ mod observer;
 pub use observer::ReferenceApplicationObserver;
 mod canonical;
 pub use admission::{AgentAdmission, AgentRetirement, ReferenceAdmissions};
-pub use application_host::ReferenceEnvironmentHost;
+pub use application_host::{ReferenceEnvironmentHost, ReferenceEnvironmentUpdate};
 pub use applications::ReferenceApplications;
 pub use deployment::load_reference_deployment_policy;
 pub use environment::{plan_from_environment, reference_mounts};

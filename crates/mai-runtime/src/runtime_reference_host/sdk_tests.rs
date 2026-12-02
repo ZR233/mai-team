@@ -79,6 +79,7 @@ fn candidate(
             binding: RuntimeBinding::new(generation),
             facts: Vec::new(),
         },
+        model: None,
         rendered_manifest: manifest.map(str::to_owned),
         is_current: Arc::new(|| true),
     }
@@ -86,9 +87,15 @@ fn candidate(
 
 #[tokio::test]
 async fn installation_keeps_accepted_input_and_atomically_updates_facts_and_binding() {
-    let (host, mut calls, _) = owner();
+    let (host, mut calls, finish) = owner();
+    let hold = host.hold_turn_admission().await.expect("保护发布");
     let accepted = host
-        .submit_input(queued_input("accepted-before-install"), None)
+        .submit_input(
+            queued_input("accepted-before-install"),
+            Some(InputDriverOptions {
+                max_model_steps: ModelStepLimit::Unlimited,
+            }),
+        )
         .await
         .expect("受理排队输入");
     assert_eq!(accepted.state, InputState::Pending);
@@ -131,13 +138,18 @@ async fn installation_keeps_accepted_input_and_atomically_updates_facts_and_bind
         ),
     );
     assert!(calls.try_recv().is_err());
+    drop(hold);
+    timeout(DEADLINE, calls.recv())
+        .await
+        .expect("发布后恢复原驱动")
+        .expect("原输入启动推理");
+    finish.notify_one();
     host.close().await.expect("关闭 SDK owner");
 }
 
 #[tokio::test]
-async fn submit_with_driver_reopens_paused_sdk_queue_and_exact_stop_keeps_other_input() {
+async fn hold_keeps_accepted_input_and_stop_waits_for_real_execution_settlement() {
     let (host, mut calls, finish) = owner();
-    host.pause_execution().await.expect("暂停队列驱动");
     host.submit_input(
         queued_input("first"),
         Some(InputDriverOptions {
@@ -148,10 +160,10 @@ async fn submit_with_driver_reopens_paused_sdk_queue_and_exact_stop_keeps_other_
     .expect("提交带驱动的输入");
     timeout(DEADLINE, calls.recv())
         .await
-        .expect("普通暂停不会阻止新输入启动模型")
+        .expect("初始输入应启动模型")
         .expect("模型收到请求");
     let execution = host.snapshot().execution.clone().expect("已拥有执行");
-    host.pause_execution().await.expect("暂停后续输入");
+    let hold = host.hold_turn_admission().await.expect("保护下一轮");
     let deferred = host
         .submit_input(queued_input("pending"), None)
         .await
@@ -160,21 +172,18 @@ async fn submit_with_driver_reopens_paused_sdk_queue_and_exact_stop_keeps_other_
     let waiting = wait_for_reference_idle(&host);
     tokio::pin!(waiting);
     assert!(futures::poll!(&mut waiting).is_pending());
-    assert_eq!(
-        stop_reference_execution(&host, "previous-execution")
-            .await
-            .expect("过期停止意图"),
-        ReferenceExecutionStop::AlreadyFinished,
-    );
+    assert!(matches!(
+        host.cancel_execution("previous-execution".into()).await,
+        Err(ThreadError::InvalidIdentity),
+    ));
     assert_eq!(
         host.snapshot().execution.as_ref().map(|active| &active.id),
         Some(&execution.id),
     );
-    assert_eq!(
-        stop_reference_execution(&host, &execution.id)
+    assert!(
+        host.cancel_execution(execution.id)
             .await
-            .expect("停止准确的执行身份"),
-        ReferenceExecutionStop::StopRequested,
+            .expect("停止准确的执行身份")
     );
     assert!(futures::poll!(&mut waiting).is_pending());
     finish.notify_one();
@@ -189,5 +198,12 @@ async fn submit_with_driver_reopens_paused_sdk_queue_and_exact_stop_keeps_other_
             .find(|record| record.input.id == "pending"),
         Some(&deferred),
     );
+    host.pause_execution().await.expect("用户暂停队列");
+    drop(hold);
+    assert!(matches!(
+        host.snapshot().input_execution,
+        any_agent::thread::input::InputExecution::Paused
+    ));
+    assert!(calls.try_recv().is_err());
     host.close().await.expect("关闭 SDK owner");
 }
