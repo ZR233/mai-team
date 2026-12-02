@@ -35,10 +35,7 @@ pub(crate) mod selector;
 pub(crate) mod singleton;
 pub(crate) mod state;
 pub(crate) mod target;
-mod watchdog;
 pub(crate) mod worker;
-
-pub(crate) use watchdog::REVIEW_RUNNING_DEADLINE;
 
 #[cfg(test)]
 const PROJECT_REVIEW_IDLE_RETRY_SECS: u64 = 120;

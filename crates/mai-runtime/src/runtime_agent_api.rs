@@ -451,7 +451,7 @@ impl AgentRuntime {
     }
 
     /// 订阅一个驻留 Thread，直到它空闲或故障；取消令牌命中则立即返回取消。
-    async fn wait_thread_settled(
+    pub(super) async fn wait_thread_settled(
         &self,
         agent_id: AgentId,
         cancellation: Option<&CancellationToken>,

@@ -25,7 +25,6 @@ pub(crate) const REVIEWER_TURN_CANCEL_TIMEOUT: Duration = Duration::from_secs(30
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewTimeoutKind {
     Preparation,
-    RunningInactivity,
     RunningDeadline,
     FinalJsonRepair,
 }
@@ -34,7 +33,6 @@ impl ReviewTimeoutKind {
     fn code(self) -> &'static str {
         match self {
             Self::Preparation => "review_preparation_timeout",
-            Self::RunningInactivity => "review_running_inactivity_timeout",
             Self::RunningDeadline => "review_running_deadline",
             Self::FinalJsonRepair => "review_final_json_repair_timeout",
         }
@@ -43,19 +41,10 @@ impl ReviewTimeoutKind {
     fn message(self) -> &'static str {
         match self {
             Self::Preparation => "review preparation made no progress for sixteen minutes",
-            Self::RunningInactivity => {
-                "reviewer made no model, tool, or process progress before the running watchdog deadline"
-            }
-            Self::RunningDeadline => "reviewer exceeded the thirty-five-minute attempt deadline",
+            Self::RunningDeadline => "reviewer exceeded the total attempt deadline",
             Self::FinalJsonRepair => "reviewer final JSON repair exceeded the five-minute deadline",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReviewerProgress {
-    pub(crate) revision: u64,
-    pub(crate) inactivity_timeout: std::time::Duration,
 }
 
 /// Provides the review cycle dependencies needed to sync a project workspace,
@@ -121,11 +110,7 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         cancellation_token: &CancellationToken,
     ) -> impl Future<Output = Result<ThreadWaitOutcome>> + Send;
 
-    fn reviewer_progress(
-        &self,
-        reviewer_id: AgentId,
-    ) -> impl Future<Output = Result<ReviewerProgress>> + Send;
-
+    /// 请求取消后等待 canonical Thread 结束执行，供调用方随后归档终态。
     fn cancel_reviewer_turn(
         &self,
         reviewer_id: AgentId,
@@ -776,13 +761,6 @@ mod tests {
                 return std::future::pending().await;
             }
             Ok(completed_wait_outcome())
-        }
-
-        async fn reviewer_progress(&self, _reviewer_id: AgentId) -> Result<ReviewerProgress> {
-            Ok(ReviewerProgress {
-                revision: 1,
-                inactivity_timeout: std::time::Duration::from_secs(600),
-            })
         }
 
         async fn cancel_reviewer_turn(&self, _reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {

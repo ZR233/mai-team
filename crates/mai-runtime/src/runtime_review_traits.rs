@@ -624,24 +624,10 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, cancellation_token)
     }
 
-    async fn reviewer_progress(
-        &self,
-        reviewer_id: AgentId,
-    ) -> Result<projects::review::cycle::ReviewerProgress> {
-        let resident = self.ensure_thread(reviewer_id).await?;
-        let state = resident.handle.snapshot();
-        Ok(projects::review::cycle::ReviewerProgress {
-            revision: state.commit_sequence,
-            inactivity_timeout: reviewer_inactivity_timeout(&state),
-        })
-    }
-
-    fn cancel_reviewer_turn(
-        &self,
-        reviewer_id: AgentId,
-        turn_id: TurnId,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id)
+    async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
+        AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id).await?;
+        self.wait_thread_settled(reviewer_id, None).await?;
+        Ok(())
     }
 
     fn reviewer_final_response(
@@ -889,34 +875,6 @@ fn redact_url_userinfo(word: &str) -> String {
     };
     let at = scheme_end + relative_at;
     format!("{}[redacted]{}", &word[..scheme_end], &word[at..])
-}
-
-/// reviewer 的运行看门狗在没有任何 canonical 进展时允许的最长停顿。
-///
-/// 默认十分钟以上的停顿都算无进展；当 canonical Thread 里仍有正在运行的 exec 任务时，按该任务
-/// 声明的 `timeoutSeconds` 加固定宽限延长，避免把正常的长工具执行误判为卡死。所有事实都来自
-/// typed core 快照，不从旧 AgentSnapshot 或工具文本反推。
-fn reviewer_inactivity_timeout(state: &any_agent::thread::ThreadSnapshot) -> std::time::Duration {
-    const RUNNING_INACTIVITY_SECS: u64 = 10 * 60;
-    const TOOL_TIMEOUT_GRACE_SECS: u64 = 60;
-    let mut timeout = std::time::Duration::from_secs(RUNNING_INACTIVITY_SECS);
-    let declared_timeout = state
-        .tasks
-        .values()
-        .filter(|task| task.status == any_agent::thread::task::TaskStatus::Running)
-        .filter(|task| task.tool_id == "exec")
-        .filter_map(|task| task.invocation.as_ref())
-        .filter_map(|call| {
-            serde_json::from_str::<pl_tool_command::exec::ExecInput>(call.arguments.content()).ok()
-        })
-        .filter_map(|args| args.timeout_seconds)
-        .max();
-    if let Some(declared_timeout) = declared_timeout {
-        timeout = timeout.max(std::time::Duration::from_secs(
-            declared_timeout.saturating_add(TOOL_TIMEOUT_GRACE_SECS),
-        ));
-    }
-    timeout
 }
 
 impl projects::review::ci_watch::ProjectReviewCiWatchOps for Arc<AgentRuntime> {
