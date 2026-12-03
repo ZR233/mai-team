@@ -68,7 +68,7 @@ pub use review_jobs::{
     ProjectReviewCiPendingSkipResult, ProjectReviewCiWatchEnqueueResult,
     ProjectReviewDiscoveryAdmission, ProjectReviewJobEnqueueDisposition,
     ProjectReviewJobEnqueueResult, ProjectReviewReviewableJobEnqueueResult,
-    REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS,
+    ProjectReviewSubmissionAdmission, REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS,
 };
 pub use sqlite_busy::is_retryable_sqlite_error;
 pub use store::MaiStore;

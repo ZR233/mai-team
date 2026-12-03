@@ -8,6 +8,7 @@ use mai_protocol::{
     ProjectReviewFailureCategory, ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt,
     ProjectSummary, now,
 };
+use mai_store::ProjectReviewSubmissionAdmission;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -178,50 +179,28 @@ impl AgentRuntime {
             append_review_job_marker(body_object, context.run_id)?;
             let intent =
                 review_submission_intent(context.run_id, &context.target.head_sha, body_object)?;
-            let existing = self
-                .deps
-                .store
-                .load_project_review_job(project_id, context.run_id)
-                .await?
-                .ok_or_else(|| {
-                    RuntimeError::InvalidInput(format!(
-                        "project review job {} is missing before GitHub submission",
-                        context.run_id
-                    ))
-                })?;
-            if let Some(receipt) = existing.submission_receipt.clone() {
-                return github_receipt_execution(&receipt);
-            }
-            let had_intent = existing.submission_intent.is_some();
-            let body_only_fallback_allowed = review_body_only_fallback_is_allowed(
-                existing.submission_intent.as_ref(),
-                existing.failure.as_ref(),
-                &intent,
-            );
-            let job = self
+            match self
                 .deps
                 .store
                 .record_project_review_submission_intent(intent.clone())
-                .await?;
-            if let Some(receipt) = job.submission_receipt {
-                return github_receipt_execution(&receipt);
-            }
-            if had_intent
-                && let Some(receipt) = self
-                    .reconcile_project_review_submission(&account, &project_summary, &intent)
-                    .await?
+                .await?
             {
-                return github_receipt_execution(&receipt);
-            }
-            if had_intent && !body_only_fallback_allowed {
-                self.deps
-                    .store
-                    .mark_project_review_submission_reconciling(intent.job_id, now())
-                    .await?;
-                return Err(RuntimeError::InvalidInput(format!(
-                    "GitHub review submission for job {} remains uncertain; reconciliation found no receipt yet",
-                    context.run_id
-                )));
+                ProjectReviewSubmissionAdmission::Send => {}
+                ProjectReviewSubmissionAdmission::Submitted(receipt) => {
+                    return github_receipt_execution(&receipt);
+                }
+                ProjectReviewSubmissionAdmission::Reconcile(pending) => {
+                    if let Some(receipt) = self
+                        .reconcile_project_review_submission(&account, &project_summary, &pending)
+                        .await?
+                    {
+                        return github_receipt_execution(&receipt);
+                    }
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "GitHub review submission for job {} remains uncertain; reconciliation found no receipt yet",
+                        context.run_id
+                    )));
+                }
             }
             submission_intent = Some(intent);
             tracing::info!(
@@ -239,7 +218,8 @@ impl AgentRuntime {
                 &self.deps.github_http,
                 &self.github_api_base_url,
                 (&account).into(),
-                request,
+                &path,
+                &request.fields,
             )
             .await;
         }
@@ -278,11 +258,13 @@ impl AgentRuntime {
         if output.status != 0 {
             let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), token);
             if let Some(intent) = submission_intent.as_ref() {
-                if github_inline_position_is_invalid(&message) && intent.comment_count > 0 {
+                if github_inline_position_is_invalid(&output.stdout, &output.stderr)
+                    && intent.comment_count > 0
+                {
                     self.deps
                         .store
-                        .record_project_review_submission_failure(
-                            intent.job_id,
+                        .record_project_review_submission_rejection(
+                            intent.clone(),
                             invalid_inline_position_failure(message.clone()),
                             now(),
                         )
@@ -451,29 +433,26 @@ fn review_job_marker(job_id: Uuid) -> String {
     format!("<!-- mai-review-job:{job_id} -->")
 }
 
-fn review_body_only_fallback_is_allowed(
-    previous: Option<&ProjectReviewSubmissionIntent>,
-    failure: Option<&ProjectReviewFailure>,
-    next: &ProjectReviewSubmissionIntent,
-) -> bool {
-    let Some(previous) = previous else {
+fn github_inline_position_is_invalid(response: &str, diagnostic: &str) -> bool {
+    if !diagnostic
+        .lines()
+        .any(|line| line.starts_with("gh: ") && line.ends_with("(HTTP 422)"))
+    {
+        return false;
+    }
+    let Ok(response) = serde_json::from_str::<Value>(response) else {
         return false;
     };
-    previous.job_id == next.job_id
-        && previous.head_sha == next.head_sha
-        && previous.event == next.event
-        && previous.body_hash == next.body_hash
-        && previous.comment_count > 0
-        && next.comment_count == 0
-        && failure
-            .and_then(|failure| failure.code.as_deref())
-            .is_some_and(|code| code == INVALID_INLINE_POSITION_CODE)
-}
-
-fn github_inline_position_is_invalid(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("line could not be resolved")
+    response
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            errors.iter().any(|error| {
+                error.as_str().is_some_and(|message| {
+                    message.eq_ignore_ascii_case("Line could not be resolved")
+                })
+            })
+        })
 }
 
 fn invalid_inline_position_failure(message: String) -> ProjectReviewFailure {
@@ -622,19 +601,13 @@ pub(super) fn select_github_fields(value: Value, requested: &[String]) -> Value 
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use mai_protocol::{
-        ProjectReviewDecision, ProjectReviewFailure, ProjectReviewFailureCategory,
-        ProjectReviewSubmissionIntent,
-    };
+    use mai_protocol::{ProjectReviewFailure, ProjectReviewFailureCategory};
     use pretty_assertions::assert_eq;
     use serde_json::json;
-    use uuid::Uuid;
 
     use super::{
         INVALID_INLINE_POSITION_CODE, github_inline_position_is_invalid,
-        invalid_inline_position_failure, review_body_only_fallback_is_allowed,
-        select_github_fields,
+        invalid_inline_position_failure, select_github_fields,
     };
 
     #[test]
@@ -658,22 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_submission_never_allows_a_second_full_post() {
-        let previous = submission_intent(2);
-        let repeated = previous.clone();
-
-        assert!(!review_body_only_fallback_is_allowed(
-            Some(&previous),
-            None,
-            &repeated
-        ));
-    }
-
-    #[test]
-    fn body_only_retry_requires_persisted_invalid_inline_failure() {
-        let previous = submission_intent(2);
-        let mut body_only = previous.clone();
-        body_only.comment_count = 0;
+    fn invalid_inline_rejection_requires_a_github_422_response() {
         let failure = invalid_inline_position_failure("Line could not be resolved".to_string());
         assert_eq!(
             failure,
@@ -686,29 +644,18 @@ mod tests {
             }
         );
 
-        assert!(!review_body_only_fallback_is_allowed(
-            Some(&previous),
-            None,
-            &body_only
-        ));
-        assert!(review_body_only_fallback_is_allowed(
-            Some(&previous),
-            Some(&failure),
-            &body_only
-        ));
+        let response = r#"{"message":"Unprocessable Entity","errors":["Line could not be resolved"],"status":"422"}"#;
         assert!(github_inline_position_is_invalid(
-            "HTTP 422: Line could not be resolved"
+            response,
+            "gh: Unprocessable Entity (HTTP 422)\n"
         ));
-    }
-
-    fn submission_intent(comment_count: u64) -> ProjectReviewSubmissionIntent {
-        ProjectReviewSubmissionIntent {
-            job_id: Uuid::new_v4(),
-            head_sha: "head".to_string(),
-            event: ProjectReviewDecision::RequestChanges,
-            body_hash: "hash".to_string(),
-            comment_count,
-            created_at: Utc::now(),
-        }
+        assert!(!github_inline_position_is_invalid(
+            response,
+            "gh: connection reset"
+        ));
+        assert!(!github_inline_position_is_invalid(
+            r#"{"message":"Line could not be resolved"}"#,
+            "gh: Unprocessable Entity (HTTP 422)\n"
+        ));
     }
 }

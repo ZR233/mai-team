@@ -1,7 +1,7 @@
 //! GitHub 只读工具的响应投影；JSON 查询仍使用条件请求缓存。
 
 use crate::github::{GithubGetCache, GithubReadAuth};
-use crate::turn::product_tools::{GithubApiExecution, GithubApiRequest, GithubOutputKind};
+use crate::turn::product_tools::{GithubApiExecution, GithubOutputKind};
 use crate::{Result, RuntimeError};
 
 pub(super) async fn execute(
@@ -9,14 +9,16 @@ pub(super) async fn execute(
     client: &reqwest::Client,
     api_base: &str,
     auth: GithubReadAuth<'_>,
-    request: &GithubApiRequest,
+    path: &str,
+    fields: &[String],
 ) -> Result<GithubApiExecution> {
-    let path = crate::github::normalize_github_api_get_path(&request.path)?;
-    if let Some(target) = mai_github::ActionsLogTarget::parse(&path)
+    if let Some(target) = mai_github::ActionsLogTarget::parse(path)
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
     {
-        if !request.fields.is_empty() {
-            return Err(RuntimeError::InvalidInput("Actions 日志是文本；fields 仅用于 JSON 响应，完整日志请通过 read_tool_artifact 分段读取".to_owned()));
+        if !fields.is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "Actions 日志是文本，fields 仅用于 JSON 响应".to_owned(),
+            ));
         }
         let text = cache
             .request(api_base, auth, "read Actions logs", || async {
@@ -27,12 +29,10 @@ pub(super) async fn execute(
             .await?;
         return Ok(GithubApiExecution::new(text, GithubOutputKind::ActionsLog));
     }
-    let value = cache.get(client, api_base, auth, &path).await?;
-    let full_output = serde_json::to_string(&super::project_github::select_github_fields(
-        value,
-        &request.fields,
-    ))
-    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+    let value = cache.get(client, api_base, auth, path).await?;
+    let full_output =
+        serde_json::to_string(&super::project_github::select_github_fields(value, fields))
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
     Ok(GithubApiExecution::new(full_output, GithubOutputKind::Json))
 }
 
@@ -79,10 +79,6 @@ mod tests {
             socket.write_all(header.as_bytes()).await.unwrap();
             socket.write_all(body.as_bytes()).await.unwrap();
         });
-        let request = serde_json::from_value(serde_json::json!({
-            "method": "GET", "path": "/repos/owner/repo/actions/jobs/42/logs",
-        }))
-        .unwrap();
         let result = execute(
             &GithubGetCache::default(),
             &reqwest::Client::new(),
@@ -91,7 +87,8 @@ mod tests {
                 token: "test-token",
                 installation_id: None,
             },
-            &request,
+            "/repos/owner/repo/actions/jobs/42/logs",
+            &[],
         )
         .await
         .expect("Actions 的真实文本日志必须能够通过产品工具读取");

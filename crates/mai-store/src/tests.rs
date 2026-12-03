@@ -3889,18 +3889,61 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         comment_count: 2,
         created_at,
     };
-    store
-        .record_project_review_submission_intent(intent.clone())
-        .await
-        .expect("record intent");
+    let (first, second) = tokio::join!(
+        store.record_project_review_submission_intent(intent.clone()),
+        store.record_project_review_submission_intent(intent.clone()),
+    );
+    let admissions = [first.unwrap(), second.unwrap()];
+    assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Send));
+    assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Reconcile(intent.clone())));
+
     let mut body_only_retry = intent.clone();
     body_only_retry.comment_count = 0;
+    body_only_retry.body_hash = "revised findings".to_string();
     body_only_retry.created_at += chrono::TimeDelta::seconds(1);
-    let pending = store
-        .record_project_review_submission_intent(body_only_retry)
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Reconcile(intent.clone()),
+        store
+            .record_project_review_submission_intent(body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    let failure = ProjectReviewFailure {
+        category: ProjectReviewFailureCategory::Github,
+        code: Some("invalid_inline_position".to_string()),
+        http_status: Some(422),
+        message: "Line could not be resolved".to_string(),
+        retry: RetryDisposition::Permanent,
+    };
+    store
+        .record_project_review_submission_rejection(intent.clone(), failure.clone(), created_at)
         .await
-        .expect("same logical body-only fallback");
-    assert_eq!(Some(intent), pending.submission_intent);
+        .unwrap();
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Send,
+        store
+            .record_project_review_submission_intent(body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    assert!(
+        store
+            .record_project_review_submission_rejection(intent, failure, created_at)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Reconcile(body_only_retry.clone()),
+        store
+            .record_project_review_submission_intent(body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    let pending = store
+        .load_project_review_job(project_id, job.id)
+        .await
+        .unwrap()
+        .unwrap();
 
     let owner = "reconciliation-worker".to_string();
     let mut reconciling = pending;
@@ -3934,7 +3977,14 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         .await
         .expect("record receipt");
     assert_eq!(ProjectReviewJobStatus::Succeeded, completed.status);
-    assert_eq!(Some(receipt), completed.submission_receipt);
+    assert_eq!(Some(receipt.clone()), completed.submission_receipt);
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Submitted(receipt),
+        store
+            .record_project_review_submission_intent(body_only_retry)
+            .await
+            .unwrap(),
+    );
     assert_eq!(None, completed.active_run_id);
     assert_eq!(None, completed.lease_owner);
     assert_eq!(None, completed.lease_expires_at);
