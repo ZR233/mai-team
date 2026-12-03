@@ -5,7 +5,6 @@ use any_agent::binding::{
     program_schema,
 };
 use any_agent::context::{ContextContent, OpaquePayload};
-use any_agent::thread::extensions::ExtensionMutation;
 use any_agent::tool::opaque::RuntimeTool;
 use any_agent::{TypedTool, binding::ToolCallPolicy, binding::prepare_registration};
 use mai_protocol::SkillScope;
@@ -17,7 +16,6 @@ use pl_tool_skill::{
     tools::{skill_view, skills_list::SkillsList},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::manager::{CatalogSkill, FrozenSkillCatalog};
@@ -62,8 +60,7 @@ pub(crate) fn skill_registrations(catalog: &Arc<FrozenSkillCatalog>) -> Result<V
             .attach(RuntimeTool::new(view.attach(ViewSkill(
                 skill_view::SkillView::new(CatalogReader(catalog.clone())),
             ))))
-            .with_extension_updates()
-            .foreground(),
+            .foreground_coexisting(),
     ])
 }
 
@@ -229,25 +226,12 @@ impl TypedTool for ViewSkill {
             .await
             .map_err(ToolError::new)?;
         let data = serde_json::to_value(&result.viewed).map_err(ToolError::new)?;
-        let mut output = ToolOutput::from_data(
-            data.clone(),
+        Ok(ToolOutput::from_data(
+            data,
             vec![ContextContent::Text {
                 text: result.preview.into(),
             }],
-        );
-        let name = result.viewed.skill.name.to_ascii_lowercase();
-        let id = format!("{SKILL_VIEW_FORMAT}:{:x}", Sha256::digest(name.as_bytes()));
-        let payload =
-            OpaquePayload::new(SKILL_VIEW_FORMAT, 1, data.to_string()).map_err(ToolError::new)?;
-        let previous = call.extensions.get(&id);
-        if previous.is_none_or(|entry| entry.payload != payload) {
-            output = output.with_extension_mutations(vec![ExtensionMutation::Put {
-                id,
-                expected_revision: previous.map(|entry| entry.revision),
-                payload,
-            }]);
-        }
-        Ok(output)
+        ))
     }
 }
 
@@ -288,6 +272,14 @@ pub(crate) fn saved_skill_name(payload: &OpaquePayload) -> Result<String> {
     Ok(view.skill.name)
 }
 
+pub(crate) fn viewed_skill_name(data: &serde_json::Value) -> Option<&str> {
+    if data.get("success")?.as_bool()? {
+        data.pointer("/skill/name")?.as_str()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mai_protocol::SkillsConfigRequest;
@@ -295,6 +287,40 @@ mod tests {
 
     use super::*;
     use crate::{config::MaiSkillsConfig, skills::SkillCatalogService};
+    use any_agent::{
+        AgentHost, ModelStepLimit,
+        model::{
+            DynModelSession, ModelError, ModelRequest, ModelSession, ModelStepOutput,
+            ModelToolCall, PreparedModelCall,
+        },
+        thread::{ToolOutcome, TurnInput},
+    };
+
+    struct SkillBatch(Vec<ModelToolCall>);
+
+    impl ModelSession for SkillBatch {
+        async fn prepare(
+            &mut self,
+            request: ModelRequest,
+        ) -> std::result::Result<PreparedModelCall, ModelError> {
+            let tool_calls = std::mem::take(&mut self.0);
+            Ok(PreparedModelCall::new(async move {
+                Ok(ModelStepOutput {
+                    attempt_id: request.attempt_id,
+                    base_context_revision: request.context.revision,
+                    tool_calls,
+                    content: Vec::new(),
+                    turn_action: Default::default(),
+                    private_context: None,
+                    usage: Default::default(),
+                })
+            }))
+        }
+
+        async fn close(&mut self) -> std::result::Result<(), ModelError> {
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     async fn frozen_review_skill_views_record_usage_and_main_activation() {
@@ -328,7 +354,7 @@ mod tests {
             ["skills_list", "skill_view"]
         );
         std::fs::write(main, "Replacement contents").unwrap();
-        let tool = ViewSkill(skill_view::SkillView::new(CatalogReader(catalog)));
+        let tool = ViewSkill(skill_view::SkillView::new(CatalogReader(catalog.clone())));
         let call = CallContext {
             grant: Default::default(),
             context: Default::default(),
@@ -394,9 +420,50 @@ mod tests {
             .await
             .unwrap();
         assert!(saved_skill_activation(support.data()).is_none());
-        let [ExtensionMutation::Put { payload, .. }] = support.extension_mutations() else {
-            panic!("successful support view must record skill usage");
-        };
-        assert_eq!(saved_skill_name(payload).unwrap(), "review");
+        assert_eq!(support.data().and_then(viewed_skill_name), Some("review"));
+        assert!(support.extension_mutations().is_empty());
+
+        // 用真实 SDK 调度验证两次读取与另一种工具在同一模型批次中均能交付。
+        let calls = [
+            ("view-1", "skill_view", r#"{"name":"review"}"#),
+            ("list", "skills_list", "{}"),
+            ("view-2", "skill_view", r#"{"name":"review"}"#),
+        ]
+        .map(|(id, tool, args)| ModelToolCall {
+            call_id: id.into(),
+            tool_id: tool.into(),
+            arguments: OpaquePayload::new("application/json", 1, args).unwrap(),
+            presentation_contract: None,
+            rejection: None,
+        });
+        let host = AgentHost::start_current(
+            "skill-batch".into(),
+            Some(DynModelSession::new(SkillBatch(calls.into()))),
+        )
+        .unwrap();
+        host.register_tools(skill_registrations(&catalog).unwrap())
+            .await
+            .unwrap();
+        host.run_turn(TurnInput {
+            turn_id: "skill-turn".into(),
+            attempt_prefix: "skill".into(),
+            content: Vec::new(),
+            max_model_steps: ModelStepLimit::Limited(1.try_into().unwrap()),
+            cancellation: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+        let effects = host.effects().await.unwrap();
+        let mut delivered = effects
+            .iter()
+            .flat_map(|effect| effect.deliveries.iter())
+            .map(|delivery| {
+                assert!(matches!(delivery.outcome, ToolOutcome::Succeeded));
+                delivery.call_id.as_str()
+            })
+            .collect::<Vec<_>>();
+        delivered.sort_unstable();
+        assert_eq!(delivered, ["list", "view-1", "view-2"]);
+        host.close().await.unwrap();
     }
 }

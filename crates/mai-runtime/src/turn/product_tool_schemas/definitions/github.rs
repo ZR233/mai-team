@@ -56,12 +56,35 @@ pub(crate) struct GithubApiRequest {
     /// GitHub API path beginning with `/`. Use `/search/issues`, `/search/code`, or `/search/commits` with a `q` query for repository-scoped searches.
     pub(crate) path: String,
     /// JSON request payload object. A review nests `event`, review text `body`, and any `comments` here.
+    #[schemars(schema_with = "github_request_body_schema")]
     #[serde(default, deserialize_with = "deserialize_optional_json_object")]
     pub(crate) body: Option<serde_json::Map<String, Value>>,
     /// Optional top-level response fields to retain. For array responses the selection is applied to each object. Error and pagination metadata are always retained.
     #[serde(default)]
     #[validate(length(max = 32))]
     pub(crate) fields: Vec<String>,
+}
+
+fn github_request_body_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["object", "null"],
+        "properties": {
+            "event": { "description": "For a PR review, use APPROVE, REQUEST_CHANGES or COMMENT." },
+            "body": { "description": "For a PR review, the non-empty Markdown review text." },
+            "comments": {
+                "description": "Optional inline PR review comments. Omit this field if all findings are in the review text.",
+                "items": {
+                    "properties": {
+                        "path": { "description": "Repository-relative file path as shown in the PR diff." },
+                        "line": { "description": "Line number in the selected side of the PR diff." },
+                        "side": { "description": "LEFT for the base side or RIGHT for the head side." },
+                        "body": { "description": "The inline comment text." }
+                    }
+                }
+            }
+        },
+        "additionalProperties": true
+    })
 }
 
 fn deserialize_optional_json_object<'de, D>(

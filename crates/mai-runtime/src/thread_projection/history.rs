@@ -36,9 +36,9 @@ use any_agent::thread::{
     task::TaskRecord,
 };
 use mai_protocol::{
-    ThreadContentLifecycle, ThreadItem, ThreadItemState, ThreadRawItem, ThreadSkillItem,
-    ThreadTextChannel, ThreadTextItem, ThreadToolInvocation, ThreadToolItem, ThreadToolState,
-    ThreadTurnItem,
+    CancelledThreadTool, DeniedThreadTool, ThreadContentLifecycle, ThreadItem, ThreadItemState,
+    ThreadRawItem, ThreadSkillItem, ThreadTextChannel, ThreadTextItem, ThreadToolInvocation,
+    ThreadToolItem, ThreadToolState, ThreadTurnItem,
 };
 use mai_protocol::{ThreadContextDisposition, ThreadTurnHistory, Turn};
 use mai_sessions::HistoryEffect;
@@ -401,10 +401,27 @@ impl TurnAccumulator {
     }
 
     fn push_attempt(&mut self, attempt: &AttemptUpdate) {
-        let output = match &attempt.outcome {
-            AttemptOutcome::Committed(output)
-            | AttemptOutcome::Rejected { output, .. }
-            | AttemptOutcome::Cancelled { result: Ok(output) } => output,
+        let (output, tool_state, lifecycle) = match &attempt.outcome {
+            AttemptOutcome::Committed(output) => (output, running_tool(), None),
+            AttemptOutcome::Rejected { output, reason } => {
+                let reason = reason.to_string();
+                (
+                    output,
+                    ThreadToolState::Denied(DeniedThreadTool {
+                        denied_at: self.at,
+                        reason: reason.clone(),
+                    }),
+                    Some(ThreadContentLifecycle::failed(self.at, reason)),
+                )
+            }
+            AttemptOutcome::Cancelled { result: Ok(output) } => {
+                let reason = "模型在取消后返回，工具未启动".to_owned();
+                (
+                    output,
+                    ThreadToolState::Cancelled(CancelledThreadTool::new(self.at, reason.clone())),
+                    Some(ThreadContentLifecycle::cancelled(self.at, reason)),
+                )
+            }
             AttemptOutcome::Running
             | AttemptOutcome::Interrupted
             | AttemptOutcome::Failed(_)
@@ -416,34 +433,20 @@ impl TurnAccumulator {
                 &call.call_id,
                 &call.tool_id,
                 call.arguments.content(),
-                running_tool(),
+                tool_state.clone(),
                 RANK_CALL,
             );
         }
         // 已提交的正文由同一条 commit 的 context 记录投影，避免与 Attempt 重复。
-        if matches!(&attempt.outcome, AttemptOutcome::Committed(_)) {
-            return;
+        if let Some(lifecycle) = lifecycle {
+            let id = response_text_id(&attempt.attempt_id);
+            self.push_text(
+                id,
+                ThreadTextChannel::Commentary,
+                &output.content,
+                lifecycle,
+            );
         }
-        let (lifecycle, channel) = match &attempt.outcome {
-            AttemptOutcome::Rejected { reason, .. } => (
-                ThreadContentLifecycle::failed(self.at, reason.to_string()),
-                ThreadTextChannel::Commentary,
-            ),
-            AttemptOutcome::Cancelled { result: Ok(_) } => (
-                ThreadContentLifecycle::cancelled(
-                    self.at,
-                    "模型在取消后返回，该正文未提交到 context".to_owned(),
-                ),
-                ThreadTextChannel::Commentary,
-            ),
-            AttemptOutcome::Committed(_)
-            | AttemptOutcome::Running
-            | AttemptOutcome::Interrupted
-            | AttemptOutcome::Failed(_)
-            | AttemptOutcome::Cancelled { result: Err(_) } => return,
-        };
-        let id = response_text_id(&attempt.attempt_id);
-        self.push_text(id, channel, &output.content, lifecycle);
     }
 
     fn record_attempt(&mut self, attempt: &AttemptUpdate) {
@@ -1423,6 +1426,40 @@ mod tests {
         );
         // 兜底用户消息排在时间线最前，且复用 canonical input 身份。
         assert_eq!(history.items.first().expect("first item").id, "input-7");
+    }
+
+    #[test]
+    fn rejected_batch_never_appears_to_be_executing() {
+        let mut rejected = attempt("turn-1", "rejected", Vec::new(), vec![call("unstarted")]);
+        let AttemptOutcome::Committed(output) = rejected.outcome else {
+            panic!("test attempt must contain a model output");
+        };
+        let reason = any_agent::thread::ModelOutputViolation::SoloBatch {
+            tool_ids: vec!["skill_view".into()],
+        };
+        let message = reason.to_string();
+        rejected.outcome = AttemptOutcome::Rejected { output, reason };
+        let effects = vec![
+            start_effect(1, "turn-1"),
+            ThreadEffectBatch {
+                thread_id: THREAD.into(),
+                sequence: 2,
+                committed_at: COMMITTED_SECONDS + 2,
+                attempt: Some(rejected),
+                ..Default::default()
+            },
+            terminal_effect(3, "turn-1"),
+        ];
+        let histories = project(&effects);
+        let tool = histories[0]
+            .items
+            .iter()
+            .find_map(ThreadItem::tool)
+            .unwrap();
+        let ThreadToolState::Denied(denied) = tool.state() else {
+            panic!("rejected output did not start its tools");
+        };
+        assert_eq!(denied.reason, message);
     }
 
     #[test]

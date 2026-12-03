@@ -59,6 +59,12 @@ mod tests {
         assert!(description.contains("single POST"));
         assert!(description.contains("event"));
         assert!(description.contains("pending review"));
+        assert!(
+            input_schema
+                .pointer("/properties/body/properties/comments/items/properties/line")
+                .is_some()
+        );
+        assert!(!properties.contains_key("comments"));
         for forbidden in ["token", "env", "cwd", "repo_path", "worktree_path"] {
             assert!(
                 !properties.contains_key(forbidden),

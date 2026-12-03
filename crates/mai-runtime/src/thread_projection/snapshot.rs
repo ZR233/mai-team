@@ -3,6 +3,7 @@
 //! 所有输入都是 PL core 的 typed 事实；产品元数据（Mode、工作区、标题、角色）来自 mai。任何
 //! core 事实都无法投影时返回 [`ProjectionError`]，不填占位值，也不从错误文本推断类别。
 
+use any_agent::context::ContextSource;
 use any_agent::thread::{
     ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState, UsageCost,
     UsageSummary,
@@ -195,7 +196,7 @@ pub(crate) fn project_runtime(
     active_mcp_servers: &[String],
 ) -> Result<ThreadRuntimeSnapshot, ProjectionError> {
     let summary: &UsageSummary = &state.usage_summary;
-    let active_skills = state
+    let mut active_skills = state
         .extensions
         .values()
         .filter(|record| record.payload.format() == "pl.tool.skill-view")
@@ -203,9 +204,15 @@ pub(crate) fn project_runtime(
             crate::skills::saved_skill_name(&record.payload)
                 .map_err(|error| ProjectionError::Skill(error.to_string()))
         })
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-        .into_iter()
-        .collect();
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    // 新的读取使用 SDK 持久化的工具结果，旧扩展仍用于恢复已有会话的状态。
+    active_skills.extend(state.context.records.iter().filter_map(|record| {
+        if matches!(&record.source, ContextSource::ToolResult { tool_id, .. } if tool_id == "skill_view") {
+            record.tool_data.as_value().and_then(crate::skills::viewed_skill_name).map(str::to_owned)
+        } else {
+            None
+        }
+    }));
     let usage = project_usage_snapshot(summary, updated_at);
     Ok(ThreadRuntimeSnapshot {
         live_usage: None,
@@ -240,9 +247,8 @@ pub(crate) fn project_runtime(
         },
         turn_completion_tokens: summary.throughput.completion_tokens,
         turn_decode_millis: summary.throughput.response_millis,
-        // Skill 激活由 pl-tool 保存的 typed extension 投影；其它活动摘要仍各自独立。
         todo: None,
-        active_skills,
+        active_skills: active_skills.into_iter().collect(),
         active_mcp_servers: active_mcp_servers.to_vec(),
         active_lsp_servers: Vec::new(),
         progress: None,
@@ -428,6 +434,23 @@ mod tests {
                 payload,
             },
         );
+        state.context.records = vec![any_agent::context::ContextRecord {
+            id: "skill-call-result".into(),
+            turn_id: Some("turn-a".into()),
+            source: ContextSource::ToolResult {
+                call_id: "skill-call".into(),
+                tool_id: "skill_view".into(),
+            },
+            content: Vec::new(),
+            tool_data: any_agent::tool::ToolOutput::json(
+                json!({"success":true,"skill":{"name":"project-review"}}),
+            )
+            .result()
+            .tool_data()
+            .clone(),
+            tool_calls: Vec::new(),
+        }]
+        .into();
 
         let runtime = project_runtime(
             "thread-a",
@@ -435,9 +458,12 @@ mod tests {
             1_700_000_000,
             &["zhipu_search".to_string()],
         )
-        .expect("project runtime with typed Skill extension");
+        .expect("project runtime with current and saved Skill receipts");
 
-        assert_eq!(runtime.active_skills, vec!["rust-code-quality"]);
+        assert_eq!(
+            runtime.active_skills,
+            vec!["project-review", "rust-code-quality"]
+        );
         assert_eq!(runtime.active_mcp_servers, vec!["zhipu_search"]);
     }
 }
