@@ -182,7 +182,7 @@ impl AgentRuntime {
             match self
                 .deps
                 .store
-                .record_project_review_submission_intent(intent.clone())
+                .record_project_review_submission_intent(project_id, intent.clone())
                 .await?
             {
                 ProjectReviewSubmissionAdmission::Send => {}
@@ -448,9 +448,12 @@ fn github_inline_position_is_invalid(response: &str, diagnostic: &str) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|errors| {
             errors.iter().any(|error| {
-                error.as_str().is_some_and(|message| {
-                    message.eq_ignore_ascii_case("Line could not be resolved")
-                })
+                error
+                    .as_str()
+                    .or_else(|| error.get("message").and_then(Value::as_str))
+                    .is_some_and(|message| {
+                        message.eq_ignore_ascii_case("Line could not be resolved")
+                    })
             })
         })
 }
@@ -648,6 +651,10 @@ mod tests {
         assert!(github_inline_position_is_invalid(
             response,
             "gh: Unprocessable Entity (HTTP 422)\n"
+        ));
+        assert!(github_inline_position_is_invalid(
+            r#"{"message":"Validation Failed","errors":[{"message":"Line could not be resolved"}]}"#,
+            "gh: Validation Failed (HTTP 422)\n"
         ));
         assert!(!github_inline_position_is_invalid(
             response,

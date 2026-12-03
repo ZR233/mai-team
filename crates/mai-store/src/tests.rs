@@ -3225,14 +3225,17 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
         .expect("begin attempt");
     let submitted_at = started_at + chrono::TimeDelta::seconds(10);
     store
-        .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-            job_id,
-            head_sha: "head".to_string(),
-            event: ProjectReviewDecision::Approve,
-            body_hash: "hash-43".to_string(),
-            comment_count: 0,
-            created_at: started_at,
-        })
+        .record_project_review_submission_intent(
+            project_id,
+            ProjectReviewSubmissionIntent {
+                job_id,
+                head_sha: "head".to_string(),
+                event: ProjectReviewDecision::Approve,
+                body_hash: "hash-43".to_string(),
+                comment_count: 0,
+                created_at: started_at,
+            },
+        )
         .await
         .expect("persist intent");
     store
@@ -3890,8 +3893,8 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         created_at,
     };
     let (first, second) = tokio::join!(
-        store.record_project_review_submission_intent(intent.clone()),
-        store.record_project_review_submission_intent(intent.clone()),
+        store.record_project_review_submission_intent(project_id, intent.clone()),
+        store.record_project_review_submission_intent(project_id, intent.clone()),
     );
     let admissions = [first.unwrap(), second.unwrap()];
     assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Send));
@@ -3904,7 +3907,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Reconcile(intent.clone()),
         store
-            .record_project_review_submission_intent(body_only_retry.clone())
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -3922,7 +3925,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Send,
         store
-            .record_project_review_submission_intent(body_only_retry.clone())
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -3935,7 +3938,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Reconcile(body_only_retry.clone()),
         store
-            .record_project_review_submission_intent(body_only_retry.clone())
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -3981,7 +3984,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Submitted(receipt),
         store
-            .record_project_review_submission_intent(body_only_retry)
+            .record_project_review_submission_intent(project_id, body_only_retry)
             .await
             .unwrap(),
     );
@@ -4011,14 +4014,17 @@ async fn stale_worker_snapshot_cannot_overwrite_terminal_submission_receipt() {
         submitted_at: stale_worker_snapshot.updated_at + chrono::TimeDelta::seconds(1),
     };
     store
-        .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-            job_id: stale_worker_snapshot.id,
-            head_sha: receipt.head_sha.clone(),
-            event: receipt.event.clone(),
-            body_hash: "stale-worker-hash".to_string(),
-            comment_count: 0,
-            created_at: stale_worker_snapshot.updated_at,
-        })
+        .record_project_review_submission_intent(
+            project_id,
+            ProjectReviewSubmissionIntent {
+                job_id: stale_worker_snapshot.id,
+                head_sha: receipt.head_sha.clone(),
+                event: receipt.event.clone(),
+                body_hash: "stale-worker-hash".to_string(),
+                comment_count: 0,
+                created_at: stale_worker_snapshot.updated_at,
+            },
+        )
         .await
         .expect("record intent");
     let completed = store

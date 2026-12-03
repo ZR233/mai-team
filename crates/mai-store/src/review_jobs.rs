@@ -668,14 +668,17 @@ impl MaiStore {
 
     pub async fn record_project_review_submission_intent(
         &self,
+        project_id: ProjectId,
         intent: ProjectReviewSubmissionIntent,
     ) -> Result<ProjectReviewSubmissionAdmission> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || record_submission_intent_on_path(&path, intent))
-            .await
-            .map_err(|error| {
-                StoreError::InvalidConfig(format!("review submission intent task failed: {error}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            record_submission_intent_on_path(&path, project_id, intent)
+        })
+        .await
+        .map_err(|error| {
+            StoreError::InvalidConfig(format!("review submission intent task failed: {error}"))
+        })?
     }
 
     pub async fn record_project_review_submission_receipt(
@@ -989,12 +992,14 @@ fn recover_jobs_on_path(path: &Path, now: DateTime<Utc>) -> Result<usize> {
 
 fn record_submission_intent_on_path(
     path: &Path,
+    project_id: ProjectId,
     intent: ProjectReviewSubmissionIntent,
 ) -> Result<ProjectReviewSubmissionAdmission> {
     let mut connection = open_review_job_connection(path)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing = load_job(&transaction, intent.job_id)?
+        .filter(|job| job.project_id == project_id.to_string() && job.head_sha == intent.head_sha)
         .ok_or_else(|| StoreError::InvalidConfig("review job not found".to_string()))?;
     if let Some(receipt) = existing.submission_receipt_json.as_deref() {
         return Ok(ProjectReviewSubmissionAdmission::Submitted(

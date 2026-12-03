@@ -497,14 +497,17 @@ mod tests {
         .expect("record reviewer turn");
         let submitted_at = started_at + TimeDelta::minutes(4);
         store
-            .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-                job_id,
-                head_sha: active_job.head_sha.clone(),
-                event: ProjectReviewDecision::Approve,
-                body_hash: format!("hash-{pr}"),
-                comment_count: 0,
-                created_at: started_at,
-            })
+            .record_project_review_submission_intent(
+                project_id,
+                ProjectReviewSubmissionIntent {
+                    job_id,
+                    head_sha: active_job.head_sha.clone(),
+                    event: ProjectReviewDecision::Approve,
+                    body_hash: format!("hash-{pr}"),
+                    comment_count: 0,
+                    created_at: started_at,
+                },
+            )
             .await
             .expect("record intent");
         let job = store
@@ -827,14 +830,17 @@ mod tests {
         .await
         .expect("record reviewer turn");
         store
-            .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-                job_id: job.id,
-                head_sha: job.head_sha.clone(),
-                event: ProjectReviewDecision::Approve,
-                body_hash: "hash-2043".to_string(),
-                comment_count: 0,
-                created_at: started_at,
-            })
+            .record_project_review_submission_intent(
+                project_id,
+                ProjectReviewSubmissionIntent {
+                    job_id: job.id,
+                    head_sha: job.head_sha.clone(),
+                    event: ProjectReviewDecision::Approve,
+                    body_hash: "hash-2043".to_string(),
+                    comment_count: 0,
+                    created_at: started_at,
+                },
+            )
             .await
             .expect("record uncertain submission intent");
         let live_recovery_at = started_at + TimeDelta::minutes(2);
