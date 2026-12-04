@@ -7,7 +7,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use mai_protocol::{AgentDetail, AgentId, Turn, TurnState};
+use mai_protocol::{
+    AgentDetail, AgentId, InputId, ThreadItem, ThreadToolItem, ThreadToolState, ThreadTurnPage,
+    Turn, TurnState,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout as with_timeout};
@@ -110,6 +113,7 @@ pub struct ProbeCallFacts {
     pub expected_call_id: String,
     /// 真实工具历史 是否存在（不存在说明 fixture 没发、被拒或 turn 提前结束）。
     pub observed: bool,
+    /// 已完成的工具结果。取消或未完成的调用没有成败结论。
     pub success: Option<bool>,
     pub output_preview: String,
     pub output: String,
@@ -134,11 +138,6 @@ impl ProbeOutcome {
     pub fn call(&self, index: usize) -> Option<&ProbeCallFacts> {
         self.calls.get(index)
     }
-
-    /// 是否全部期望调用都被观察到。
-    pub fn all_observed(&self) -> bool {
-        self.calls.iter().all(|call| call.observed)
-    }
 }
 
 /// 观察目标。
@@ -161,9 +160,13 @@ pub struct TurnWatch {
 impl TurnWatch {
     /// 是否已进入终态。
     pub fn terminal(&self) -> bool {
-        self.turn
-            .as_ref()
-            .is_some_and(|turn| turn.state.is_terminal())
+        self.turn.as_ref().is_some_and(|turn| match &turn.state {
+            TurnState::Queued(_) | TurnState::Running(_) => false,
+            TurnState::Completed(_)
+            | TurnState::Cancelled(_)
+            | TurnState::Failed(_)
+            | TurnState::BudgetLimited(_) => true,
+        })
     }
 
     /// 终态是否为取消。
@@ -184,7 +187,7 @@ impl TurnWatch {
 }
 
 /// 发送 probe；返回受理的输入身份。
-pub async fn send(host: &RuntimeHost, agent_id: AgentId, probe: &Probe) -> Result<String> {
+pub async fn send(host: &RuntimeHost, agent_id: AgentId, probe: &Probe) -> Result<InputId> {
     host.runtime
         .send_message(agent_id, probe.message()?, Vec::new())
         .await
@@ -250,74 +253,6 @@ pub async fn run(
     collect(host, agent_id, probe, &input_id, watched).await
 }
 
-/// 按 probe 的 call id 找到原始 Turn，等待工具终态结果。
-///
-/// 用于 `spawn_agent` 交付给 child 的初始消息：那条 turn 不是驱动发送的，没有驱动侧输入
-/// 身份，但工具调用 id 仍由 fixture 固定为 `call_<probe_id>_<序号>`，判定照样精确。
-pub async fn collect_latest(
-    host: &RuntimeHost,
-    agent_id: AgentId,
-    probe: &Probe,
-    limit: Duration,
-) -> Result<ProbeOutcome> {
-    let deadline = tokio::time::Instant::now() + limit;
-    let expected_call = format!("call_{}_0", probe.probe_id());
-    loop {
-        let detail = host.agent_detail(agent_id).await?;
-        let history = host
-            .runtime
-            .thread_turns(agent_id.to_string(), None, 50)
-            .await?;
-        // 后台工具完成会投递 inbox 并触发新 Turn；不能随“最近终态”切走原调用。
-        let original = history.turns.iter().find(|entry| {
-            entry
-                .items
-                .iter()
-                .filter_map(|item| item.tool())
-                .any(|tool| {
-                    tool.invocation()
-                        .call_id()
-                        .unwrap_or_else(|| tool.invocation().tool_call_id())
-                        == expected_call
-                })
-        });
-        if let Some(turn) = original
-            .map(|entry| entry.turn.clone())
-            .filter(|turn| turn.state.is_terminal())
-        {
-            let watched = TurnWatch {
-                state: turn_state_label(&turn.state).to_string(),
-                turn: Some(turn.clone()),
-                thread_status: format!("{:?}", detail.thread.status),
-            };
-            let outcome = collect(
-                host,
-                agent_id,
-                probe,
-                turn.input_id.as_deref().unwrap_or_default(),
-                watched,
-            )
-            .await?;
-            // Turn 终态和工具投影可能分次可见；调用开始不能代替工具终态结果。
-            if (outcome.all_observed() && outcome.calls.iter().all(|call| call.success.is_some()))
-                || tokio::time::Instant::now() >= deadline
-            {
-                return Ok(outcome);
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(error(
-                "probe_latest_timeout",
-                format!(
-                    "等待 Agent {agent_id} 完成 probe {} 超时 {limit:?}",
-                    probe.probe_id()
-                ),
-            ));
-        }
-        sleep(POLL_INTERVAL).await;
-    }
-}
-
 /// 收集已受理 turn 的工具历史（不重新发送）。
 pub async fn collect(
     host: &RuntimeHost,
@@ -326,61 +261,42 @@ pub async fn collect(
     input_id: &str,
     watched: TurnWatch,
 ) -> Result<ProbeOutcome> {
-    let turn_id = watched.turn.as_ref().map(|turn| turn.id.clone());
-    // 持久历史是执行事实的唯一来源；有界诊断 trace 不承担验收或会话恢复责任。
-    let history = host
+    let turn_id = watched
+        .turn
+        .as_ref()
+        .ok_or_else(|| {
+            error(
+                "turn_not_observed",
+                format!("未观察到输入 {input_id} 的轮次"),
+            )
+        })?
+        .id
+        .clone();
+    // 按已观察到的轮次和受理输入读取产品持久历史。
+    let history: ThreadTurnPage = host
         .runtime
         .thread_turns(agent_id.to_string(), None, 50)
         .await
         .map_err(|cause| error("tool_history_unreadable", cause.to_string()))?;
-    let tools = history
+    let entry = history
         .turns
         .iter()
-        .filter(|turn| turn_id.as_ref().is_none_or(|id| turn.turn.id == *id))
-        .flat_map(|turn| turn.items.iter())
-        .filter_map(|item| item.tool())
-        .collect::<Vec<_>>();
-    let expected_ids = (0..probe.tool_count())
-        .map(|index| format!("call_{}_{index}", probe.probe_id()))
-        .collect::<Vec<_>>();
-    let mut calls = Vec::with_capacity(probe.tool_count());
-    for (index, call) in probe.tools.iter().enumerate() {
-        let expected_call_id = expected_ids[index].clone();
-        let observed = tools.iter().find(|tool| {
-            tool.invocation()
-                .call_id()
-                .unwrap_or_else(|| tool.invocation().tool_call_id())
-                == expected_call_id
-        });
-        let output = observed
-            .map(|tool| {
-                tool.terminal_output()
-                    .map(|output| output.result())
-                    .or_else(|| tool.state().failure())
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-            .unwrap_or_default();
-        calls.push(ProbeCallFacts {
-            index,
-            name: call.name.clone(),
-            expected_call_id,
-            observed: observed.is_some(),
-            success: observed
-                .filter(|tool| tool.state().is_terminal())
-                .map(|tool| matches!(tool.state(), pl_protocol::ThreadToolState::Succeeded(_))),
-            output_preview: output.chars().take(2048).collect(),
-            output,
-        });
-    }
-    let unexpected_traces = tools
+        .find(|entry| entry.turn.id == turn_id && entry.turn.input_id.as_deref() == Some(input_id))
+        .ok_or_else(|| {
+            error(
+                "turn_history_missing",
+                format!("持久历史没有输入 {input_id} 的轮次 {turn_id}"),
+            )
+        })?;
+    let calls = collect_tool_calls(probe, &entry.items);
+    let unexpected_traces = entry
+        .items
         .iter()
+        .filter_map(ThreadItem::tool)
         .filter(|tool| {
-            !expected_ids.iter().any(|id| {
-                tool.invocation()
-                    .call_id()
-                    .unwrap_or_else(|| tool.invocation().tool_call_id())
-                    == id
+            !calls.iter().any(|call| {
+                call.expected_call_id == provider_call_id(tool)
+                    && call.name == tool.invocation().name()
             })
         })
         .map(|tool| {
@@ -390,17 +306,83 @@ pub async fn collect(
                 tool.invocation().name()
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
     Ok(ProbeOutcome {
         probe_id: probe.probe_id().to_string(),
         input_id: input_id.to_string(),
-        turn_id,
+        turn_id: Some(turn_id),
         turn_state: watched.state.clone(),
         terminal: watched.terminal(),
         thread_status: watched.thread_status,
         calls,
         unexpected_traces,
     })
+}
+
+/// 读取 Mai 时间线内有对应 fixture 身份及工具名的调用。
+pub fn collect_tool_calls(probe: &Probe, items: &[ThreadItem]) -> Vec<ProbeCallFacts> {
+    probe
+        .tools
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            let expected_call_id = format!("call_{}_{index}", probe.probe_id());
+            let observed = items.iter().filter_map(ThreadItem::tool).find(|tool| {
+                provider_call_id(tool) == expected_call_id && tool.invocation().name() == call.name
+            });
+            let output = observed
+                .and_then(|tool| {
+                    tool.terminal_output()
+                        .map(|output| output.result())
+                        .or_else(|| match tool.state() {
+                            ThreadToolState::Denied(state) => Some(state.reason.as_str()),
+                            ThreadToolState::Cancelled(state) => Some(state.reason.as_str()),
+                            ThreadToolState::Queued(_)
+                            | ThreadToolState::Started(_)
+                            | ThreadToolState::Streaming(_)
+                            | ThreadToolState::AwaitingApproval(_)
+                            | ThreadToolState::Approved(_)
+                            | ThreadToolState::Running(_)
+                            | ThreadToolState::Cancelling(_)
+                            | ThreadToolState::Succeeded(_)
+                            | ThreadToolState::Failed(_)
+                            | ThreadToolState::Interrupted(_) => tool.state().failure(),
+                        })
+                })
+                .unwrap_or_default()
+                .to_owned();
+            let success = observed.and_then(|tool| match tool.state() {
+                ThreadToolState::Succeeded(_) => Some(true),
+                ThreadToolState::Failed(_) | ThreadToolState::Denied(_) => Some(false),
+                ThreadToolState::Queued(_)
+                | ThreadToolState::Started(_)
+                | ThreadToolState::Streaming(_)
+                | ThreadToolState::AwaitingApproval(_)
+                | ThreadToolState::Approved(_)
+                | ThreadToolState::Running(_)
+                | ThreadToolState::Cancelling(_)
+                | ThreadToolState::Cancelled(_)
+                | ThreadToolState::Interrupted(_) => None,
+            });
+            ProbeCallFacts {
+                index,
+                name: call.name.clone(),
+                expected_call_id,
+                observed: observed.is_some(),
+                success,
+                output_preview: output.chars().take(2048).collect(),
+                output,
+            }
+        })
+        .collect()
+}
+
+fn provider_call_id(tool: &ThreadToolItem) -> &str {
+    let invocation = tool.invocation();
+    invocation
+        .call_id
+        .as_deref()
+        .unwrap_or(invocation.tool_call_id())
 }
 
 /// 读取某个输入当前的 turn 状态快照。
@@ -417,7 +399,18 @@ pub async fn snapshot(host: &RuntimeHost, agent_id: AgentId, input_id: &str) -> 
         .last_turn
         .clone()
         .filter(|turn| turn.input_id.as_deref() == Some(input_id));
-    let turn = active.or(last);
+    let mut turn = active.or(last);
+    if turn.is_none() && detail.summary.last_turn.is_some() {
+        let history: ThreadTurnPage = host
+            .runtime
+            .thread_turns(agent_id.to_string(), None, 50)
+            .await?;
+        turn = history
+            .turns
+            .into_iter()
+            .map(|entry| entry.turn)
+            .find(|turn| turn.input_id.as_deref() == Some(input_id));
+    }
     let thread_status = detail
         .summary
         .runtime

@@ -210,17 +210,13 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         &self,
         agent_id: AgentId,
         call_id: &str,
-        artifact_id: &str,
+        selection: agents::ArtifactSelection<'_>,
     ) -> Result<Option<ToolOutputArtifactInfo>> {
         if let Some(resident) = self.resident_thread(agent_id) {
-            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
-                .await?;
+            crate::session_history::flush_resident_history(&resident).await?;
         }
-        let store = self.session_history.open(agent_id).await?;
-        let result =
-            agents::find_tool_output_artifact(&store, agent_id, call_id, artifact_id).await;
-        store.release().await?;
-        result
+        let reader = self.session_history.read(agent_id).await?;
+        agents::find_tool_output_artifact(&reader, agent_id, call_id, selection).await
     }
 
     fn tool_output_artifact_file_path(
@@ -234,35 +230,6 @@ impl agents::AgentObservabilityOps for AgentRuntime {
     }
 }
 
-impl agents::AgentUpdateOps for AgentRuntime {
-    fn agent(
-        &self,
-        agent_id: AgentId,
-    ) -> impl std::future::Future<Output = Result<Arc<AgentRecord>>> + Send {
-        AgentRuntime::agent(self, agent_id)
-    }
-
-    async fn resolve_provider(
-        &self,
-        role: AgentRole,
-        provider_id: Option<&str>,
-        model: Option<&str>,
-    ) -> Result<pl_model::config::ResolvedModelRoute> {
-        self.resolve_role_provider_selection(role, provider_id, model)
-            .await
-    }
-
-    async fn persist_agent(&self, agent: Arc<AgentRecord>) -> Result<()> {
-        AgentRuntime::persist_agent(self, &agent).await
-    }
-
-    async fn publish_agent_updated(&self, agent: AgentSummary) {
-        self.events
-            .publish(MaiProductEventKind::AgentUpdated { agent })
-            .await;
-    }
-}
-
 impl agents::AgentCreateOps for AgentRuntime {
     fn default_docker_image(&self) -> String {
         self.deps.docker.image().to_string()
@@ -273,7 +240,7 @@ impl agents::AgentCreateOps for AgentRuntime {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> Result<pl_model::config::ResolvedModelRoute> {
+    ) -> Result<any_agent::model::ResolvedModelRoute> {
         self.resolve_role_provider_selection(role, provider_id, model)
             .await
     }

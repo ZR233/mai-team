@@ -22,7 +22,9 @@ pub(crate) use uuid::Uuid;
 
 use thiserror::Error;
 
+mod any_agent_migration;
 mod artifacts;
+pub use any_agent_migration::{AnyAgentProductMigration, migrate_any_agent_product_copy};
 mod cleanup_tasks;
 mod config_document;
 mod convert;
@@ -66,7 +68,7 @@ pub use review_jobs::{
     ProjectReviewCiPendingSkipResult, ProjectReviewCiWatchEnqueueResult,
     ProjectReviewDiscoveryAdmission, ProjectReviewJobEnqueueDisposition,
     ProjectReviewJobEnqueueResult, ProjectReviewReviewableJobEnqueueResult,
-    REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS,
+    ProjectReviewSubmissionAdmission, REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS,
 };
 pub use sqlite_busy::is_retryable_sqlite_error;
 pub use store::MaiStore;

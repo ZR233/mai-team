@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::eligibility::EvaluatedProjectReviewPr;
 use crate::{Result, RuntimeError};
 
-const CI_WATCH_BATCH_SIZE: usize = 100;
+const CI_WATCH_BATCH_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProjectReviewCiWatchAdmission {
@@ -164,7 +164,7 @@ async fn reconcile_project_review_ci_watch(
                 head_sha = %watch.head_sha,
                 "failed to recheck project review CI watch: {error}"
             );
-            reschedule_watch(ops, watch, now).await;
+            reschedule_watch(ops, watch, retry_check_at(now, &error), now).await;
             return;
         }
     };
@@ -173,12 +173,12 @@ async fn reconcile_project_review_ci_watch(
         Some(ProjectReviewSkipReason::CiPending) => {
             if let Some(head_sha) = evaluated.head_sha {
                 if head_sha == watch.head_sha {
-                    reschedule_watch(ops, watch, now).await;
+                    reschedule_watch(ops, watch, next_check_at(now), now).await;
                 } else {
                     replace_watch_head(ops, watch, head_sha, now).await;
                 }
             } else {
-                reschedule_watch(ops, watch, now).await;
+                reschedule_watch(ops, watch, next_check_at(now), now).await;
             }
         }
         None => {
@@ -197,7 +197,7 @@ async fn reconcile_project_review_ci_watch(
                         pr = watch.pr,
                         "failed to enqueue eligible project review CI watch: {error}"
                     );
-                    reschedule_watch(ops, watch, now).await;
+                    reschedule_watch(ops, watch, retry_check_at(now, &error), now).await;
                 }
             }
         }
@@ -232,10 +232,11 @@ async fn replace_watch_head(
 async fn reschedule_watch(
     ops: &impl ProjectReviewCiWatchOps,
     watch: ProjectReviewCiWatch,
+    next_check_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) {
     if let Err(error) = ops
-        .reschedule_project_review_ci_watch(watch.clone(), next_check_at(now), now)
+        .reschedule_project_review_ci_watch(watch.clone(), next_check_at, now)
         .await
     {
         tracing::warn!(
@@ -260,8 +261,32 @@ fn next_check_at(now: DateTime<Utc>) -> DateTime<Utc> {
     now + TimeDelta::seconds(super::PROJECT_REVIEW_CI_WATCH_INTERVAL_SECS as i64)
 }
 
+fn retry_check_at(now: DateTime<Utc>, error: &RuntimeError) -> DateTime<Utc> {
+    if let RuntimeError::GithubUnavailable {
+        status,
+        retry_after: Some(retry_after),
+        ..
+    } = error
+        && matches!(
+            *status,
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        // 冷却从失败返回时开始，不能用耗时批次的起点缩短服务端等待时间。
+        let failed_at = now.max(Utc::now());
+        let provider_check_at = TimeDelta::from_std(*retry_after)
+            .ok()
+            .and_then(|delay| failed_at.checked_add_signed(delay))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        return next_check_at(failed_at).max(provider_check_at);
+    }
+    next_check_at(now)
+}
+
 #[cfg(test)]
 mod tests {
+    mod scheduling;
+
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -288,9 +313,16 @@ mod tests {
         async fn load_due_project_review_ci_watches(
             &self,
             _now: DateTime<Utc>,
-            _limit: usize,
+            limit: usize,
         ) -> Result<Vec<ProjectReviewCiWatch>> {
-            Ok(self.due.lock().expect("due lock").clone())
+            Ok(self
+                .due
+                .lock()
+                .expect("due lock")
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect())
         }
 
         async fn evaluate_project_review_pr(

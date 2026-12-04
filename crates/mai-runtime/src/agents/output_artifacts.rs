@@ -1,43 +1,96 @@
-//! 从 PL 的正式工具结果读取附件收据；不写入或回退到旧产品 trace 表。
+//! 从 SDK 已提交的工具结果校验附件下载授权。
 
 use mai_protocol::{AgentId, ToolOutputArtifactInfo};
-use pl_core::{
-    persistence::{SqliteSessionStore, ThreadEffectQuery},
-    thread::ToolDelivery,
+use mai_sessions::SessionReadLease;
+
+use crate::{
+    Result, RuntimeError,
+    session_history::{EffectWindow, effects_before},
+    thread_projection::artifact_receipt,
 };
-use serde::Deserialize;
 
-use crate::{Result, RuntimeError};
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ArtifactManifest {
-    output_artifacts: Vec<ToolOutputArtifactInfo>,
+#[derive(Clone, Copy)]
+pub(crate) enum ArtifactSelection<'a> {
+    ById(&'a str),
+    OnlyGithub,
 }
 
-/// 逐页查询不可变历史；只接受受信任工具的正式 payload，并校验 Agent、调用和附件身份。
+/// `write_stdin` 的附件可由原 exec 的调用 ID 读取。目标任务必须在同一份历史中确认为该 exec 的 SDK 任务。
 pub(crate) async fn find(
-    store: &SqliteSessionStore,
+    reader: &SessionReadLease,
     agent_id: AgentId,
     call_id: &str,
-    artifact_id: &str,
+    selection: ArtifactSelection<'_>,
 ) -> Result<Option<ToolOutputArtifactInfo>> {
-    let mut before_sequence = None;
-    loop {
-        let page = store
-            .query_thread_effects(
-                &agent_id.to_string(),
-                ThreadEffectQuery {
-                    before_sequence,
-                    limit: 64,
-                },
-            )
-            .await?;
-        for effect in page.effects {
-            for delivery in effect.deliveries.iter().rev() {
-                if let Some(artifact) = receipt(delivery, agent_id, call_id, artifact_id)? {
-                    return Ok(Some(artifact));
+    if reader.agent_id() != agent_id {
+        return Err(RuntimeError::InvalidInput(
+            "附件读取租约属于另一个 Agent".into(),
+        ));
+    }
+    if let Some(delivery) = reader.tool_delivery(call_id).await?
+        && let Some(receipt) = artifact_receipt(&delivery)?
+        && receipt.target_task.is_none()
+    {
+        let selected_id = match selection {
+            ArtifactSelection::ById(id) => Some(id),
+            ArtifactSelection::OnlyGithub => match receipt.artifacts.as_slice() {
+                [artifact] if delivery.tool_id == "github_api_request" => {
+                    Some(artifact.id.as_str())
                 }
+                _ => None,
+            },
+        };
+        if let Some(id) = selected_id
+            && let Some(artifact) = receipt.find(agent_id, call_id, id, None)?
+        {
+            return Ok(Some(artifact));
+        }
+    }
+
+    let ArtifactSelection::ById(artifact_id) = selection else {
+        return Ok(None);
+    };
+    let mut before_sequence = None;
+    let mut targets = std::collections::BTreeMap::new();
+    let mut candidates = Vec::new();
+    loop {
+        let page = effects_before(
+            reader,
+            EffectWindow {
+                before_sequence,
+                limit: 64,
+            },
+        )
+        .await?;
+        for event in &page.effects {
+            let effect = &event.effect;
+            for task in effect.tasks.iter().filter(|task| {
+                task.tool_id == "exec_command" && (task.call_id == call_id || task.id == call_id)
+            }) {
+                targets
+                    .entry(event.runtime_epoch)
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .insert(task.id.clone(), task.call_id.clone());
+            }
+            for delivery in effect.deliveries.iter() {
+                if delivery.tool_id == "github_api_request" && delivery.call_id != call_id {
+                    continue;
+                }
+                if let Some(receipt) = artifact_receipt(delivery)?
+                    && receipt
+                        .artifacts
+                        .iter()
+                        .any(|artifact| artifact.id == artifact_id)
+                {
+                    candidates.push((event.runtime_epoch, receipt));
+                }
+            }
+        }
+        for (epoch, receipt) in &candidates {
+            if let Some(artifact) =
+                receipt.find(agent_id, call_id, artifact_id, targets.get(epoch))?
+            {
+                return Ok(Some(artifact));
             }
         }
         match page.next_before_sequence {
@@ -47,170 +100,203 @@ pub(crate) async fn find(
     }
 }
 
-fn receipt(
-    delivery: &ToolDelivery,
-    agent_id: AgentId,
-    call_id: &str,
-    artifact_id: &str,
-) -> Result<Option<ToolOutputArtifactInfo>> {
-    let payload = delivery.output.payload();
-    match (
-        delivery.tool_id.as_str(),
-        payload.format(),
-        payload.version(),
-    ) {
-        ("github_api_request", "mai.github-api-result", 1) if delivery.call_id == call_id => {}
-        // 后台命令的 write_stdin 结果仍以原始 exec call_id 标识输出文件。
-        ("exec" | "write_stdin", "pl.tool.exec", 1) => {}
-        _ => return Ok(None),
-    }
-    let manifest: ArtifactManifest = serde_json::from_str(payload.content())
-        .map_err(|error| RuntimeError::InvalidInput(format!("工具附件收据损坏: {error}")))?;
-    for artifact in manifest.output_artifacts {
-        if artifact.id == artifact_id && artifact.call_id == call_id {
-            if artifact.agent_id != agent_id {
-                return Err(RuntimeError::InvalidInput(
-                    "工具附件的 Agent 身份不一致".to_owned(),
-                ));
-            }
-            return Ok(Some(artifact));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pl_core::{
+    use any_agent::{
+        AgentHost, ModelStepLimit, Tool, ToolDefinition,
         context::OpaquePayload,
-        persistence::SqliteSessionOptions,
-        thread::{ThreadEffectBatch, ToolDeliveryTarget, ToolOutcome},
-        tool::ToolOutput,
+        model::{
+            DynModelSession, ModelError, ModelRequest, ModelSession, ModelStepOutput,
+            ModelToolCall, PreparedModelCall,
+        },
+        thread::TurnInput,
+        tool::{
+            ToolOutput,
+            opaque::{CallContext, Registration, RuntimeTool, ToolError},
+        },
     };
-    use pretty_assertions::assert_eq;
-    use std::sync::Arc;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    struct FixturePlan(Vec<ModelToolCall>);
+    impl ModelSession for FixturePlan {
+        async fn prepare(
+            &mut self,
+            request: ModelRequest,
+        ) -> std::result::Result<PreparedModelCall, ModelError> {
+            let tool_calls = std::mem::take(&mut self.0);
+            Ok(PreparedModelCall::new(async move {
+                Ok(ModelStepOutput {
+                    attempt_id: request.attempt_id,
+                    base_context_revision: request.context.revision,
+                    content: vec![],
+                    tool_calls,
+                    turn_action: Default::default(),
+                    private_context: None,
+                    usage: Default::default(),
+                })
+            }))
+        }
+        async fn close(&mut self) -> std::result::Result<(), ModelError> {
+            Ok(())
+        }
+    }
+
+    struct FixtureOutput(ToolDefinition, Value);
+    impl Tool for FixtureOutput {
+        type Input = OpaquePayload;
+        type Context = CallContext;
+        type Output = ToolOutput;
+        type Error = ToolError;
+        fn definition(&self) -> &ToolDefinition {
+            &self.0
+        }
+        async fn execute(
+            &self,
+            _: Self::Input,
+            _: Self::Context,
+        ) -> std::result::Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::from_data(self.1.clone(), vec![]))
+        }
+    }
 
     #[tokio::test]
-    async fn native_github_and_background_command_receipts_survive_reopen_without_legacy_traces() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("history.sqlite");
+    async fn committed_actions_and_stdin_downloads_keep_the_original_call_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
         let agent = AgentId::new_v4();
-        let other = AgentId::new_v4();
-        let github = artifact(agent, "github-call", "github-log");
-        let command = artifact(agent, "exec-call", "stdout");
-        let store = SqliteSessionStore::open(SqliteSessionOptions { path: path.clone() })
-            .await
-            .unwrap();
-        let effect = ThreadEffectBatch {
-            thread_id: agent.to_string(),
-            sequence: 1,
-            deliveries: Arc::from([
-                delivery(
-                    "github_api_request",
-                    "github-call",
-                    "mai.github-api-result",
-                    &github,
-                ),
-                delivery("write_stdin", "poll-call", "pl.tool.exec", &command),
-            ]),
-            ..Default::default()
+        let artifact = |call: &str, id: &str| ToolOutputArtifactInfo {
+            id: id.into(),
+            call_id: call.into(),
+            agent_id: agent,
+            name: "log.txt".into(),
+            stream: "stdout".into(),
+            size_bytes: 23,
+            created_at: mai_protocol::now(),
         };
-        store
-            .register_resource(
-                &agent.to_string(),
-                "thread-commit.00000000000000000001",
-                effect.encode().unwrap(),
-            )
-            .unwrap();
-        store.flush().await.unwrap();
-        store.shutdown().await.unwrap();
-        let store = SqliteSessionStore::open(SqliteSessionOptions { path })
+        let github = artifact("github", "actions-log");
+        let stdout = artifact("task:origin", "exec-log");
+        let mut calls = Vec::new();
+        let mut registrations = Vec::new();
+        for (call, tool, result) in [
+            ("origin", "exec_command", json!({"stdout":"start"})),
+            (
+                "poll",
+                "write_stdin",
+                json!({"targetTaskId":"task:origin", "outputArtifacts":[&stdout]}),
+            ),
+            (
+                "github",
+                "github_api_request",
+                json!({"outputArtifacts":[&github]}),
+            ),
+        ] {
+            calls.push(ModelToolCall {
+                call_id: call.into(),
+                tool_id: tool.into(),
+                arguments: OpaquePayload::new("application/json", 1, "{}").unwrap(),
+                presentation_contract: None,
+                rejection: None,
+            });
+            let definition =
+                ToolDefinition::json(tool, "测试固定的输出收据", json!({"type":"object"})).unwrap();
+            registrations.push(
+                Registration::prepare(tool.into(), definition.clone(), false)
+                    .unwrap()
+                    .attach(RuntimeTool::new(FixtureOutput(definition, result)))
+                    .foreground_coexisting(),
+            );
+        }
+        let store = mai_sessions::SessionStores::new(directory.path().to_owned());
+        let lease = store.open(agent).await.unwrap();
+        let host = AgentHost::start_current(
+            agent.to_string(),
+            Some(DynModelSession::new(FixturePlan(calls))),
+        )
+        .unwrap();
+        lease.attach(&host).await.unwrap();
+        host.register_tools(registrations).await.unwrap();
+        host.run_turn(TurnInput {
+            turn_id: "review-turn".into(),
+            attempt_prefix: "review".into(),
+            content: vec![],
+            max_model_steps: ModelStepLimit::Limited(1.try_into().unwrap()),
+            cancellation: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+        lease.flush_history().await.unwrap();
+        let reader = store.read(agent).await.unwrap();
+        let value = find(&reader, agent, "github", ArtifactSelection::OnlyGithub)
             .await
             .unwrap();
-        for expected in [github, command] {
-            let actual = find(&store, agent, &expected.call_id, &expected.id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(actual).unwrap(),
+        pretty_assertions::assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::to_value(&github).unwrap()
+        );
+        drop(reader);
+        lease.close().await.unwrap();
+        let reopened = mai_sessions::SessionStores::new(directory.path().to_owned());
+        let reader = reopened.read(agent).await.unwrap();
+        let value = find(&reader, agent, "github", ArtifactSelection::OnlyGithub)
+            .await
+            .unwrap();
+        pretty_assertions::assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::to_value(&github).unwrap()
+        );
+        for (call, selection) in [
+            ("origin", ArtifactSelection::OnlyGithub),
+            ("poll", ArtifactSelection::OnlyGithub),
+            ("github", ArtifactSelection::ById("exec-log")),
+        ] {
+            assert!(
+                find(&reader, agent, call, selection)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for expected in [github, stdout] {
+            let value = find(
+                &reader,
+                agent,
+                &expected.call_id,
+                ArtifactSelection::ById(&expected.id),
+            )
+            .await
+            .unwrap();
+            pretty_assertions::assert_eq!(
+                serde_json::to_value(value).unwrap(),
                 serde_json::to_value(expected).unwrap()
             );
         }
         assert!(
-            find(&store, other, "github-call", "github-log")
+            find(
+                &reader,
+                agent,
+                "origin",
+                ArtifactSelection::ById("exec-log")
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            find(&reader, agent, "poll", ArtifactSelection::ById("exec-log"))
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            find(&store, agent, "wrong-call", "github-log")
-                .await
-                .unwrap()
-                .is_none()
+            find(
+                &reader,
+                AgentId::new_v4(),
+                "github",
+                ArtifactSelection::OnlyGithub
+            )
+            .await
+            .is_err()
         );
-        assert!(
-            find(&store, agent, "github-call", "wrong-id")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        store.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn untrusted_outputs_and_wrong_agent_receipts_cannot_authorize_file_reads() {
-        let agent = AgentId::new_v4();
-        let artifact = artifact(AgentId::new_v4(), "call", "artifact");
-        let untrusted = delivery("save_task_plan", "call", "application/json", &artifact);
-        assert!(
-            receipt(&untrusted, agent, "call", "artifact")
-                .unwrap()
-                .is_none()
-        );
-        let corrupt = delivery(
-            "github_api_request",
-            "call",
-            "mai.github-api-result",
-            &artifact,
-        );
-        assert!(receipt(&corrupt, agent, "call", "artifact").is_err());
-    }
-
-    fn artifact(agent_id: AgentId, call_id: &str, id: &str) -> ToolOutputArtifactInfo {
-        ToolOutputArtifactInfo {
-            id: id.to_owned(),
-            call_id: call_id.to_owned(),
-            agent_id,
-            name: "evidence.txt".to_owned(),
-            stream: "response".to_owned(),
-            size_bytes: 100,
-            created_at: mai_protocol::now(),
-        }
-    }
-
-    fn delivery(
-        tool: &str,
-        call: &str,
-        format: &str,
-        artifact: &ToolOutputArtifactInfo,
-    ) -> ToolDelivery {
-        ToolDelivery {
-            target: ToolDeliveryTarget::CallResult,
-            call_id: call.to_owned(),
-            tool_id: tool.to_owned(),
-            output: ToolOutput::new(
-                OpaquePayload::new(
-                    format,
-                    1,
-                    serde_json::json!({"outputArtifacts": [artifact]}).to_string(),
-                )
-                .unwrap(),
-                vec![],
-            ),
-            delivered_context: vec![],
-            outcome: ToolOutcome::Succeeded,
-        }
     }
 }

@@ -1,230 +1,270 @@
-//! 会话独占 writer 的装配、排空和退役；不同 Agent 的 I/O 不持有同一把目录锁。
+//! 服务停止准入和按 Agent 分开的写端、冷读与清理租约。
 
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use mai_protocol::AgentId;
-use pl_core::persistence::{SessionStoreError, SqliteSessionOptions, SqliteSessionStore};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use any_agent::{
+    context::ResourceReference,
+    model::InferenceBillingRecord,
+    thread::{ToolDelivery, TurnRecord, cold::DurableToolTask},
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock};
+use uuid::Uuid as AgentId;
 
-use super::lease::{LeaseOwner, SessionLease};
+use crate::{
+    BillingEntry, BillingQuery, HistoryPage, HistoryQuery, Result, SessionReadLease,
+    SessionStoreError, billing,
+    layout::{LAYOUT, Paths},
+    lease::{SessionLease, Writer},
+    read::ReadGuard,
+    sink::Budget,
+};
 
+/// 新布局的会话目录。Agent 装配者应先获取独占租约，再创建 SDK owner。
 #[derive(Debug)]
-pub(super) struct SessionDirectory {
+pub struct SessionStores {
     root: PathBuf,
-    entries: Mutex<HashMap<AgentId, Arc<SessionSlot>>>,
     closing: AtomicBool,
+    admission: Arc<RwLock<()>>,
+    slots: Mutex<HashMap<AgentId, Arc<Slot>>>,
+    budget: Arc<Budget>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct SessionSlot {
-    state: AsyncMutex<SlotState>,
-    pub(super) changed: Notify,
+pub(super) struct Slot {
+    pub access: Arc<RwLock<()>>,
+    pub writer: AsyncMutex<Option<Arc<Writer>>>,
 }
 
-#[derive(Debug, Default)]
-enum SlotState {
-    #[default]
-    Empty,
-    Open {
-        store: SqliteSessionStore,
-        users: Weak<LeaseOwner>,
-    },
-    Removed,
-}
-
-impl SessionDirectory {
-    pub(super) fn new(root: PathBuf) -> Self {
+impl SessionStores {
+    /// `root` 为宿主配置的会话根。打开、读取和保留期操作只访问 `any-agent-v1` 子布局。
+    pub fn new(root: PathBuf) -> Self {
         Self {
-            root,
-            entries: Mutex::new(HashMap::new()),
+            root: root.join(LAYOUT),
             closing: AtomicBool::new(false),
+            admission: Arc::default(),
+            slots: Mutex::default(),
+            budget: Arc::default(),
         }
     }
 
-    fn slot(&self, id: AgentId) -> Arc<SessionSlot> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(id)
-            .or_default()
-            .clone()
-    }
-
-    fn remove(&self, id: AgentId, slot: &Arc<SessionSlot>) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entries
-            .get(&id)
-            .is_some_and(|entry| Arc::ptr_eq(entry, slot))
-        {
-            entries.remove(&id);
-        }
-        slot.changed.notify_waiters();
-    }
-
-    pub(super) async fn acquire(
-        self: &Arc<Self>,
-        id: AgentId,
-    ) -> Result<SessionLease, SessionStoreError> {
-        loop {
-            if self.closing.load(Ordering::Acquire) {
-                return Err(SessionStoreError::Stopped);
+    /// 在启动或恢复 SDK owner 前独占 Agent 的写端。
+    pub async fn open(&self, id: AgentId) -> Result<SessionLease> {
+        let admitted = self.admit().await?;
+        let slot = self.slot(id);
+        let paths = self.paths(id);
+        let budget = Arc::clone(&self.budget);
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            let _access = slot.access.read().await;
+            let mut active = slot.writer.lock().await;
+            if active.is_some() {
+                return Err(SessionStoreError::Busy(id));
             }
-            let slot = self.slot(id);
-            let mut state = slot.state.lock().await;
-            if self.closing.load(Ordering::Acquire) {
-                if matches!(&*state, SlotState::Empty) {
-                    *state = SlotState::Removed;
-                    self.remove(id, &slot);
-                }
-                return Err(SessionStoreError::Stopped);
-            }
-            match &*state {
-                SlotState::Removed => continue,
-                SlotState::Open { users, .. } => {
-                    if let Some(owner) = users.upgrade() {
-                        return Ok(SessionLease(owner));
-                    }
-                    // 前一次关闭失败的 owner 必须先完成原关闭责任，不能复用停止中的 writer。
-                    Self::stop(&mut state).await?;
-                }
-                SlotState::Empty => {}
-            }
-            let store = match SqliteSessionStore::open(self.options(id)).await {
-                Ok(store) => store,
-                Err(error) => {
-                    *state = SlotState::Removed;
-                    self.remove(id, &slot);
-                    return Err(error);
-                }
-            };
-            let owner = Arc::new(LeaseOwner {
-                store: store.clone(),
-                directory: Arc::clone(self),
-                slot: Arc::clone(&slot),
-                id,
-                runtime: tokio::runtime::Handle::current(),
-            });
-            *state = SlotState::Open {
-                store,
-                users: Arc::downgrade(&owner),
-            };
-            return Ok(SessionLease(owner));
-        }
+            let writer = Arc::new(Writer::open(paths, budget).await?);
+            *active = Some(Arc::clone(&writer));
+            Ok(SessionLease::new(Arc::clone(&slot), writer))
+        })
+        .await?
     }
 
-    fn options(&self, id: AgentId) -> SqliteSessionOptions {
-        SqliteSessionOptions {
-            path: self.root.join(id.to_string()).join("history.sqlite"),
-        }
+    /// 准入一次短期冷读。没有历史的 Agent 可返回空页，也无需启动执行 owner。
+    pub async fn read(&self, id: AgentId) -> Result<SessionReadLease> {
+        let service = self.admit().await?;
+        let agent = Arc::clone(&self.slot(id).access).read_owned().await;
+        let paths = self.paths(id);
+        tokio::task::spawn_blocking(move || {
+            let file = paths.reader()?;
+            Ok(SessionReadLease {
+                paths,
+                guard: Arc::new(ReadGuard {
+                    _service: service,
+                    _agent: agent,
+                    _file: file,
+                }),
+            })
+        })
+        .await?
     }
 
-    async fn stop(state: &mut SlotState) -> Result<(), SessionStoreError> {
-        match state {
-            SlotState::Open { store, .. } => {
-                // 先重试同一 writer 留下的原写入；未确认 durable 的事实仍由原 owner 保有。
-                store.retry();
-                store
-                    .shutdown()
-                    .await
-                    .map_err(SessionStoreError::MaintenanceShutdown)?;
-            }
-            SlotState::Empty | SlotState::Removed => {}
-        }
-        *state = SlotState::Empty;
-        Ok(())
+    pub async fn history(&self, id: AgentId, query: HistoryQuery) -> Result<HistoryPage> {
+        self.read(id).await?.history(query).await
     }
 
-    pub(super) async fn release_slot(
+    pub async fn tool_task(
         &self,
         id: AgentId,
-        slot: &Arc<SessionSlot>,
-    ) -> Result<(), SessionStoreError> {
-        let mut state = slot.state.lock().await;
-        if let SlotState::Open { users, .. } = &*state
-            && users.strong_count() != 0
-        {
-            return Ok(());
-        }
-        Self::stop(&mut state).await?;
-        *state = SlotState::Removed;
-        self.remove(id, slot);
-        Ok(())
+        task_or_call: &str,
+    ) -> Result<Option<DurableToolTask>> {
+        self.read(id).await?.tool_task(task_or_call).await
     }
 
-    pub(super) async fn close_idle(&self, id: AgentId) -> Result<(), SessionStoreError> {
-        let slot = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .cloned();
-        if let Some(slot) = slot {
-            self.release_slot(id, &slot).await?;
-        }
-        Ok(())
+    pub async fn tool_delivery(&self, id: AgentId, call_id: &str) -> Result<Option<ToolDelivery>> {
+        self.read(id).await?.tool_delivery(call_id).await
     }
 
-    pub(super) async fn delete(&self, id: AgentId) -> Result<bool, SessionStoreError> {
+    pub async fn tool_resource(
+        &self,
+        id: AgentId,
+        task_or_call: &str,
+        resource_id: &str,
+    ) -> Result<Option<ResourceReference>> {
+        self.read(id)
+            .await?
+            .tool_resource(task_or_call, resource_id)
+            .await
+    }
+
+    pub async fn latest_completed_turn(&self, id: AgentId) -> Result<Option<TurnRecord>> {
+        self.read(id).await?.latest_completed_turn().await
+    }
+
+    pub async fn completed_turn(&self, id: AgentId, turn_id: &str) -> Result<Option<TurnRecord>> {
+        self.read(id).await?.completed_turn(turn_id).await
+    }
+
+    /// 查询全局或指定 Agent 的持久结算。保留期回收会话不会回收账本。
+    pub async fn billing_page(&self, query: BillingQuery) -> Result<Vec<BillingEntry>> {
+        let admitted = self.admit().await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admitted = admitted;
+            billing::page(&root, query)
+        })
+        .await?
+    }
+
+    /// 按原始账本游标倒序读取一个 Agent 的已保存结算。
+    pub async fn billing_before(&self, query: crate::BillingBefore) -> Result<Vec<BillingEntry>> {
+        let admitted = self.admit().await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admitted = admitted;
+            billing::before(&root, query)
+        })
+        .await?
+    }
+
+    pub async fn billing(&self, id: AgentId) -> Result<Vec<InferenceBillingRecord>> {
+        let mut query = BillingQuery {
+            agent_id: Some(id),
+            limit: 1000,
+            ..BillingQuery::default()
+        };
+        let mut records = Vec::new();
         loop {
-            if self.closing.load(Ordering::Acquire) {
-                return Err(SessionStoreError::Stopped);
+            let page = self.billing_page(query).await?;
+            if let Some(last) = page.last() {
+                query.after = last.cursor;
             }
-            let slot = self.slot(id);
-            let changed = slot.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let mut state = slot.state.lock().await;
-            if self.closing.load(Ordering::Acquire) {
-                return Err(SessionStoreError::Stopped);
+            let done = page.len() < query.limit;
+            records.extend(page.into_iter().map(|entry| entry.record));
+            if done {
+                return Ok(records);
             }
-            match &*state {
-                SlotState::Removed => continue,
-                SlotState::Open { users, .. } if users.strong_count() != 0 => {
-                    drop(state);
-                    changed.await;
-                    continue;
-                }
-                SlotState::Open { .. } | SlotState::Empty => {}
-            }
-            Self::stop(&mut state).await?;
-            let result =
-                SqliteSessionStore::delete_session(self.options(id), &id.to_string()).await;
-            *state = SlotState::Removed;
-            self.remove(id, &slot);
-            return result;
         }
     }
 
-    pub(super) async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
+    /// 重试已停止准入的写端关闭。仍在运行的 owner 也通过此入口先停止再排空。
+    pub async fn close(&self, id: AgentId) -> Result<()> {
+        let slot = self.slots.lock().expect("会话目录").get(&id).cloned();
+        if let Some(slot) = slot {
+            tokio::spawn(async move { slot.close(None).await }).await??;
+        }
+        Ok(())
+    }
+
+    /// 删除已获保留期授权的历史和 Current。等待已受理的读租约。
+    pub async fn delete(&self, id: AgentId) -> Result<bool> {
+        let admitted = self.admit().await?;
+        let slot = self.slot(id);
+        let paths = self.paths(id);
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            let _access = slot.access.write().await;
+            let active = slot.writer.lock().await;
+            if active.is_some() {
+                return Err(SessionStoreError::Busy(id));
+            }
+            tokio::task::spawn_blocking(move || paths.delete()).await?
+        })
+        .await?
+    }
+
+    /// 封闭服务准入，等待在途读、删和已装配写端。失败写端保留供再次关闭。
+    pub async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
         self.closing.store(true, Ordering::Release);
-        let entries = self
-            .entries
+        let _drained = self.admission.write().await;
+        let slots = self
+            .slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("会话目录")
             .iter()
             .map(|(id, slot)| (*id, Arc::clone(slot)))
             .collect::<Vec<_>>();
-        let mut failures = Vec::new();
-        for (id, slot) in entries {
-            let mut state = slot.state.lock().await;
-            match Self::stop(&mut state).await {
-                Ok(()) => {
-                    *state = SlotState::Removed;
-                    self.remove(id, &slot);
-                }
-                Err(error) => failures.push((id, Arc::new(error))),
-            }
+        // 所有关闭都由独立任务持有，使调用方取消不截断任何已开始的关闭。
+        let waiting = slots.into_iter().map(|(id, slot)| async move {
+            let result = tokio::spawn(async move { slot.close(None).await }).await;
+            result
+                .map_err(SessionStoreError::from)
+                .and_then(std::convert::identity)
+                .err()
+                .map(|error| (id, Arc::new(error)))
+        });
+        futures::future::join_all(waiting)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn paths(&self, id: AgentId) -> Paths {
+        Paths {
+            id,
+            layout: self.root.clone(),
         }
-        failures
+    }
+
+    async fn admit(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(SessionStoreError::Stopped);
+        }
+        let guard = Arc::clone(&self.admission).read_owned().await;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(SessionStoreError::Stopped);
+        }
+        Ok(guard)
+    }
+
+    fn slot(&self, id: AgentId) -> Arc<Slot> {
+        let mut slots = self.slots.lock().expect("会话目录");
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || Arc::strong_count(&slot.access) > 1
+                || slot
+                    .writer
+                    .try_lock()
+                    .map_or(true, |writer| writer.is_some())
+        });
+        slots.entry(id).or_default().clone()
+    }
+}
+
+impl Slot {
+    pub async fn close(&self, expected: Option<&Arc<Writer>>) -> Result<()> {
+        let mut active = self.writer.lock().await;
+        if let Some(writer) = active.as_ref()
+            && expected.is_none_or(|expected| Arc::ptr_eq(expected, writer))
+        {
+            writer.close().await?;
+            *active = None;
+        }
+        Ok(())
     }
 }

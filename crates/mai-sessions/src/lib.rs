@@ -1,71 +1,61 @@
-//! PL 会话 writer 的共享租约与释放责任；不持有 Review 业务或产品数据库。
+//! Mai 为 Anywork Agent 持有 Current、History 和计费的独立持久边界。
+//!
+//! 运行层在同一业务 ID 的装配槽中取得 [`SessionStores::open`] 的独占租约，读取 Current，
+//! 创建或恢复 SDK owner，再安装写端。`SessionLease::attach` 成功后可发布 owner 并准入执行。
+//! 保存回执只证明 Current 的运行代和修订。历史读取以查询的 `durable_through` 为准。
+//!
+//! 持久页按宿主游标正向分页。实时投影可将 `SessionLease::history_base` 加上同代 SDK 提交序号
+//! 转成同一游标。持久接续保留事件中的 SDK 原始序号、身份和运行代。
 
+mod archive;
+mod billing;
+mod current;
 mod directory;
+mod layout;
 mod lease;
+mod read;
+mod sink;
+mod usage;
 
-use std::{path::PathBuf, sync::Arc};
+use any_agent::{CurrentError, ThreadError};
+use uuid::Uuid as AgentId;
 
-use directory::SessionDirectory;
-use mai_protocol::AgentId;
-use pl_core::persistence::{SessionStoreError, ThreadEffectPage, ThreadEffectQuery};
+pub use archive::{HistoryEffect, HistoryEvent, HistoryPage, HistoryQuery};
+pub use billing::{BillingBefore, BillingEntry, BillingQuery};
+pub use directory::SessionStores;
+pub use lease::{CurrentReceipt, SessionLease};
+pub use read::SessionReadLease;
 
-pub use lease::SessionLease;
+/// 与宿主集成的存储协议版本。SDK 的 Current schema 版本由 SDK 自行验证。
+pub const SESSION_API_VERSION: u32 = 1;
 
-/// 同一会话的写入者与读取者共享一个 owner，最后一个使用者退出后排空并释放。
-///
-/// 目录只保留活动或关闭失败的 owner，磁盘历史继续由明确的保留策略管理。
-#[derive(Debug)]
-pub struct SessionStores {
-    directory: Arc<SessionDirectory>,
+#[derive(Debug, thiserror::Error)]
+pub enum SessionStoreError {
+    #[error("会话目录已停止接受操作")]
+    Stopped,
+    #[error("Agent {0} 的会话仍有独占写端或读租约")]
+    Busy(AgentId),
+    #[error("会话写端已关闭或尚未安装")]
+    Inactive,
+    #[error("会话中的身份、格式或提交顺序无效：{0}")]
+    Invalid(String),
+    #[error("会话 I/O：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("会话 SQLite：{0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("会话记录编码：{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("会话 Current：{0}")]
+    Current(#[from] CurrentError),
+    #[error("会话 SDK owner：{0}")]
+    Owner(#[from] ThreadError),
+    #[error("会话写入：{0}")]
+    Write(std::sync::Arc<any_agent::thread::cold::ColdStoreError>),
+    #[error("会话工作任务：{0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
-impl SessionStores {
-    /// 选择独立会话数据库的根目录，不提前打开任何会话。
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            directory: Arc::new(SessionDirectory::new(root)),
-        }
-    }
-
-    /// 获取或共享会话租约；不同 Agent 的打开、查询和关闭不持有同一把 I/O 锁。
-    ///
-    /// 打开过程归独立任务所有，请求取消后仍完成并释放无人接收的租约。
-    pub async fn open(&self, agent_id: AgentId) -> Result<SessionLease, SessionStoreError> {
-        let directory = Arc::clone(&self.directory);
-        tokio::spawn(async move { directory.acquire(agent_id).await })
-            .await
-            .map_err(|_| SessionStoreError::Panicked)?
-    }
-
-    /// 读取一页 PL 校验的历史事实，并在返回前完成该读取者的释放责任。
-    pub async fn effects(
-        &self,
-        agent_id: AgentId,
-        query: ThreadEffectQuery,
-    ) -> Result<ThreadEffectPage, SessionStoreError> {
-        let session = self.open(agent_id).await?;
-        let result = session
-            .query_thread_effects(&agent_id.to_string(), query)
-            .await;
-        session.release().await?;
-        result
-    }
-
-    /// 等待已有使用者退出，再通过 PL 维护接口删除已到保留期的会话。
-    pub async fn delete(&self, agent_id: AgentId) -> Result<bool, SessionStoreError> {
-        self.directory.delete(agent_id).await
-    }
-
-    /// 等待空闲会话排空；仍有实际使用者时，释放责任由最后一个租约接续。
-    pub async fn close_idle(&self, agent_id: AgentId) -> Result<(), SessionStoreError> {
-        self.directory.close_idle(agent_id).await
-    }
-
-    /// 关闭新准入并排空所有 writer；失败 owner 保留，可对同一目录重试。
-    pub async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
-        self.directory.shutdown().await
-    }
-}
+type Result<T> = std::result::Result<T, SessionStoreError>;
 
 #[cfg(test)]
 mod tests;

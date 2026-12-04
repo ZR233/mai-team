@@ -1,6 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
-use pl_tool::shell::shell_quote_word;
+use crate::shell_quote_word;
 
 use crate::{Result, RuntimeError};
 
@@ -45,18 +49,33 @@ pub(crate) fn detected_files_from_stdout(
 }
 
 pub(crate) fn load_workspace_instructions(stage_root: &Path) -> Result<String> {
-    pl_tool::workspace::load_workspace_instruction_documents(
-        stage_root,
-        stage_root,
-        DEFAULT_PROJECT_DOC_MAX_BYTES,
-        &[],
-    )
-    .map(|instructions| instructions.content())
-    .map_err(|err| {
-        RuntimeError::InvalidInput(format!(
-            "project workspace instruction discovery failed: {err}"
-        ))
-    })
+    for name in PROJECT_INSTRUCTION_CANDIDATE_FILES {
+        let path = stage_root.join(name);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(DEFAULT_PROJECT_DOC_MAX_BYTES as u64)
+            .read_to_end(&mut bytes)?;
+        return match std::str::from_utf8(&bytes) {
+            Ok(text) => Ok(text.trim().to_owned()),
+            Err(error)
+                if error.error_len().is_none() && bytes.len() == DEFAULT_PROJECT_DOC_MAX_BYTES =>
+            {
+                Ok(std::str::from_utf8(&bytes[..error.valid_up_to()])
+                    .expect("UTF-8 验证返回了有效前缀")
+                    .trim()
+                    .to_owned())
+            }
+            Err(error) => Err(RuntimeError::InvalidInput(format!(
+                "项目指令 {} 不是 UTF-8：{error}",
+                path.display()
+            ))),
+        };
+    }
+    Ok(String::new())
 }
 
 fn detected_file_from_line(

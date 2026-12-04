@@ -3,10 +3,8 @@
 //! 所有输入都是 PL core 的 typed 事实；产品元数据（Mode、工作区、标题、角色）来自 mai。任何
 //! core 事实都无法投影时返回 [`ProjectionError`]，不填占位值，也不从错误文本推断类别。
 
-use mai_protocol::{
-    AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
-};
-use pl_core::thread::{
+use any_agent::context::ContextSource;
+use any_agent::thread::{
     ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState, UsageCost,
     UsageSummary,
     cold::{PersistenceState, StorageExecutionPhase, StorageFaultKind},
@@ -14,10 +12,14 @@ use pl_core::thread::{
     interactions::{InteractionRecord, InteractionState},
     permissions::PermissionState,
 };
-use pl_protocol::studio::HistoryFault;
-use pl_protocol::{
-    CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount, ThreadModeId,
-    ThreadStorageExecution, ThreadStorageState, ThreadWorkspaceMode, UserQuestion,
+use mai_protocol::HistoryFault;
+use mai_protocol::{
+    AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
+};
+use mai_protocol::{
+    CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount,
+    RuntimeUsageSnapshot, ThreadModeId, ThreadStorageExecution, ThreadStorageState,
+    ThreadWorkspaceMode, UserQuestion,
 };
 
 use super::{ProjectionError, turns::project_active_turn};
@@ -57,7 +59,7 @@ pub(crate) fn project_snapshot(
     let thread = project_thread_metadata(summary, state, metadata);
     let updated_at = thread.updated_at;
     Ok(ThreadSnapshot {
-        schema_version: pl_protocol::THREAD_SCHEMA_VERSION,
+        schema_version: mai_protocol::THREAD_SCHEMA_VERSION,
         revision: state.commit_sequence,
         thread,
         active_turn: project_active_turn(&thread_id, state, updated_at)?,
@@ -194,53 +196,59 @@ pub(crate) fn project_runtime(
     active_mcp_servers: &[String],
 ) -> Result<ThreadRuntimeSnapshot, ProjectionError> {
     let summary: &UsageSummary = &state.usage_summary;
-    let active_skills = state
+    let mut active_skills = state
         .extensions
         .values()
         .filter(|record| record.payload.format() == "pl.tool.skill-view")
         .map(|record| {
-            pl_tool::skill::saved_skill_name(&record.payload)
+            crate::skills::saved_skill_name(&record.payload)
                 .map_err(|error| ProjectionError::Skill(error.to_string()))
         })
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()?
-        .into_iter()
-        .collect();
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    // 新的读取使用 SDK 持久化的工具结果，旧扩展仍用于恢复已有会话的状态。
+    active_skills.extend(state.context.records.iter().filter_map(|record| {
+        if matches!(&record.source, ContextSource::ToolResult { tool_id, .. } if tool_id == "skill_view") {
+            record.tool_data.as_value().and_then(crate::skills::viewed_skill_name).map(str::to_owned)
+        } else {
+            None
+        }
+    }));
+    let usage = project_usage_snapshot(summary, updated_at);
     Ok(ThreadRuntimeSnapshot {
         live_usage: None,
         thread_id: thread_id.to_owned(),
         model_route: None,
         usage: ThreadRuntimeUsage {
-            has_incomplete_usage: summary.has_incomplete_usage,
-            model: summary.model.clone(),
-            context_window: summary.context_window,
-            latest_context_tokens: summary.latest_context_tokens,
-            prompt_tokens: summary.prompt_tokens,
-            completion_tokens: summary.completion_tokens,
-            cached_prompt_tokens: summary.cached_prompt_tokens,
-            cache_write_tokens: summary.cache_write_tokens,
-            reasoning_tokens: summary.reasoning_tokens,
-            inference_count: summary.inference_count,
-            total_tokens: summary.total_tokens,
+            has_incomplete_usage: usage.has_incomplete_usage,
+            model: usage.model,
+            context_window: usage.context_window,
+            latest_context_tokens: usage.latest_context_tokens,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_prompt_tokens: usage.cached_prompt_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            inference_count: usage.inference_count,
+            total_tokens: usage.total_tokens,
             cache_usage: CacheUsageSummary {
-                input_tokens: summary.cache_input_tokens,
-                cache_read_tokens: summary.cache_read_tokens,
-                hit_rate: (summary.cache_input_tokens > 0)
-                    .then(|| summary.cache_read_tokens as f64 / summary.cache_input_tokens as f64),
-                has_incomplete_usage: summary.cache_incomplete,
+                input_tokens: summary.cache.input_tokens,
+                cache_read_tokens: summary.cache.read_tokens,
+                hit_rate: (summary.cache.input_tokens > 0)
+                    .then(|| summary.cache.read_tokens as f64 / summary.cache.input_tokens as f64),
+                has_incomplete_usage: summary.cache.incomplete,
             },
-            estimated_costs: runtime_costs(&summary.estimated_costs),
-            estimated_cache_savings: runtime_costs(&summary.estimated_cache_savings),
-            has_unpriced_usage: summary.has_unpriced_usage,
+            estimated_costs: usage.estimated_costs,
+            estimated_cache_savings: usage.estimated_cache_savings,
+            has_unpriced_usage: usage.has_unpriced_usage,
             prompt_generation: None,
             prompt_cache_policy: None,
             prefix_changed_reason: None,
             updated_at,
         },
-        turn_completion_tokens: summary.turn_completion_tokens,
-        turn_decode_millis: summary.turn_decode_millis,
-        // Skill 激活由 pl-tool 保存的 typed extension 投影；其它活动摘要仍各自独立。
+        turn_completion_tokens: summary.throughput.completion_tokens,
+        turn_decode_millis: summary.throughput.response_millis,
         todo: None,
-        active_skills,
+        active_skills: active_skills.into_iter().collect(),
         active_mcp_servers: active_mcp_servers.to_vec(),
         active_lsp_servers: Vec::new(),
         progress: None,
@@ -328,6 +336,42 @@ fn storage_fault(fault: StorageFaultKind) -> HistoryFault {
     }
 }
 
+/// Review 与 Agent 详情共享 SDK 累计摘要的字段定义。
+pub(crate) fn project_usage_snapshot(
+    summary: &UsageSummary,
+    updated_at: i64,
+) -> RuntimeUsageSnapshot {
+    let totals = &summary.totals;
+    RuntimeUsageSnapshot {
+        has_incomplete_usage: summary.has_incomplete_usage(),
+        model: summary
+            .binding
+            .as_ref()
+            .map(|binding| binding.model.clone())
+            .unwrap_or_default(),
+        context_window: summary
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.context_window),
+        latest_context_tokens: summary.context.tokens,
+        prompt_tokens: totals.prompt_tokens,
+        completion_tokens: totals.completion_tokens,
+        cached_prompt_tokens: totals.cached_prompt_tokens,
+        cache_write_tokens: totals.cache_write_tokens,
+        cache_miss_tokens: summary
+            .cache
+            .input_tokens
+            .saturating_sub(summary.cache.read_tokens),
+        reasoning_tokens: totals.reasoning_tokens,
+        inference_count: totals.inference_count,
+        total_tokens: totals.total_tokens,
+        estimated_costs: runtime_costs(&summary.pricing.estimated_costs),
+        estimated_cache_savings: runtime_costs(&summary.pricing.estimated_cache_savings),
+        has_unpriced_usage: summary.pricing.incomplete,
+        updated_at,
+    }
+}
+
 /// core 的估算成本 → 产品运行时成本。
 fn runtime_costs(costs: &[UsageCost]) -> Vec<RuntimeCostAmount> {
     costs
@@ -341,8 +385,8 @@ fn runtime_costs(costs: &[UsageCost]) -> Vec<RuntimeCostAmount> {
 
 #[cfg(test)]
 mod tests {
-    use pl_core::context::OpaquePayload;
-    use pl_core::thread::extensions::ExtensionRecord;
+    use any_agent::context::OpaquePayload;
+    use any_agent::thread::extensions::ExtensionRecord;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -390,6 +434,23 @@ mod tests {
                 payload,
             },
         );
+        state.context.records = vec![any_agent::context::ContextRecord {
+            id: "skill-call-result".into(),
+            turn_id: Some("turn-a".into()),
+            source: ContextSource::ToolResult {
+                call_id: "skill-call".into(),
+                tool_id: "skill_view".into(),
+            },
+            content: Vec::new(),
+            tool_data: any_agent::tool::ToolOutput::json(
+                json!({"success":true,"skill":{"name":"project-review"}}),
+            )
+            .result()
+            .tool_data()
+            .clone(),
+            tool_calls: Vec::new(),
+        }]
+        .into();
 
         let runtime = project_runtime(
             "thread-a",
@@ -397,9 +458,12 @@ mod tests {
             1_700_000_000,
             &["zhipu_search".to_string()],
         )
-        .expect("project runtime with typed Skill extension");
+        .expect("project runtime with current and saved Skill receipts");
 
-        assert_eq!(runtime.active_skills, vec!["rust-code-quality"]);
+        assert_eq!(
+            runtime.active_skills,
+            vec!["project-review", "rust-code-quality"]
+        );
         assert_eq!(runtime.active_mcp_servers, vec!["zhipu_search"]);
     }
 }

@@ -9,7 +9,7 @@ use super::{Cli, Env, RelayMode};
 pub(crate) struct ProviderSeedConfig {
     pub(crate) api_key: Option<String>,
     pub(crate) base_url: String,
-    pub(crate) model: String,
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,7 @@ pub(crate) struct ServerConfig {
     pub(crate) provider_seed: ProviderSeedConfig,
     pub(crate) images: ImageConfig,
     pub(crate) relay: RelayMode,
+    pub(crate) github_api_base_url: Option<String>,
     /// 部署侧参考源码策略文件路径。
     ///
     /// 只接线路径，server 不读取文件内容（由运行时域层读取校验），也不会并入可写的
@@ -37,6 +38,17 @@ impl ServerConfig {
         let bind = env
             .var("MAI_BIND_ADDR")
             .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+        let github_api_base_url = env
+            .var("MAI_GITHUB_API_BASE_URL")
+            .map(|value| {
+                let url = reqwest::Url::parse(&value).context("invalid MAI_GITHUB_API_BASE_URL")?;
+                anyhow::ensure!(
+                    matches!(url.scheme(), "http" | "https"),
+                    "MAI_GITHUB_API_BASE_URL must be an HTTP URL"
+                );
+                Ok::<_, anyhow::Error>(url.to_string())
+            })
+            .transpose()?;
         Ok(Self {
             bind_addr: bind.parse().context("invalid MAI_BIND_ADDR")?,
             data_path: cli.data_path,
@@ -45,9 +57,7 @@ impl ServerConfig {
                 base_url: env
                     .var("OPENAI_BASE_URL")
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
-                model: env
-                    .var("OPENAI_MODEL")
-                    .unwrap_or_else(|| "gpt-5.5".to_string()),
+                model: env.var("OPENAI_MODEL"),
             },
             images: ImageConfig {
                 agent_base_image: env
@@ -58,6 +68,7 @@ impl ServerConfig {
                     .unwrap_or_else(|| "ghcr.io/zr233/mai-team-sidecar:latest".to_string()),
             },
             relay: RelayMode::from_env(env),
+            github_api_base_url,
             reference_policy: cli
                 .reference_policy
                 .or_else(|| env.var("MAI_REFERENCE_POLICY").map(PathBuf::from)),
@@ -110,7 +121,7 @@ mod tests {
         assert_eq!(config.reference_policy, None);
         assert_eq!(config.provider_seed.api_key, None);
         assert_eq!(config.provider_seed.base_url, "https://api.openai.com/v1");
-        assert_eq!(config.provider_seed.model, "gpt-5.5");
+        assert_eq!(config.provider_seed.model, None);
         assert_eq!(
             config.images.agent_base_image,
             "ghcr.io/zr233/mai-team-agent:latest"
@@ -151,7 +162,7 @@ mod tests {
         assert_eq!(config.data_path, Some(PathBuf::from("/tmp/mai-data")));
         assert_eq!(config.provider_seed.api_key, Some("sk-test".to_string()));
         assert_eq!(config.provider_seed.base_url, "https://example.test/v1");
-        assert_eq!(config.provider_seed.model, "test-model");
+        assert_eq!(config.provider_seed.model.as_deref(), Some("test-model"));
         assert_eq!(config.images.agent_base_image, "agent:test");
         assert_eq!(config.images.sidecar_image, "sidecar:test");
         assert_eq!(

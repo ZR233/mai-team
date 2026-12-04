@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+any-agent.workspace = true
 mai-docker = { path = "../mai-docker", version = "0.1.11" }
-pl-core.workspace = true
 toml.workspace = true
 mai-store = { path = "../mai-store", version = "0.1.11" }
 tracing.workspace = true

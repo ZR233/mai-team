@@ -46,21 +46,7 @@ impl AgentRuntime {
         request: ApplyProjectReferencesRequest,
     ) -> Result<ProjectReferenceStatus> {
         self.project(project_id).await?;
-        let policy = request.policy;
         self.references.request_apply(project_id, request).await?;
-        if policy == ReferenceApplyPolicy::StopAndApply {
-            // 重型换代仍限制为两个；停止请求不能排在其它 Agent 的 commit/create 后面。
-            for (agent_id, physical) in self
-                .deps
-                .store
-                .reference_agent_inventory(project_id)
-                .await?
-            {
-                if physical {
-                    self.cancel_reference_turn(agent_id).await?;
-                }
-            }
-        }
         self.project_reference_status(project_id, ReferenceStatusQuery::default())
             .await
     }

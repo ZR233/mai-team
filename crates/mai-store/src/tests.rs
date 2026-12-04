@@ -1,17 +1,14 @@
 use super::*;
 use crate::schema::SETTING_SCHEMA_VERSION;
 use mai_protocol::{
-    AgentResourceSnapshot, AgentResourceState, AgentRole, McpServerScope, McpServerTransport,
-    ProjectCloneStatus, ProjectReviewDecision, ProjectReviewEnvironmentWarning,
-    ProjectReviewFailure, ProjectReviewFailureCategory, ProjectReviewJobSource,
-    ProjectReviewJobStatus, ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus,
-    ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ProjectStatus,
-    ThreadContextDisposition, ThreadItem, ThreadItemState, ThreadTextChannel, ThreadTurnHistory,
-    Turn, TurnState,
-};
-use pl_protocol::{
-    AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode, CompletedTurnState,
-    ThreadContentLifecycle, ThreadTextItem, TurnCompletion,
+    AgentResourceSnapshot, AgentResourceState, AgentRole, AgentWorkspaceAssignmentSnapshot,
+    AgentWorkspaceMode, CompletedTurnState, McpServerScope, McpServerTransport, ProjectCloneStatus,
+    ProjectReviewDecision, ProjectReviewEnvironmentWarning, ProjectReviewFailure,
+    ProjectReviewFailureCategory, ProjectReviewJobSource, ProjectReviewJobStatus,
+    ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus,
+    ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt, ProjectStatus, RetryDisposition,
+    ThreadContentLifecycle, ThreadContextDisposition, ThreadItem, ThreadItemState,
+    ThreadTextChannel, ThreadTextItem, ThreadTurnHistory, Turn, TurnCompletion, TurnState,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -734,6 +731,51 @@ async fn plain_parent_saves_preserve_reference_receipts() {
 }
 
 #[tokio::test]
+async fn agent_workspace_loading_preserves_legacy_receipts() {
+    // 由 8fd235ac 的工作区序列化器使用合成数据生成。
+    let workspaces: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../tests/fixtures/legacy-workspaces.json"))
+            .expect("读取旧工作区样本");
+    let (_dir, store) = store().await;
+    let connection = rusqlite::Connection::open(store.path()).expect("打开 SQLite");
+    let mut agent_ids = Vec::new();
+
+    for workspace in &workspaces {
+        let agent_id = Uuid::new_v4();
+        store
+            .insert_agent(&test_agent_summary(agent_id, None, Utc::now()), None)
+            .await
+            .expect("创建 Agent 行");
+        connection
+            .execute(
+                "UPDATE agents SET workspace_json = ?1 WHERE id = ?2",
+                rusqlite::params![workspace.to_string(), agent_id.to_string()],
+            )
+            .expect("保存旧工作区 JSON");
+        agent_ids.push(agent_id);
+    }
+
+    let snapshot = store.load_runtime_snapshot(0).await.expect("读取快照");
+    for (agent_id, expected) in agent_ids.into_iter().zip(workspaces) {
+        let summary = &persisted_agent(&snapshot, agent_id).summary;
+        assert_eq!(json!(summary.workspace), expected);
+
+        store.save_agent(summary, None).await.expect("更新 Agent");
+        let workspace_json: String = connection
+            .query_row(
+                "SELECT workspace_json FROM agents WHERE id = ?1",
+                [agent_id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("读取保存后的工作区 JSON");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&workspace_json).expect("解析工作区 JSON"),
+            expected,
+        );
+    }
+}
+
+#[tokio::test]
 async fn agent_workspace_loading_rejects_invalid_persisted_json() {
     let (_dir, store) = store().await;
     let agent_id = Uuid::new_v4();
@@ -1216,6 +1258,86 @@ async fn product_event_retention_never_exceeds_configured_batch() {
             .prune_product_events_before_batch(Utc::now(), 500)
             .await
             .expect("second retention batch")
+    );
+}
+
+#[tokio::test]
+async fn active_project_review_runs_are_not_hidden_by_newer_terminal_runs() {
+    let (_dir, store) = store().await;
+    let project_id = Uuid::new_v4();
+    let active_run_id = Uuid::new_v4();
+    let now = Utc::now();
+    for index in 0..51 {
+        let started_at = now - chrono::TimeDelta::seconds(index);
+        store
+            .save_project_review_run(&ProjectReviewRunDetail {
+                summary: ProjectReviewRunSummary {
+                    id: Uuid::new_v4(),
+                    job_id: None,
+                    attempt_index: 1,
+                    project_id,
+                    reviewer_agent_id: None,
+                    turn_id: None,
+                    started_at,
+                    finished_at: Some(started_at + chrono::TimeDelta::milliseconds(1)),
+                    status: ProjectReviewRunStatus::Completed,
+                    outcome: None,
+                    review_event: None,
+                    pr: None,
+                    summary: None,
+                    error: None,
+                    failure: None,
+                    usage: RuntimeUsageSnapshot::default(),
+                    history_status: Default::default(),
+                    history_archive_id: None,
+                    history_archived_at: None,
+                },
+                history: None,
+            })
+            .await
+            .expect("save newer terminal run");
+    }
+    store
+        .save_project_review_run(&ProjectReviewRunDetail {
+            summary: ProjectReviewRunSummary {
+                id: active_run_id,
+                job_id: None,
+                attempt_index: 1,
+                project_id,
+                reviewer_agent_id: Some(Uuid::new_v4()),
+                turn_id: None,
+                started_at: now - chrono::TimeDelta::days(1),
+                finished_at: None,
+                status: ProjectReviewRunStatus::Running,
+                outcome: None,
+                review_event: None,
+                pr: None,
+                summary: None,
+                error: None,
+                failure: None,
+                usage: RuntimeUsageSnapshot::default(),
+                history_status: Default::default(),
+                history_archive_id: None,
+                history_archived_at: None,
+            },
+            history: None,
+        })
+        .await
+        .expect("save old active run");
+
+    let displayed = store
+        .load_project_review_runs(project_id, None, 0, 50)
+        .await
+        .expect("load paginated display runs");
+    assert_eq!(50, displayed.len());
+    assert!(!displayed.iter().any(|run| run.id == active_run_id));
+    let active = store
+        .load_active_project_review_runs(project_id)
+        .await
+        .expect("load active runs");
+    assert_eq!(
+        vec![active_run_id],
+        active.into_iter().map(|run| run.id).collect::<Vec<_>>()
     );
 }
 
@@ -1834,7 +1956,7 @@ async fn schema_version_mismatch_is_rejected_without_data_loss() {
             .to_string()
             .contains(&format!("仅支持 {}", crate::schema::SCHEMA_VERSION))
     );
-    assert!(error.to_string().contains("mai-migrate-references"));
+    assert!(error.to_string().contains("mai-migrate-any-agent"));
     let connection = rusqlite::Connection::open(db_path).expect("inspect preserved database");
     let preserved: i64 = connection
         .query_row(
@@ -2109,7 +2231,7 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
         code: None,
         http_status: Some(401),
         message: "provider credentials were rejected".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     failed.finished_at = Some(Utc::now());
     let failed_id = failed.id;
@@ -2606,64 +2728,66 @@ async fn watched_signal_does_not_replace_newer_delivery_on_same_head() {
 }
 
 #[tokio::test]
-async fn old_job_preflight_cannot_overwrite_new_head_watch() {
-    let (_dir, store) = store().await;
-    let project_id = Uuid::new_v4();
-    let old_job = store
-        .enqueue_project_review_job(test_review_job(
-            project_id,
-            1520,
-            "old-head",
-            Some("old-delivery"),
-        ))
-        .await
-        .expect("enqueue old job");
-    let now = Utc::now();
-    store
-        .claim_due_project_review_job(
-            project_id,
-            "worker-1".to_string(),
-            now,
-            now + chrono::TimeDelta::seconds(60),
-        )
-        .await
-        .expect("claim old job")
-        .expect("old job due");
-    let new_watch = ProjectReviewCiWatch {
-        project_id,
-        pr: 1520,
-        head_sha: "new-head".to_string(),
-        delivery_id: Some("new-delivery".to_string()),
-        reason: "new synchronize".to_string(),
-        next_check_at: now,
-        created_at: now,
-        updated_at: now,
-    };
-    store
-        .upsert_project_review_ci_watch(new_watch.clone())
-        .await
-        .expect("persist new head watch");
-
-    assert_eq!(
-        ProjectReviewCiPendingSkipResult::Skipped,
+async fn job_preflight_preserves_existing_ci_watch_generation_and_cooldown() {
+    for head_sha in ["old-head", "new-head"] {
+        let (_dir, store) = store().await;
+        let project_id = Uuid::new_v4();
+        let old_job = store
+            .enqueue_project_review_job(test_review_job(
+                project_id,
+                1520,
+                "old-head",
+                Some("old-delivery"),
+            ))
+            .await
+            .expect("enqueue old job");
+        let now = Utc::now();
         store
-            .skip_claimed_project_review_job_for_ci_pending(
-                old_job.job.id,
+            .claim_due_project_review_job(
+                project_id,
                 "worker-1".to_string(),
-                Some("old-delivery".to_string()),
-                now + chrono::TimeDelta::seconds(1),
-                now + chrono::TimeDelta::seconds(61),
+                now,
+                now + chrono::TimeDelta::seconds(60),
             )
             .await
-            .expect("skip old job")
-    );
-    assert_eq!(
-        Some(new_watch),
+            .expect("claim old job")
+            .expect("old job due");
+        let new_watch = ProjectReviewCiWatch {
+            project_id,
+            pr: 1520,
+            head_sha: head_sha.to_string(),
+            delivery_id: Some("new-delivery".to_string()),
+            reason: "new synchronize".to_string(),
+            next_check_at: now + chrono::TimeDelta::hours(1),
+            created_at: now,
+            updated_at: now,
+        };
         store
-            .load_project_review_ci_watch(project_id, 1520)
+            .upsert_project_review_ci_watch(new_watch.clone())
             .await
-            .expect("load preserved new head watch")
-    );
+            .expect("persist new head watch");
+
+        assert_eq!(
+            ProjectReviewCiPendingSkipResult::Skipped,
+            store
+                .skip_claimed_project_review_job_for_ci_pending(
+                    old_job.job.id,
+                    "worker-1".to_string(),
+                    Some("old-delivery".to_string()),
+                    now + chrono::TimeDelta::seconds(1),
+                    now + chrono::TimeDelta::seconds(61),
+                )
+                .await
+                .expect("skip old job")
+        );
+        assert_eq!(
+            Some(new_watch),
+            store
+                .load_project_review_ci_watch(project_id, 1520)
+                .await
+                .expect("load preserved watch and cooldown")
+        );
+    }
 }
 
 #[tokio::test]
@@ -3101,14 +3225,17 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
         .expect("begin attempt");
     let submitted_at = started_at + chrono::TimeDelta::seconds(10);
     store
-        .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-            job_id,
-            head_sha: "head".to_string(),
-            event: ProjectReviewDecision::Approve,
-            body_hash: "hash-43".to_string(),
-            comment_count: 0,
-            created_at: started_at,
-        })
+        .record_project_review_submission_intent(
+            project_id,
+            ProjectReviewSubmissionIntent {
+                job_id,
+                head_sha: "head".to_string(),
+                event: ProjectReviewDecision::Approve,
+                body_hash: "hash-43".to_string(),
+                comment_count: 0,
+                created_at: started_at,
+            },
+        )
         .await
         .expect("persist intent");
     store
@@ -3369,7 +3496,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
         code: Some("missing_submission_receipt".to_string()),
         http_status: None,
         message: "reviewer reported submission without a receipt".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     job.submission_intent = Some(ProjectReviewSubmissionIntent {
         job_id: job.id,
@@ -3438,7 +3565,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
         code: None,
         http_status: None,
         message: "reconciliation deadline elapsed".to_string(),
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: RetryDisposition::Permanent,
     });
     claimed.lease_owner = None;
     claimed.lease_expires_at = None;
@@ -3765,18 +3892,61 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         comment_count: 2,
         created_at,
     };
-    store
-        .record_project_review_submission_intent(intent.clone())
-        .await
-        .expect("record intent");
+    let (first, second) = tokio::join!(
+        store.record_project_review_submission_intent(project_id, intent.clone()),
+        store.record_project_review_submission_intent(project_id, intent.clone()),
+    );
+    let admissions = [first.unwrap(), second.unwrap()];
+    assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Send));
+    assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Reconcile(intent.clone())));
+
     let mut body_only_retry = intent.clone();
     body_only_retry.comment_count = 0;
+    body_only_retry.body_hash = "revised findings".to_string();
     body_only_retry.created_at += chrono::TimeDelta::seconds(1);
-    let pending = store
-        .record_project_review_submission_intent(body_only_retry)
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Reconcile(intent.clone()),
+        store
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    let failure = ProjectReviewFailure {
+        category: ProjectReviewFailureCategory::Github,
+        code: Some("invalid_inline_position".to_string()),
+        http_status: Some(422),
+        message: "Line could not be resolved".to_string(),
+        retry: RetryDisposition::Permanent,
+    };
+    store
+        .record_project_review_submission_rejection(intent.clone(), failure.clone(), created_at)
         .await
-        .expect("same logical body-only fallback");
-    assert_eq!(Some(intent), pending.submission_intent);
+        .unwrap();
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Send,
+        store
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    assert!(
+        store
+            .record_project_review_submission_rejection(intent, failure, created_at)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Reconcile(body_only_retry.clone()),
+        store
+            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .await
+            .unwrap(),
+    );
+    let pending = store
+        .load_project_review_job(project_id, job.id)
+        .await
+        .unwrap()
+        .unwrap();
 
     let owner = "reconciliation-worker".to_string();
     let mut reconciling = pending;
@@ -3810,7 +3980,14 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         .await
         .expect("record receipt");
     assert_eq!(ProjectReviewJobStatus::Succeeded, completed.status);
-    assert_eq!(Some(receipt), completed.submission_receipt);
+    assert_eq!(Some(receipt.clone()), completed.submission_receipt);
+    assert_eq!(
+        ProjectReviewSubmissionAdmission::Submitted(receipt),
+        store
+            .record_project_review_submission_intent(project_id, body_only_retry)
+            .await
+            .unwrap(),
+    );
     assert_eq!(None, completed.active_run_id);
     assert_eq!(None, completed.lease_owner);
     assert_eq!(None, completed.lease_expires_at);
@@ -3837,14 +4014,17 @@ async fn stale_worker_snapshot_cannot_overwrite_terminal_submission_receipt() {
         submitted_at: stale_worker_snapshot.updated_at + chrono::TimeDelta::seconds(1),
     };
     store
-        .record_project_review_submission_intent(ProjectReviewSubmissionIntent {
-            job_id: stale_worker_snapshot.id,
-            head_sha: receipt.head_sha.clone(),
-            event: receipt.event.clone(),
-            body_hash: "stale-worker-hash".to_string(),
-            comment_count: 0,
-            created_at: stale_worker_snapshot.updated_at,
-        })
+        .record_project_review_submission_intent(
+            project_id,
+            ProjectReviewSubmissionIntent {
+                job_id: stale_worker_snapshot.id,
+                head_sha: receipt.head_sha.clone(),
+                event: receipt.event.clone(),
+                body_hash: "stale-worker-hash".to_string(),
+                comment_count: 0,
+                created_at: stale_worker_snapshot.updated_at,
+            },
+        )
         .await
         .expect("record intent");
     let completed = store

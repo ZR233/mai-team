@@ -1,18 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use any_agent::model::AgentModelConfig;
 use mai_docker::DockerClient;
-use mai_protocol::{McpServerConfig, McpStartupStatus};
-use pl_model::config::AgentModelConfig;
-use pl_tool::mcp::config::{EffectiveMcpServerConfig, McpServerTransport};
-use pl_tool::mcp::{
-    McpAvailabilityKind, McpConnector, McpResetScope, McpRuntime, McpRuntimeHandle,
-};
-use tokio::sync::RwLock;
+use mai_protocol::{McpServerConfig, McpServerTransport, McpStartupStatus};
 
 use super::McpServerStatus;
-use super::builtin;
+use super::config::{EffectiveMcpServer, effective_servers};
+use super::lease::McpLease;
+use super::registry::{McpRegistry, ReconcileMode};
+use super::types::McpServerHealth;
+use crate::Result;
 use crate::config::MaiBuiltinMcpServerState;
-use crate::{Result, RuntimeError};
 
 pub(crate) struct ContainerMcpSettings {
     pub(crate) enabled: bool,
@@ -21,16 +19,12 @@ pub(crate) struct ContainerMcpSettings {
     pub(crate) models: AgentModelConfig,
 }
 
-/// 单个 agent 容器对应的 PL MCP runtime 产品包装。
-///
-/// PL 的 `McpConnector` 负责在宿主侧 spawn 进程与 rmcp 握手；stdio server 通过
-/// 改写为 `docker exec -i` 在 agent 专属 sidecar 内执行。每次模型调用前由
-/// `McpTurnLease` 冻结本 generation 的工具集合。
+/// Agent 的 MCP 连接和容器内 stdio 进程共享同一个生命周期。
 pub(crate) struct ContainerMcpRuntime {
     docker: DockerClient,
     sidecar_container_id: String,
-    handle: McpRuntimeHandle,
-    required_servers: RwLock<BTreeSet<String>>,
+    registry: McpRegistry,
+    required_servers: tokio::sync::RwLock<BTreeSet<String>>,
 }
 
 impl ContainerMcpRuntime {
@@ -40,12 +34,11 @@ impl ContainerMcpRuntime {
         settings: ContainerMcpSettings,
     ) -> Result<Self> {
         let sidecar = docker.ensure_agent_mcp_sidecar_environment(&plan).await?;
-        let handle = McpRuntime::new(McpConnector::default()).handle();
         let runtime = Self {
             docker,
             sidecar_container_id: sidecar.id,
-            handle,
-            required_servers: RwLock::new(BTreeSet::new()),
+            registry: McpRegistry::new(),
+            required_servers: Default::default(),
         };
         if let Err(error) = runtime
             .reconcile(
@@ -62,8 +55,12 @@ impl ContainerMcpRuntime {
         Ok(runtime)
     }
 
-    pub(crate) fn handle(&self) -> &McpRuntimeHandle {
-        &self.handle
+    pub(crate) async fn acquire_turn_lease(&self) -> Result<McpLease> {
+        Ok(self.registry.acquire().await?)
+    }
+
+    pub(crate) async fn health(&self) -> Vec<McpServerHealth> {
+        self.registry.health().await
     }
 
     pub(crate) async fn reconcile(
@@ -73,13 +70,14 @@ impl ContainerMcpRuntime {
         builtin_states: &BTreeMap<String, MaiBuiltinMcpServerState>,
         models: &AgentModelConfig,
     ) -> Result<()> {
-        self.handle
-            .reconcile(
-                self.effective_servers(enabled, user_servers, builtin_states, models)
-                    .await?,
-            )
-            .await
-            .map_err(RuntimeError::Model)
+        self.apply(
+            enabled,
+            user_servers,
+            builtin_states,
+            models,
+            ReconcileMode::Changed,
+        )
+        .await
     }
 
     pub(crate) async fn recheck(
@@ -89,75 +87,55 @@ impl ContainerMcpRuntime {
         builtin_states: &BTreeMap<String, MaiBuiltinMcpServerState>,
         models: &AgentModelConfig,
     ) -> Result<()> {
-        let servers = self
-            .effective_servers(enabled, user_servers, builtin_states, models)
-            .await?;
-        let required_servers = self.required_servers.read().await.clone();
-        for server_id in servers.keys() {
-            let result = self
-                .handle
-                .reset(
-                    McpResetScope::Server {
-                        server_id: server_id.clone(),
-                    },
-                    servers.clone(),
-                )
-                .await;
-            if let Err(error) = result {
-                if required_servers.contains(server_id) {
-                    return Err(RuntimeError::Model(error));
-                }
-                tracing::warn!(
-                    server_id,
-                    error = %error,
-                    "optional MCP server recheck failed; preserved its current generation"
-                );
-            }
-        }
-        Ok(())
+        self.apply(
+            enabled,
+            user_servers,
+            builtin_states,
+            models,
+            ReconcileMode::Recheck,
+        )
+        .await
     }
 
-    async fn effective_servers(
+    async fn apply(
         &self,
         enabled: bool,
         user_servers: &BTreeMap<String, McpServerConfig>,
         builtin_states: &BTreeMap<String, MaiBuiltinMcpServerState>,
         models: &AgentModelConfig,
-    ) -> Result<BTreeMap<String, EffectiveMcpServerConfig>> {
-        self.update_required_servers(enabled, user_servers).await;
+        mode: ReconcileMode,
+    ) -> Result<()> {
         let mut servers = if enabled {
             effective_servers(user_servers, builtin_states, models)?
         } else {
             BTreeMap::new()
         };
-        rewrite_sidecar_stdio(&self.docker, &self.sidecar_container_id, &mut servers);
-        Ok(servers)
-    }
-
-    async fn update_required_servers(
-        &self,
-        enabled: bool,
-        user_servers: &BTreeMap<String, McpServerConfig>,
-    ) {
-        *self.required_servers.write().await = user_servers
+        let required_servers = servers
             .iter()
-            .filter_map(|(id, config)| {
-                (enabled && config.enabled && config.required).then_some(id.clone())
-            })
+            .filter(|(_, server)| server.config.enabled && server.config.required)
+            .map(|(id, _)| id.clone())
             .collect();
+        rewrite_sidecar_stdio(&self.docker, &self.sidecar_container_id, &mut servers);
+        let mut current_required = self.required_servers.write().await;
+        let result = self.registry.reconcile(servers, mode).await;
+        *current_required = required_servers;
+        Ok(result?)
     }
 
     pub(crate) async fn statuses(&self) -> Vec<McpServerStatus> {
         let required_servers = self.required_servers.read().await;
-        self.handle
-            .snapshots()
+        self.health()
             .await
             .into_iter()
-            .map(|(server, snapshot)| McpServerStatus {
-                required: required_servers.contains(&server),
-                server,
-                status: startup_status(snapshot.availability_kind),
-                error: snapshot.availability_message,
+            .map(|observation| McpServerStatus {
+                required: required_servers.contains(&observation.server.id),
+                server: observation.server.id,
+                status: match observation.availability.as_str() {
+                    "available" => McpStartupStatus::Ready,
+                    "checking" => McpStartupStatus::Starting,
+                    _ => McpStartupStatus::Failed,
+                },
+                error: observation.message,
             })
             .collect()
     }
@@ -171,29 +149,26 @@ impl ContainerMcpRuntime {
     }
 
     pub(crate) async fn shutdown(&self) {
-        let _ = self.handle.shutdown().await;
+        self.registry.shutdown().await;
         if let Err(error) = self
             .docker
             .delete_container(&self.sidecar_container_id)
             .await
         {
-            tracing::warn!(
-                container_id = %self.sidecar_container_id,
-                "failed to delete agent MCP sidecar: {error}"
-            );
+            tracing::warn!(container_id = %self.sidecar_container_id, "failed to delete agent MCP sidecar: {error}");
         }
     }
 }
 
 /// 把 sidecar 内执行的 stdio server 改写为宿主侧 `docker exec -i` 命令。
 ///
-/// PL 在宿主 spawn 改写后的命令并注入 `config.env`；argv 里的 `-e KEY` 负责把
+/// 宿主启动 改写后的命令并注入 `config.env`；argv 里的 `-e KEY` 负责把
 /// 宿主环境中的值透传进容器，`-w` 承载容器内工作目录，因此改写后 `cwd` 清空。
 /// StreamableHttp server 保持宿主直连。
 fn rewrite_sidecar_stdio(
     docker: &DockerClient,
     sidecar_container_id: &str,
-    servers: &mut BTreeMap<String, EffectiveMcpServerConfig>,
+    servers: &mut BTreeMap<String, EffectiveMcpServer>,
 ) {
     for server in servers.values_mut() {
         if server.config.transport != McpServerTransport::Stdio {
@@ -222,65 +197,6 @@ fn rewrite_sidecar_stdio(
     }
 }
 
-pub(crate) fn effective_servers(
-    user_servers: &BTreeMap<String, McpServerConfig>,
-    builtin_states: &BTreeMap<String, MaiBuiltinMcpServerState>,
-    models: &AgentModelConfig,
-) -> Result<BTreeMap<String, EffectiveMcpServerConfig>> {
-    let user = user_servers
-        .iter()
-        .map(|(id, config)| (id.clone(), core_config(config)))
-        .collect();
-    builtin::validate_user_servers(&user).map_err(RuntimeError::Model)?;
-    let mut effective = builtin::effective_servers(&user, builtin_states, models);
-    for (id, config) in user_servers {
-        if let Some(server) = effective.get_mut(id) {
-            server.bearer_token = config
-                .bearer_token
-                .clone()
-                .filter(|token| !token.trim().is_empty());
-        }
-    }
-    for server in effective.values() {
-        server
-            .config
-            .validate(&server.id)
-            .map_err(RuntimeError::Model)?;
-    }
-    Ok(effective)
-}
-
-fn core_config(config: &McpServerConfig) -> pl_tool::mcp::config::McpServerConfig {
-    pl_tool::mcp::config::McpServerConfig {
-        enabled: config.enabled,
-        transport: match config.transport {
-            mai_protocol::McpServerTransport::Stdio => McpServerTransport::Stdio,
-            mai_protocol::McpServerTransport::StreamableHttp => McpServerTransport::StreamableHttp,
-        },
-        command: config.command.clone(),
-        args: config.args.clone(),
-        env: config.env.clone(),
-        cwd: config.cwd.clone(),
-        url: config.url.clone(),
-        bearer_token_env_var: config.bearer_token_env.clone(),
-        headers: config.headers.clone(),
-        startup_timeout_secs: config.startup_timeout_secs,
-        tool_timeout_secs: config.tool_timeout_secs,
-        enabled_tools: config.enabled_tools.clone(),
-        disabled_tools: config.disabled_tools.clone(),
-    }
-}
-
-fn startup_status(kind: McpAvailabilityKind) -> McpStartupStatus {
-    match kind {
-        McpAvailabilityKind::Available => McpStartupStatus::Ready,
-        McpAvailabilityKind::Checking => McpStartupStatus::Starting,
-        McpAvailabilityKind::Disabled
-        | McpAvailabilityKind::MissingCredential
-        | McpAvailabilityKind::Unavailable => McpStartupStatus::Failed,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -291,31 +207,25 @@ mod tests {
         DockerClient::new("mai-team/test:latest")
     }
 
-    fn effective(
-        id: &str,
-        config: pl_tool::mcp::config::McpServerConfig,
-    ) -> EffectiveMcpServerConfig {
-        EffectiveMcpServerConfig {
-            id: id.to_string(),
+    fn effective(id: &str, config: McpServerConfig) -> EffectiveMcpServer {
+        EffectiveMcpServer::new(
+            id,
             config,
-            source_kind: pl_tool::mcp::config::McpServerSourceKind::User,
-            source_label: id.to_string(),
-            source_detail: None,
-            status_kind: pl_tool::mcp::config::McpServerStatusKind::Enabled,
-            status_message: None,
-            mutation_policy: pl_tool::mcp::config::McpServerMutationPolicy::UserEditable,
-            bearer_token: None,
-            tool_effect: None,
-        }
+            "user",
+            super::super::config::McpAvailability::Ready,
+        )
     }
 
     #[tokio::test]
     async fn empty_mcp_reconcile_and_status_finish_without_a_peer() {
-        let handle = McpRuntime::new(McpConnector::default()).handle();
+        let registry = McpRegistry::new();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            handle.reconcile(BTreeMap::new()).await.expect("空配置");
-            assert!(handle.snapshots().await.is_empty());
-            handle.shutdown().await.expect("关闭");
+            registry
+                .reconcile(BTreeMap::new(), ReconcileMode::Changed)
+                .await
+                .expect("空配置");
+            assert!(registry.health().await.is_empty());
+            registry.shutdown().await;
         })
         .await
         .expect("空 MCP 不应阻塞装配");
@@ -327,7 +237,7 @@ mod tests {
             "local".to_string(),
             effective(
                 "local",
-                pl_tool::mcp::config::McpServerConfig {
+                McpServerConfig {
                     transport: McpServerTransport::Stdio,
                     command: Some("npx".to_string()),
                     args: vec!["-y".to_string(), "server".to_string()],
@@ -367,7 +277,7 @@ mod tests {
             "remote".to_string(),
             effective(
                 "remote",
-                pl_tool::mcp::config::McpServerConfig {
+                McpServerConfig {
                     transport: McpServerTransport::StreamableHttp,
                     url: Some("https://mcp.example/stream".to_string()),
                     ..Default::default()
@@ -395,7 +305,7 @@ mod tests {
             ..Default::default()
         };
         let models = AgentModelConfig {
-            providers: BTreeMap::new(),
+            accounts: BTreeMap::new(),
             routes: BTreeMap::new(),
         };
 
@@ -407,7 +317,7 @@ mod tests {
         .unwrap();
         let server = &effective["future"];
 
-        assert_eq!(server.bearer_token.as_deref(), Some("secret"));
+        assert_eq!(server.config.bearer_token.as_deref(), Some("secret"));
         assert_eq!(server.config.startup_timeout_secs, Some(17));
         assert_eq!(server.config.tool_timeout_secs, Some(31));
         assert_eq!(
@@ -416,47 +326,49 @@ mod tests {
         );
         assert_eq!(server.config.disabled_tools, vec!["write".to_string()]);
     }
-
     #[test]
-    fn zhipu_provider_enables_all_builtin_servers_from_one_token() {
-        let registry = pl_model::config::builtin_provider_catalog().unwrap();
-        let mut provider = registry
-            .presets
+    fn zhipu_coding_plan_account_supplies_builtin_http_and_stdio_credentials() {
+        use any_agent::model::{AccountCatalogRegistry, AccountId};
+
+        let catalog = AccountCatalogRegistry::builtin().unwrap();
+        let mut account = catalog
+            .templates
             .into_iter()
-            .find(|preset| preset.id.as_str() == "zhipu-coding-plan")
+            .find(|template| template.id.as_str() == "zhipu-coding-plan")
             .unwrap()
-            .provider;
-        provider.bearer_token = Some("coding-plan-token".to_string());
+            .account;
+        account.bearer_token = Some("fixture-credential".into());
+        account.bearer_token_env = None;
         let models = AgentModelConfig {
-            providers: BTreeMap::from([(
-                pl_model::config::ProviderId::new("zhipu").unwrap(),
-                provider,
-            )]),
+            accounts: BTreeMap::from([(AccountId::new("zhipu").unwrap(), account)]),
             routes: BTreeMap::new(),
         };
-
         let effective = effective_servers(&BTreeMap::new(), &BTreeMap::new(), &models).unwrap();
-
         assert_eq!(
-            effective.keys().cloned().collect::<Vec<_>>(),
-            vec![
-                "zhipu_reader".to_string(),
-                "zhipu_search".to_string(),
-                "zhipu_vision".to_string(),
-                "zhipu_zread".to_string(),
+            effective.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "zhipu_reader",
+                "zhipu_search",
+                "zhipu_vision",
+                "zhipu_zread"
             ]
         );
-        assert!(effective.values().all(|server| {
-            server.status_kind == pl_tool::mcp::config::McpServerStatusKind::Enabled
-                && server.bearer_token.as_deref() == Some("coding-plan-token")
-        }));
+        assert!(
+            effective
+                .values()
+                .all(|server| server.availability == super::super::config::McpAvailability::Ready)
+        );
+        assert_eq!(
+            effective["zhipu_search"].config.bearer_token.as_deref(),
+            Some("fixture-credential")
+        );
         assert_eq!(
             effective["zhipu_vision"]
                 .config
                 .env
                 .get("Z_AI_API_KEY")
                 .map(String::as_str),
-            Some("coding-plan-token")
+            Some("fixture-credential")
         );
     }
 }

@@ -2,16 +2,18 @@
 //!
 //! 这些函数只做类型转换，不读存储、不持有状态；归并逻辑见 [`super::history`]。
 
-use pl_core::context::{ContextContent, OpaquePayload};
-use pl_core::thread::{
+use std::collections::{BTreeMap, BTreeSet};
+
+use any_agent::context::{ContextContent, OpaquePayload};
+use any_agent::thread::{
     ToolDelivery, ToolOutcome,
     task::{TaskRecord, TaskStatus},
 };
-use pl_protocol::{
-    CancelledThreadTool, FailedThreadTool, InterruptedThreadTool, RunningThreadTool,
-    SucceededThreadTool, ThreadContentLifecycle, ThreadItemState, ThreadRawPayload,
-    ThreadTextChannel, ThreadTextItem, ThreadToolFailure, ThreadToolFailureKind, ThreadToolOutput,
-    ThreadToolState,
+use mai_protocol::{
+    AgentId, AttachmentModality, CancelledThreadTool, FailedThreadTool, InterruptedThreadTool,
+    RunningThreadTool, SucceededThreadTool, ThreadAttachment, ThreadContentLifecycle,
+    ThreadItemState, ThreadRawPayload, ThreadTextChannel, ThreadTextItem, ThreadToolFailure,
+    ThreadToolFailureKind, ThreadToolOutput, ThreadToolState,
 };
 
 /// 从 canonical content 拼接可见正文；非文本内容不参与拼接。
@@ -20,7 +22,9 @@ pub(super) fn context_text(content: &[ContextContent]) -> String {
         .iter()
         .filter_map(|part| match part {
             ContextContent::Text { text } => Some(text.as_ref()),
-            ContextContent::Resource { .. } | ContextContent::Opaque { .. } => None,
+            ContextContent::Resource { .. }
+            | ContextContent::Media { .. }
+            | ContextContent::Opaque { .. } => None,
         })
         .collect()
 }
@@ -72,9 +76,17 @@ pub(super) fn task_state(task: &TaskRecord, at: i64) -> ThreadToolState {
 }
 
 /// delivery 是 core 对工具终态的权威描述。
-pub(super) fn delivery_state(delivery: &ToolDelivery, at: i64) -> ThreadToolState {
+pub(super) fn delivery_state(
+    delivery: &ToolDelivery,
+    at: i64,
+    thread_id: &str,
+    exec_task_calls: Option<&BTreeMap<String, String>>,
+) -> ThreadToolState {
     match &delivery.outcome {
-        ToolOutcome::Succeeded => succeeded(at, delivery_text(delivery)),
+        ToolOutcome::Succeeded => ThreadToolState::Succeeded(SucceededThreadTool::new(
+            at,
+            tool_output(delivery, thread_id, exec_task_calls),
+        )),
         ToolOutcome::Cancelled => ThreadToolState::Cancelled(CancelledThreadTool::new(
             at,
             "tool call cancelled".to_owned(),
@@ -83,14 +95,79 @@ pub(super) fn delivery_state(delivery: &ToolDelivery, at: i64) -> ThreadToolStat
             at,
             "tool call interrupted".to_owned(),
         )),
-        ToolOutcome::Failed(error) => failed_tool(at, error.to_string()),
+        ToolOutcome::Failed(error) => ThreadToolState::Failed(FailedThreadTool::new(
+            at,
+            ThreadToolFailure::new(ThreadToolFailureKind::Execution, error.to_string()),
+            Some(tool_output(delivery, thread_id, exec_task_calls)),
+        )),
     }
+}
+
+fn tool_output(
+    delivery: &ToolDelivery,
+    thread_id: &str,
+    exec_task_calls: Option<&BTreeMap<String, String>>,
+) -> ThreadToolOutput {
+    let mut seen = BTreeSet::new();
+    let attachments = delivery
+        .output
+        .content()
+        .iter()
+        .chain(&delivery.delivered_context)
+        .filter_map(|content| match content {
+            ContextContent::Resource { reference } if seen.insert(reference.id()) => {
+                Some(ThreadAttachment {
+                    id: reference.id().to_owned(),
+                    modality: AttachmentModality::File,
+                    media_type: reference.media_type().to_owned(),
+                    filename: None,
+                    width: None,
+                    height: None,
+                    byte_size: reference.byte_len(),
+                })
+            }
+            ContextContent::Text { .. }
+            | ContextContent::Resource { .. }
+            | ContextContent::Media { .. }
+            | ContextContent::Opaque { .. } => None,
+        })
+        .collect();
+    let mut artifacts = Vec::new();
+    if let Ok(agent) = thread_id.parse::<AgentId>()
+        && let Ok(Some(receipt)) = super::artifact_receipt(delivery)
+    {
+        artifacts.extend(
+            receipt
+                .artifacts
+                .iter()
+                .filter(|artifact| {
+                    artifact.agent_id == agent
+                        && receipt.authorizes(&artifact.call_id, artifact, exec_task_calls)
+                })
+                .filter_map(|artifact| serde_json::to_value(artifact).ok()),
+        );
+    }
+    let exit_code = (delivery.tool_id == "exec")
+        .then(|| {
+            delivery
+                .output
+                .data()?
+                .get("exitCode")?
+                .as_i64()?
+                .try_into()
+                .ok()
+        })
+        .flatten();
+    ThreadToolOutput::new(delivery_text(delivery), attachments, artifacts, exit_code)
 }
 
 fn delivery_text(delivery: &ToolDelivery) -> String {
     let delivered = context_text(&delivery.delivered_context);
     if delivered.is_empty() {
-        delivery.output.payload().content().to_owned()
+        delivery.output.data().map_or_else(String::new, |data| {
+            data.as_str()
+                .map_or_else(|| data.to_string(), str::to_owned)
+        })
     } else {
         delivered
     }

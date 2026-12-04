@@ -1,204 +1,216 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+//! Mai 容器文件能力：只接受冻结许可，在词法和容器物理解析后各检查一次。
 
-use mai_references::AgentEnvironmentLease;
-use pl_protocol::PureError;
-use pl_tool::container::{ContainerBackend, ContainerExecRequest};
-use pl_tool::shell::shell_quote_word;
-use pl_tool::workspace::{AgentWorkspace, WorkspaceBoundary};
-use pl_tool::workspace_file::{
-    ContainerWorkspaceFileBackend, WorkspaceFileBackend, WorkspaceFileListRequest,
-    WorkspaceFileListResult, WorkspaceFileReadBytesRequest, WorkspaceFileReadRequest,
-    WorkspaceFileRemoveRequest, WorkspaceFileStat, WorkspaceFileStatRequest,
-    WorkspaceFileWriteRequest,
+use any_agent::model::PureError;
+use mai_docker::shell_quote_word;
+use pl_tool_filesystem::{FileStat, StatBackend, StatRequest};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use super::container::{
     ContainerWritePolicy, MaiContainerBackend, normalize_container_path, path_is_within,
 };
+use super::workspace_registrations::files::WorkspaceFileReader;
+pub(crate) use super::workspace_registrations::files::{
+    WorkspaceFileListRequest, WorkspaceFileListResult, WorkspaceFileReadRequest,
+};
+use super::workspace_registrations::{MaiWorkspaceAccess, WorkspaceReadScope};
+#[path = "workspace_file_list.rs"]
+mod listing;
+#[path = "workspace_file_sdk.rs"]
+mod sdk;
 
-/// 将 PL 统一文件工具协议绑定到 Mai 容器和冻结 workspace receipt。
-///
-/// PL 的容器 backend 负责传输；Mai 在产品边界实施虚拟容器路径和 directory
-/// writablePaths，避免宿主路径策略被错误套用到容器路径。
-///
-/// 读根 = 原读取根 ∪ 本 generation 已应用的各 `/references/<alias>`；写范围保持原样，但整个
-/// `/references` 命名空间优先拒写。写/删除与 `docker cp` 上传都走
-/// [`MaiContainerBackend::authorize_container_write`] 的同一套规范化 + 容器内解析两次校验。
 #[derive(Debug, Clone)]
 pub(crate) struct MaiWorkspaceFileBackend {
     backend: Arc<MaiContainerBackend>,
-    inner: ContainerWorkspaceFileBackend<MaiContainerBackend>,
+    default_cwd: String,
     policy: WorkspaceFilePolicy,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceFileReadBytesRequest {
+    pub path: String,
+    pub cwd: Option<String>,
+    pub max_bytes: Option<usize>,
 }
 
 impl MaiWorkspaceFileBackend {
     pub(crate) fn new(
         backend: Arc<MaiContainerBackend>,
-        workspace: &AgentWorkspace,
+        workspace: &MaiWorkspaceAccess,
         mut read_only_roots: Vec<PathBuf>,
     ) -> Self {
-        // 参考源是**额外只读根**：只加读取，不改写范围，也不改变 reviewer 的只读语义。
-        // 只取租约里的 applied 快照，不重新查项目配置，因此读根与实际挂载的 generation 一致。
-        read_only_roots.extend(reference_read_roots(backend.lease()));
-        let policy = WorkspaceFilePolicy::from_workspace(workspace, read_only_roots);
+        read_only_roots.extend(
+            backend
+                .lease()
+                .references()
+                .references
+                .iter()
+                .map(|reference| PathBuf::from(&reference.container_path)),
+        );
         Self {
-            backend: backend.clone(),
-            inner: ContainerWorkspaceFileBackend::new(backend),
-            policy,
+            backend,
+            default_cwd: workspace.root().to_string_lossy().into_owned(),
+            policy: WorkspaceFilePolicy::from_workspace(workspace, read_only_roots),
         }
     }
 
-    /// 读路径：先按读根判规范化后的容器路径，再在容器内解析 readlink 并判解析后的最终路径。
-    ///
-    /// 参考源只是额外读根，因此 reviewer 的只读语义、原读取范围都不变。
-    async fn resolve_read(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<String> {
-        let lexical = self.policy.resolve_read(path, cwd, "read_file")?;
-        let resolved = self.resolve_in_container(&lexical, "read_file").await?;
-        self.policy
-            .authorize_read(Path::new(&resolved), "read_file")
+    async fn resolve_read(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<String, PureError> {
+        let lexical = self.policy.resolve_read(path, cwd)?;
+        let output = self
+            .backend
+            .exec(&format!(
+                "resolved=$(readlink -m -- {path}) || exit 2; printf '%s' \"$resolved\"",
+                path = shell_quote_word(&lexical),
+            ))
+            .await
+            .map_err(|error| file_error("read_file", error))?;
+        let resolved = PathBuf::from(output.stdout.trim());
+        if output.status != 0 || !resolved.is_absolute() {
+            return Err(file_error("read_file", "容器路径不能解析"));
+        }
+        self.policy.authorize_read(&resolved)
     }
 
-    /// 写路径检查：规范化词法路径与容器内解析后的最终路径各判一次，`/references` 优先于写许可。
-    async fn resolve_write(&self, path: &str, cwd: Option<&str>) -> pl_protocol::Result<String> {
+    async fn resolve_write(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<String, PureError> {
         self.backend
             .authorize_container_write(&self.policy.write_policy, cwd, path)
             .await
-            .map_err(|refusal| file_error("apply_patch", refusal.message()))
+            .map_err(|error| file_error("apply_patch", error.message()))
     }
 
-    /// 在容器内解析一个已归一化容器路径的最终形态；解析失败显式报错，不降级成未校验路径。
-    async fn resolve_in_container(&self, lexical: &str, tool: &str) -> pl_protocol::Result<String> {
-        let command = format!(
-            "resolved=$(readlink -f -- {path}) || exit 2; printf '%s' \"$resolved\"",
-            path = shell_quote_word(lexical),
-        );
+    pub(crate) async fn read_bytes(
+        &self,
+        request: WorkspaceFileReadBytesRequest,
+    ) -> std::result::Result<Vec<u8>, PureError> {
+        let path = self
+            .resolve_read(&request.path, request.cwd.as_deref())
+            .await?;
+        let stat = self
+            .stat_optional(StatRequest {
+                path: path.clone(),
+                cwd: None,
+            })
+            .await?
+            .ok_or_else(|| file_error("read_file", "文件不存在"))?;
+        if !stat.is_file {
+            return Err(file_error("read_file", "路径不是普通文件"));
+        }
+        if request
+            .max_bytes
+            .is_some_and(|cap| stat.len.is_some_and(|len| len > cap as u64))
+        {
+            return Err(file_error("read_file", "文件超过读取上限"));
+        }
+        let bytes = self
+            .backend
+            .read_bytes(&path)
+            .await
+            .map_err(|error| file_error("read_file", error))?;
+        if request.max_bytes.is_some_and(|cap| bytes.len() > cap) {
+            return Err(file_error("read_file", "文件在读取期间增大并超过上限"));
+        }
+        Ok(bytes)
+    }
+
+    async fn remove_file(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> std::result::Result<(), PureError> {
+        let path = self.resolve_write(path, cwd).await?;
         let output = self
             .backend
-            .exec(ContainerExecRequest {
-                call_id: None,
-                command,
-                cwd: Some("/".to_string()),
-                timeout_secs: Some(10),
-                output_bytes_cap: None,
-                cancellation_token: None,
-            })
+            .exec(&format!("rm -f -- {}", shell_quote_word(&path)))
             .await
-            .map_err(|error| file_error(tool, error))?;
-        let resolved = PathBuf::from(output.stdout.trim());
-        if output.status != 0 || !resolved.is_absolute() {
-            return Err(file_error(
-                tool,
-                format!("container path `{lexical}` cannot be resolved"),
-            ));
+            .map_err(|error| file_error("apply_patch", error))?;
+        if output.status != 0 {
+            return Err(file_error("apply_patch", output.stderr));
         }
-        Ok(resolved.to_string_lossy().into_owned())
+        Ok(())
     }
 }
 
-/// 本 generation 已应用的参考源在容器内的只读路径。
-///
-/// 只来自租约持有的 applied 快照：同一 Thread 的读根与实际挂载的 generation 必须一致，
-/// 不能按 agent 重新查一个已经换代的环境。
-fn reference_read_roots(lease: &AgentEnvironmentLease) -> Vec<PathBuf> {
-    lease
-        .references()
-        .references
-        .iter()
-        .map(|reference| PathBuf::from(&reference.container_path))
-        .collect()
-}
-
-impl WorkspaceFileBackend for MaiWorkspaceFileBackend {
-    async fn default_cwd(&self) -> pl_protocol::Result<String> {
-        Ok(self.policy.default_cwd.to_string_lossy().into_owned())
-    }
+impl StatBackend for MaiWorkspaceFileBackend {
+    type Error = PureError;
 
     async fn stat_optional(
         &self,
-        request: WorkspaceFileStatRequest,
-    ) -> pl_protocol::Result<Option<WorkspaceFileStat>> {
+        request: StatRequest,
+    ) -> std::result::Result<Option<FileStat>, PureError> {
         let path = self
             .resolve_read(&request.path, request.cwd.as_deref())
             .await?;
-        self.inner
-            .stat_optional(WorkspaceFileStatRequest {
-                path,
-                cwd: Some("/".to_string()),
-            })
+        let command = format!(
+            "p={path}; if test -f \"$p\"; then printf 'file\\t'; wc -c < \"$p\"; elif test -d \"$p\"; then printf 'dir\\t0'; elif test -e \"$p\" || test -L \"$p\"; then printf 'other\\t0'; else parent=\"$p\"; while test \"$parent\" != /; do parent=$(dirname -- \"$parent\") || exit 14; if test -d \"$parent\"; then test -x \"$parent\" || exit 13; elif test -e \"$parent\" || test -L \"$parent\"; then exit 14; fi; done; printf 'missing\\t0'; fi",
+            path = shell_quote_word(&path),
+        );
+        let output = self
+            .backend
+            .exec(&command)
             .await
+            .map_err(|error| file_error("stat_path", error))?;
+        if output.status != 0 {
+            return Err(file_error("stat_path", output.stderr));
+        }
+        let mut values = output.stdout.split_whitespace();
+        let kind = values
+            .next()
+            .ok_or_else(|| file_error("stat_path", "缺少文件类型"))?;
+        let len = values
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| file_error("stat_path", "缺少有效字节长度"))?;
+        if kind == "missing" {
+            return Ok(None);
+        }
+        if !matches!(kind, "file" | "dir" | "other") {
+            return Err(file_error("stat_path", "未知文件类型"));
+        }
+        Ok(Some(FileStat {
+            path: request.path,
+            is_file: kind == "file",
+            is_dir: kind == "dir",
+            len: (kind == "file").then_some(len),
+            readonly: None,
+            modified_at: None,
+        }))
+    }
+}
+
+impl WorkspaceFileReader for MaiWorkspaceFileBackend {
+    fn default_cwd(&self) -> &str {
+        &self.default_cwd
     }
 
-    async fn read_text(&self, request: WorkspaceFileReadRequest) -> pl_protocol::Result<String> {
-        let path = self
-            .resolve_read(&request.path, request.cwd.as_deref())
-            .await?;
-        self.inner
-            .read_text(WorkspaceFileReadRequest {
-                path,
-                cwd: Some("/".to_string()),
-            })
-            .await
-    }
-
-    async fn read_bytes(
+    async fn read_text(
         &self,
-        request: WorkspaceFileReadBytesRequest,
-    ) -> pl_protocol::Result<Vec<u8>> {
-        let path = self
-            .resolve_read(&request.path, request.cwd.as_deref())
-            .await?;
-        self.inner
+        request: WorkspaceFileReadRequest,
+    ) -> std::result::Result<String, PureError> {
+        let bytes = self
             .read_bytes(WorkspaceFileReadBytesRequest {
-                path,
-                cwd: Some("/".to_string()),
-                max_bytes: request.max_bytes,
+                path: request.path,
+                cwd: request.cwd,
+                max_bytes: None,
             })
-            .await
-    }
-
-    async fn write_text(&self, request: WorkspaceFileWriteRequest) -> pl_protocol::Result<()> {
-        let path = self
-            .resolve_write(&request.path, request.cwd.as_deref())
             .await?;
-        self.inner
-            .write_text(WorkspaceFileWriteRequest {
-                mode: request.mode,
-                path,
-                cwd: Some("/".to_string()),
-                content: request.content,
-            })
-            .await
-    }
-
-    async fn remove_file(&self, request: WorkspaceFileRemoveRequest) -> pl_protocol::Result<()> {
-        let path = self
-            .resolve_write(&request.path, request.cwd.as_deref())
-            .await?;
-        self.inner
-            .remove_file(WorkspaceFileRemoveRequest {
-                path,
-                cwd: Some("/".to_string()),
-            })
-            .await
+        String::from_utf8(bytes).map_err(|error| file_error("read_file", error))
     }
 
     async fn list(
         &self,
         request: WorkspaceFileListRequest,
-    ) -> pl_protocol::Result<WorkspaceFileListResult> {
-        let path = self
-            .resolve_read(&request.path, request.cwd.as_deref())
-            .await?;
-        self.inner
-            .list(WorkspaceFileListRequest {
-                path,
-                cwd: Some("/".to_string()),
-                glob: request.glob,
-                max_files: request.max_files,
-                include_dirs: request.include_dirs,
-            })
-            .await
+    ) -> std::result::Result<WorkspaceFileListResult, PureError> {
+        self.list_files(request).await
     }
 }
 
@@ -206,48 +218,37 @@ impl WorkspaceFileBackend for MaiWorkspaceFileBackend {
 struct WorkspaceFilePolicy {
     default_cwd: PathBuf,
     read_roots: Vec<PathBuf>,
-    /// 写许可：`/references` 整个命名空间优先拒写，其余沿用冻结后的原写范围。
     write_policy: ContainerWritePolicy,
 }
 
 impl WorkspaceFilePolicy {
-    /// 从实际工作区及已冻结的只读挂载构造策略；额外读根绝不进入写许可。
-    fn from_workspace(workspace: &AgentWorkspace, read_only_roots: Vec<PathBuf>) -> Self {
-        let mut read_roots = match workspace.boundary() {
-            WorkspaceBoundary::HostPermitted => vec![PathBuf::from("/")],
-            WorkspaceBoundary::Confined => vec![workspace.root().to_path_buf()],
+    fn from_workspace(workspace: &MaiWorkspaceAccess, read_only_roots: Vec<PathBuf>) -> Self {
+        let mut read_roots = match workspace.scope() {
+            WorkspaceReadScope::Project => vec![workspace.root().to_owned()],
+            WorkspaceReadScope::Container => vec!["/".into()],
         };
         read_roots.extend(read_only_roots);
-        let writable_roots = match (workspace.boundary(), workspace.writable_paths()) {
-            (WorkspaceBoundary::HostPermitted, None) => vec![PathBuf::from("/")],
-            (_, Some(paths)) => paths.to_vec(),
-            (WorkspaceBoundary::Confined, None) => vec![workspace.root().to_path_buf()],
-        };
-        Self::new(workspace.root().to_path_buf(), read_roots, writable_roots)
-    }
-
-    fn new(default_cwd: PathBuf, read_roots: Vec<PathBuf>, writable_roots: Vec<PathBuf>) -> Self {
         Self {
-            write_policy: ContainerWritePolicy::within(default_cwd.clone(), writable_roots),
-            default_cwd,
+            default_cwd: workspace.root().to_owned(),
             read_roots,
+            write_policy: ContainerWritePolicy::within(
+                workspace.root(),
+                workspace.writable_roots().to_vec(),
+            ),
         }
     }
 
-    /// 读路径的规范化与读根判定；解析后的最终路径由调用方再判一次。
     fn resolve_read(
         &self,
         path: &str,
         cwd: Option<&str>,
-        tool: &str,
-    ) -> pl_protocol::Result<String> {
-        let candidate = normalize_container_path(&self.default_cwd, cwd, path)
-            .map_err(|error| file_error(tool, error))?;
-        self.authorize_read(&candidate, tool)
+    ) -> std::result::Result<String, PureError> {
+        let path = normalize_container_path(&self.default_cwd, cwd, path)
+            .map_err(|error| file_error("read_file", error))?;
+        self.authorize_read(&path)
     }
 
-    /// 读许可判定：按路径组件边界比较，不做字符串前缀比较。
-    fn authorize_read(&self, path: &Path, tool: &str) -> pl_protocol::Result<String> {
+    fn authorize_read(&self, path: &Path) -> std::result::Result<String, PureError> {
         if self
             .read_roots
             .iter()
@@ -256,18 +257,15 @@ impl WorkspaceFilePolicy {
             return Ok(path.to_string_lossy().into_owned());
         }
         Err(file_error(
-            tool,
-            format!(
-                "container path `{}` is outside the frozen Agent workspace receipt",
-                path.display()
-            ),
+            "read_file",
+            "路径超出冻结的工作区或只读参考范围",
         ))
     }
 }
 
 fn file_error(tool: &str, error: impl std::fmt::Display) -> PureError {
     PureError::ToolExecutionFailed {
-        tool: tool.to_string(),
+        tool: tool.to_owned(),
         error: error.to_string(),
     }
 }
@@ -275,152 +273,70 @@ fn file_error(tool: &str, error: impl std::fmt::Display) -> PureError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::container::ContainerWriteRefusal;
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn confined_reviewer_receives_only_its_frozen_project_read_view() {
-        let workspace = AgentWorkspace::confined(
-            PathBuf::from("/workspace/repo"),
-            pl_tool::workspace::WorkspaceMutability::ReadOnly,
-        );
+    fn frozen_reviewer_view_is_readable_and_all_writes_are_denied() {
+        let workspace = MaiWorkspaceAccess::readonly("/workspace/repo".into());
         let policy = WorkspaceFilePolicy::from_workspace(&workspace, vec!["/project/repo".into()]);
         assert_eq!(
             policy
-                .resolve_read("/project/repo/AGENTS.md", None, "read_file")
+                .resolve_read("/project/repo/AGENTS.md", None)
                 .unwrap(),
             "/project/repo/AGENTS.md"
         );
+        for path in [
+            "/project/repo/file",
+            "/workspace/repo/file",
+            "/references/linux/file",
+        ] {
+            assert!(policy.write_policy.authorize(Path::new(path)).is_err());
+        }
         assert!(
             policy
-                .write_policy
-                .authorize(Path::new("/project/repo/AGENTS.md"))
+                .resolve_read("/project/repo-other/secret", None)
                 .is_err()
         );
-        assert!(
-            policy
-                .resolve_read("/project/repo-other/secret", None, "read_file")
-                .is_err()
-        );
-        assert!(
-            policy
-                .authorize_read(Path::new("/etc/passwd"), "read_file")
-                .is_err()
-        );
-        let unmounted = WorkspaceFilePolicy::from_workspace(&workspace, vec![]);
-        assert!(
-            unmounted
-                .resolve_read("/project/repo/AGENTS.md", None, "read_file")
-                .is_err()
-        );
-    }
-
-    fn policy() -> WorkspaceFilePolicy {
-        WorkspaceFilePolicy::new(
-            PathBuf::from("/workspace/repo"),
-            vec![
-                PathBuf::from("/workspace/repo"),
-                PathBuf::from("/project/repo"),
-                PathBuf::from("/references/linux"),
-            ],
-            vec![PathBuf::from("/workspace/repo/crates/runtime")],
-        )
+        assert!(policy.authorize_read(Path::new("/etc/passwd")).is_err());
     }
 
     #[test]
-    fn project_view_is_readable_but_never_writable() {
-        let policy = policy();
+    fn directory_writes_and_reference_reads_keep_distinct_roots() {
+        let workspace = MaiWorkspaceAccess::confined("/workspace/repo".into());
+        let mut policy =
+            WorkspaceFilePolicy::from_workspace(&workspace, vec!["/references/linux".into()]);
+        policy.write_policy =
+            ContainerWritePolicy::within("/workspace/repo", vec!["/workspace/repo/src".into()]);
         assert_eq!(
             policy
-                .resolve_read(
-                    "/project/repo/.agents/skills/review/SKILL.md",
-                    None,
-                    "read_file",
-                )
+                .resolve_read("/references/linux/README", None)
                 .unwrap(),
-            "/project/repo/.agents/skills/review/SKILL.md"
+            "/references/linux/README"
         );
-        assert_eq!(
-            Err(ContainerWriteRefusal::OutsideWritableRoot {
-                path: "/project/repo/.agents/skills/review/SKILL.md".to_string(),
-            }),
+        assert!(
             policy
                 .write_policy
-                .authorize(Path::new("/project/repo/.agents/skills/review/SKILL.md"))
+                .authorize(Path::new("/workspace/repo/src/lib.rs"))
+                .is_ok()
         );
-    }
-
-    #[test]
-    fn frozen_directory_write_scope_rejects_escape() {
-        let policy = policy();
-        assert_eq!(
-            Ok(()),
-            policy
-                .write_policy
-                .authorize(Path::new("/workspace/repo/crates/runtime/src/lib.rs"))
-        );
-        assert!(normalize_container_path(&policy.default_cwd, None, "../Cargo.toml").is_err());
-        assert_eq!(
-            Err(ContainerWriteRefusal::OutsideWritableRoot {
-                path: "/workspace/repo/Cargo.toml".to_string(),
-            }),
+        assert!(
             policy
                 .write_policy
                 .authorize(Path::new("/workspace/repo/Cargo.toml"))
-        );
-        assert!(
-            policy
-                .resolve_read("/etc/passwd", None, "read_file")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn reference_namespace_is_readable_and_never_writable() {
-        let policy = policy();
-        assert_eq!(
-            policy
-                .resolve_read("/references/linux/kernel/irq/manage.c", None, "read_file")
-                .unwrap(),
-            "/references/linux/kernel/irq/manage.c"
-        );
-        // 拒写范围优先于任何写许可：即使 Agent 的写根放大到 `/`，引用命名空间也不可写。
-        let host_permitted =
-            WorkspaceFilePolicy::new(PathBuf::from("/"), Vec::new(), vec![PathBuf::from("/")]);
-        assert_eq!(
-            Err(ContainerWriteRefusal::ReferenceReadOnly {
-                path: "/references/linux/kernel/irq/manage.c".to_string(),
-            }),
-            host_permitted
-                .write_policy
-                .authorize(Path::new("/references/linux/kernel/irq/manage.c"))
-        );
-    }
-
-    #[test]
-    fn reserved_namespace_boundary_is_compared_by_components() {
-        // `/references-evil` 与 `/references` 共享字符串前缀，但不是保留命名空间内的路径。
-        assert!(!path_is_within(
-            Path::new("/references-evil/repo"),
-            Path::new("/references")
-        ));
-        assert!(path_is_within(
-            Path::new("/references/linux"),
-            Path::new("/references")
-        ));
-        assert!(path_is_within(
-            Path::new("/references"),
-            Path::new("/references")
-        ));
-    }
-
-    #[test]
-    fn physical_path_outside_receipt_is_rejected_after_symlink_resolution() {
-        let roots = [PathBuf::from("/workspace/repo")];
+        assert!(policy.resolve_read("../outside", None).is_err());
+        let unrestricted = ContainerWritePolicy::references_denied("/");
         assert!(
-            !roots
-                .iter()
-                .any(|root| path_is_within(Path::new("/etc/passwd"), root))
+            unrestricted
+                .authorize(Path::new("/references/linux/file"))
+                .is_err()
         );
+        assert!(
+            unrestricted
+                .authorize(Path::new("/references-evil/file"))
+                .is_ok()
+        );
+        assert!(policy.authorize_read(Path::new("/etc/passwd")).is_err());
     }
 }

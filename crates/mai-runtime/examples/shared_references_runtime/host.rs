@@ -4,8 +4,7 @@
 //! `AgentRuntime`（恢复准入、恢复收据、启动参考 worker）→ 写入 fixture provider 与
 //! 四个角色路由 → 逐个场景驱动真实 turn。
 //!
-//! 驱动**只改两处持久化状态**：provider/角色模型（本文件）与 `lifecycle` 在启动前给
-//! 父 Agent 冻结的被授权 Profile。其余夹具记录、源码与容器只读复用。
+//! provider 和角色路由通过 Mai 的公开配置协议写入，固定参考源码继续使用领域夹具。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,15 +12,13 @@ use std::sync::Arc;
 
 use mai_docker::{ContainerEnvironmentFacts, DockerClient};
 use mai_protocol::{
-    AgentConfigRequest, AgentConfigResponse, AgentDetail, AgentId, AgentSummary,
-    ProjectReferenceStatus, ProviderConfig, ProviderConfigSource, ProvidersConfigRequest,
-    ReferenceSource, ReferenceStatusQuery,
+    AgentConfigRequest, AgentConfigResponse, AgentDetail, AgentId, AgentModelPreference,
+    AgentSummary, CredentialChange, CustomModelDeclaration, CustomProviderCatalog,
+    CustomProviderConfig, ProjectReferenceStatus, ProviderConfig, ProviderConfigSource,
+    ProviderCredentialChanges, ProvidersConfigRequest, ReferenceSource, ReferenceStatusQuery,
 };
 use mai_runtime::{AgentRuntime, RuntimeConfig};
 use mai_store::MaiStore;
-use pl_model::config::{ModelRouteConfig, ProviderConfig as PlProviderConfig, ProviderId};
-use pl_model::model::{ModelInfo, ModelTransportProfile};
-use pl_model::provider::{ProviderConnectionMode, ProviderEndpoint, ProviderWireProtocol};
 use serde_json::{Value, json};
 
 use crate::error::{Result, error};
@@ -119,26 +116,30 @@ impl RuntimeHost {
             .into_iter()
             .filter(|provider| provider.id != PROVIDER_ID)
             .map(|provider| {
-                let source = match provider.config.preset_id() {
-                    Some(preset) => ProviderConfigSource::Preset {
-                        preset_id: preset.to_string(),
-                        name: provider.config.name.clone(),
-                        base_url: provider.config.base_url.clone(),
-                        bearer_token: None,
-                        bearer_token_env: provider.config.bearer_token_env.clone(),
-                        http_headers: None,
+                let public = provider.config;
+                let source = match public.preset {
+                    Some(preset_id) => ProviderConfigSource::Preset {
+                        preset_id,
+                        name: public.name,
+                        base_url: public.base_url,
                     },
                     None => ProviderConfigSource::Custom {
-                        config: provider.config,
+                        config: CustomProviderConfig {
+                            name: public.name,
+                            base_url: public.base_url,
+                            protocol: public.protocol,
+                            catalog: None,
+                        },
                     },
                 };
                 ProviderConfig {
                     id: provider.id,
                     source,
+                    credentials: ProviderCredentialChanges::default(),
                 }
             })
             .collect::<Vec<_>>();
-        entries.push(acceptance_provider(&self.config)?);
+        entries.push(acceptance_provider(&self.config));
         let providers = self
             .runtime
             .update_providers(ProvidersConfigRequest { providers: entries })
@@ -151,7 +152,7 @@ impl RuntimeHost {
             })?;
         let agent_config = self
             .runtime
-            .update_agent_config(acceptance_routes()?)
+            .update_agent_config(acceptance_routes())
             .await
             .map_err(|cause| {
                 error(
@@ -160,10 +161,12 @@ impl RuntimeHost {
                 )
             })?;
         ensure_responses_http(&agent_config)?;
-        let transport = agent_config
-            .effective_executor
-            .as_ref()
-            .map(|effective| transport_label(effective.transport.clone()));
+        let transport = agent_config.effective_executor.as_ref().map(|effective| {
+            format!(
+                "{}/{}",
+                effective.transport.protocol, effective.transport.default_connection_mode
+            )
+        });
         Ok(json!({
             "provider_id": PROVIDER_ID,
             "provider_count": providers.providers.len(),
@@ -302,38 +305,54 @@ pub async fn configure_only(config: &DriverConfig, evidence: &mut Evidence) -> R
     Ok(())
 }
 
-fn acceptance_provider(config: &DriverConfig) -> Result<ProviderConfig> {
-    let endpoint = ProviderEndpoint::compatible(PROVIDER_NAME, config.provider_base_url.clone());
-    let mut model = ModelInfo::compatible(MODEL_SLUG);
-    // 多轮验收共用历史；本地确定性 provider 不使用真实供应商的上下文配额。
-    model.context_window = Some(1_000_000);
-    model.max_context_window = Some(1_000_000);
-    // 默认连接方式是 WebSocket；HTTP SSE fixture 必须显式声明 responses_http。
-    model
-        .binding
-        .set_transport(ModelTransportProfile::responses_http());
-    let mut provider = PlProviderConfig::from_explicit_models(endpoint, vec![model]);
-    provider.bearer_token = Some(PROVIDER_TOKEN.to_string());
-    Ok(ProviderConfig {
-        id: PROVIDER_ID.to_string(),
-        source: ProviderConfigSource::Custom { config: provider },
-    })
+fn acceptance_provider(config: &DriverConfig) -> ProviderConfig {
+    ProviderConfig {
+        id: PROVIDER_ID.into(),
+        source: ProviderConfigSource::Custom {
+            config: CustomProviderConfig {
+                name: PROVIDER_NAME.into(),
+                base_url: config.provider_base_url.clone(),
+                protocol: "open_ai_compatible".into(),
+                catalog: Some(CustomProviderCatalog {
+                    models: vec![CustomModelDeclaration {
+                        id: MODEL_SLUG.into(),
+                        metadata: BTreeMap::from([
+                            ("context_window".into(), json!(1_000_000)),
+                            ("max_context_window".into(), json!(1_000_000)),
+                        ]),
+                        options: BTreeMap::from([(
+                            "binding".into(),
+                            json!({ "transport": {
+                                "protocol": "responses",
+                                "supported_connection_modes": ["http"],
+                                "default_connection_mode": "http",
+                            }}),
+                        )]),
+                    }],
+                }),
+            },
+        },
+        credentials: ProviderCredentialChanges {
+            bearer_token: Some(CredentialChange::Set {
+                value: PROVIDER_TOKEN.into(),
+            }),
+            ..ProviderCredentialChanges::default()
+        },
+    }
 }
 
-fn acceptance_routes() -> Result<AgentConfigRequest> {
-    let provider = ProviderId::new(PROVIDER_ID)
-        .map_err(|cause| error("provider_id_invalid", format!("provider id 非法：{cause}")))?;
-    let route = ModelRouteConfig {
-        provider,
-        model: MODEL_SLUG.to_string(),
+fn acceptance_routes() -> AgentConfigRequest {
+    let route = AgentModelPreference {
+        provider: PROVIDER_ID.into(),
+        model: MODEL_SLUG.into(),
         effort: None,
     };
-    Ok(AgentConfigRequest {
+    AgentConfigRequest {
         planner: Some(route.clone()),
         explorer: Some(route.clone()),
         executor: Some(route.clone()),
         reviewer: Some(route),
-    })
+    }
 }
 
 fn ensure_responses_http(config: &AgentConfigResponse) -> Result<()> {
@@ -367,8 +386,8 @@ fn ensure_responses_http(config: &AgentConfigResponse) -> Result<()> {
                 ),
             ));
         }
-        if effective.transport.protocol != ProviderWireProtocol::Responses
-            || effective.transport.default_connection_mode != ProviderConnectionMode::Http
+        if effective.transport.protocol != "responses"
+            || effective.transport.default_connection_mode != "http"
         {
             return Err(error(
                 "agent_route_transport_not_http",
@@ -380,13 +399,6 @@ fn ensure_responses_http(config: &AgentConfigResponse) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn transport_label(transport: ModelTransportProfile) -> String {
-    format!(
-        "{:?}/{:?}",
-        transport.protocol, transport.default_connection_mode
-    )
 }
 
 /// 两类参考源的宿主内容摘要（与真实验证器同一套扫描与摘要域）。

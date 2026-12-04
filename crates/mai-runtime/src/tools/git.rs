@@ -1,4 +1,9 @@
 use std::collections::BTreeMap;
+
+use any_agent::binding::{CallContext, OpaquePayload, ToolError, ToolOutput};
+use any_agent::context::ContextContent;
+use any_agent::tool::opaque::{Registration, RuntimeTool};
+use any_agent::{Tool, ToolDefinition};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -9,16 +14,15 @@ use mai_protocol::AgentId;
 use mai_protocol::ProjectId;
 #[cfg(test)]
 use mai_protocol::ProjectSummary;
-use pl_core::tool::opaque::{Registration, ToolAuthorization};
 #[cfg(test)]
-use pl_tool::execution::{ExecutionBackend, ExecutionOutput, ExecutionRequest};
+use pl_tool_git::GIT_TOKEN_ENV;
 #[cfg(test)]
-use pl_tool::git::GIT_TOKEN_ENV;
-use pl_tool::git::{
-    GitCredential, GitCredentialProvider, GitCredentialRequest, GitPolicy, GitWorkspaceConfig,
+use pl_tool_git::{GitCommand, GitCommandOutput};
+use pl_tool_git::{
+    GitCredential, GitCredentialProvider, GitCredentialRequest, GitError, GitExecutor, GitNetwork,
+    GitOutput, GitPolicy, GitRunner, GitWorkspaceConfig,
 };
-#[cfg(test)]
-use serde_json::Value;
+use pl_tool_git::{branch, commit, diff, fetch, push, status, sync_default_branch, workspace_info};
 use serde_json::json;
 #[cfg(test)]
 use tokio::process::Command;
@@ -45,110 +49,146 @@ pub(crate) enum GitToolBackend<'a> {
     },
 }
 
-#[cfg(test)]
-pub(crate) async fn execute_git_tool(
-    context: GitToolContext<'_>,
-    name: &str,
-    arguments: Value,
-) -> Result<pl_core::tool::ToolOutput> {
-    let GitToolBackend::Host { projects_root, .. } = &context.backend;
-    let clone =
-        projects::workspace::agent_clone_path(projects_root, context.project.id, context.agent_id);
-    if !clone.exists() {
-        return Err(RuntimeError::InvalidInput(
-            "project git workspace is not available".to_string(),
-        ));
-    }
-    let kind = pl_tool::git::GitToolKind::from_name(name)
-        .ok_or_else(|| RuntimeError::InvalidInput(format!("unsupported git tool `{name}`")))?;
-    let tool = pl_tool::git::GitTool::new(
-        kind,
-        git_workspace_config(&context),
-        Arc::new(ProjectGitExecutionBackend),
-        Arc::new(MaiGitCredentialProvider::Static {
-            token: context.token.clone(),
-        }),
-    );
-    let content = serde_json::to_string(&arguments)
-        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    let input = pl_core::context::OpaquePayload::new("application/json", 1, content)
-        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    let call = pl_core::tool::opaque::CallContext {
-        grant: Default::default(),
-        context: Default::default(),
-        model_projection: None,
-        tasks: None,
-        thread_id: "test-thread".to_string(),
-        turn_id: "test-turn".to_string(),
-        call_id: "test-call".to_string(),
-        cancellation: tokio_util::sync::CancellationToken::new(),
-        extensions: Arc::new(std::collections::BTreeMap::new()),
-        catalog: Arc::from(Vec::new()),
-        extension_sequence: 0,
-        history_fence: 0,
-    };
-    pl_core::tool::opaque::Tool::execute(&tool, input, call)
-        .await
-        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
-}
-
-/// mai 产品宿主上的 pl-tool Git 工具绑定。
-///
-/// mai 负责工作区物理来源、执行后端与凭据选择；通用 Git 工具实现、参数 schema 与
-/// 执行语义由 pl-tool 提供。授权身份由产品层在装配 Thread 时按 project/review 权限
-/// 给出，本模块不推断业务权限。
+/// Mai 工作区、凭据与环境租约组成的 Git 宿主绑定。
 pub(crate) struct NativeGitToolRuntime {
-    pub(crate) config: GitWorkspaceConfig,
-    pub(crate) backend: Arc<MaiGitExecutionBackend>,
-    pub(crate) credential_provider: Arc<MaiGitCredentialProvider>,
-    pub(crate) kinds: Vec<pl_tool::git::GitToolKind>,
+    config: GitWorkspaceConfig,
+    backend: Arc<MaiGitExecutionBackend>,
+    credential_provider: Arc<MaiGitCredentialProvider>,
 }
 
 impl NativeGitToolRuntime {
-    /// 按给定授权身份构造该 Thread 独占的 pl-tool Git 注册项。
-    ///
-    /// 每个注册项持有独立的 `GitTool` 实例；调用方不得缓存或把同一批实例安装到其它 Thread。
     pub(crate) fn registrations(
         &self,
-        authorization: ToolAuthorization,
+        workspace: crate::turn::workspace_registrations::MaiWorkspaceAccess,
     ) -> Result<Vec<Registration>> {
-        self.kinds
-            .iter()
-            .map(|kind| self.registration(*kind, authorization.clone()))
+        git_tools(&self.config, &self.backend, &self.credential_provider)
+            .into_iter()
+            .filter(|(definition, _)| {
+                !workspace.is_readonly()
+                    || matches!(
+                        definition.name(),
+                        status::NAME | diff::NAME | workspace_info::NAME
+                    )
+            })
+            .map(|(definition, tool)| {
+                let name = definition.name();
+                let programmatic = matches!(name, status::NAME | diff::NAME | workspace_info::NAME);
+                Registration::prepare(name.to_owned(), definition, programmatic)
+                    .map(|prepared| {
+                        prepared
+                            .attach(tool)
+                            .with_authorization(workspace.authorization())
+                    })
+                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+            })
             .collect()
     }
+}
 
-    fn registration(
-        &self,
-        kind: pl_tool::git::GitToolKind,
-        authorization: ToolAuthorization,
-    ) -> Result<Registration> {
-        let declaration =
-            pl_model::runtime::thread_tool_declaration(&kind.to_spec()).map_err(|error| {
-                RuntimeError::InvalidInput(format!(
-                    "failed to encode git tool `{}` declaration: {error}",
-                    kind.name()
-                ))
-            })?;
-        pl_tool::git::GitTool::new(
-            kind,
-            self.config.clone(),
-            self.backend.clone(),
-            self.credential_provider.clone(),
-        )
-        .registration(declaration, authorization)
-        .map_err(|error| {
-            RuntimeError::InvalidInput(format!(
-                "failed to register git tool `{}`: {error}",
-                kind.name()
-            ))
-        })
+fn git_tools<E, P>(
+    config: &GitWorkspaceConfig,
+    backend: &Arc<E>,
+    provider: &Arc<P>,
+) -> [(ToolDefinition, RuntimeTool); 8]
+where
+    E: GitExecutor + 'static,
+    P: GitCredentialProvider + 'static,
+{
+    let runner = || GitRunner::new(config.clone(), Arc::clone(backend));
+    let network = || GitNetwork::new(runner(), Arc::clone(provider));
+    [
+        bind_git(status::GitStatus::new(runner(), status::definition())),
+        bind_git(diff::GitDiff::new(runner(), diff::definition())),
+        bind_git(branch::GitBranch::new(runner(), branch::definition())),
+        bind_git(fetch::GitFetch::new(network(), fetch::definition())),
+        bind_git(commit::GitCommit::new(runner(), commit::definition())),
+        bind_git(push::GitPush::new(network(), push::definition())),
+        bind_git(workspace_info::GitWorkspaceInfo::new(
+            config.clone(),
+            workspace_info::definition(),
+        )),
+        bind_git(sync_default_branch::GitSyncDefaultBranch::new(
+            network(),
+            sync_default_branch::definition(),
+        )),
+    ]
+}
+
+fn bind_git<T>(tool: T) -> (ToolDefinition, RuntimeTool)
+where
+    T: Tool<Input = String, Context = (), Output = GitOutput, Error = GitError> + 'static,
+{
+    (
+        tool.definition().clone(),
+        RuntimeTool::new(GitInvocation(tool)),
+    )
+}
+
+struct GitInvocation<T>(T);
+
+impl<T> Tool for GitInvocation<T>
+where
+    T: Tool<Input = String, Context = (), Output = GitOutput, Error = GitError>,
+{
+    type Input = OpaquePayload;
+    type Context = CallContext;
+    type Output = ToolOutput;
+    type Error = ToolError;
+
+    fn definition(&self) -> &ToolDefinition {
+        self.0.definition()
     }
+
+    async fn execute(
+        &self,
+        input: OpaquePayload,
+        call: CallContext,
+    ) -> std::result::Result<ToolOutput, ToolError> {
+        if input.format() != "application/json" || input.version() != 1 {
+            return Err(ToolError::new(RuntimeError::InvalidInput(
+                "unsupported Git argument encoding".to_string(),
+            )));
+        }
+        if call.cancellation.is_cancelled() {
+            return Err(ToolError::new(any_agent::ThreadError::Cancelled));
+        }
+        match self.0.execute(input.content().to_owned(), ()).await {
+            Ok(output) => Ok(project_git_output(&output)),
+            Err(error) => Err(match error.observed() {
+                Some(output) => ToolError::operation(error, project_git_output(&output)),
+                None => ToolError::new(error),
+            }),
+        }
+    }
+}
+
+fn project_git_output(output: &GitOutput) -> ToolOutput {
+    let text = output.data().to_string();
+    let mut boundary = text.len().min(12 * 1024);
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let preview = if boundary < text.len() {
+        format!(
+            "{}\n[Git preview omitted {} bytes; full result retained in history.]",
+            &text[..boundary],
+            text.len() - boundary
+        )
+    } else {
+        text
+    };
+    ToolOutput::from_data(
+        output.data().clone(),
+        vec![ContextContent::Text {
+            text: preview.into(),
+        }],
+    )
 }
 
 pub(crate) async fn native_git_tool_runtime(
     runtime: Arc<AgentRuntime>,
     agent: &AgentRecord,
+    lease: Arc<mai_references::AgentEnvironmentLease>,
 ) -> Result<Option<NativeGitToolRuntime>> {
     let summary = agent.summary.read().await.clone();
     let Some(project_id) = summary.project_id else {
@@ -160,7 +200,6 @@ pub(crate) async fn native_git_tool_runtime(
         project_agent_workspace_volume(&project_id.to_string(), &summary.id.to_string());
     // Git 工具与命令/文件工具一样冻结本 Thread 的环境 generation：装配时取一次租约，
     // 运行前确认它仍然有效，运行中被撤销则清理本次 sidecar（见 `git_execution`）。
-    let lease = runtime.environment_lease(summary.id).await?;
     let mut workspace_info = BTreeMap::new();
     workspace_info.insert("project_id".to_string(), json!(project_id));
     workspace_info.insert("workspace_volume".to_string(), json!(workspace_volume));
@@ -190,7 +229,6 @@ pub(crate) async fn native_git_tool_runtime(
         config,
         backend,
         credential_provider,
-        kinds: pl_tool::git::GitToolKind::all().to_vec(),
     }))
 }
 
@@ -285,16 +323,16 @@ impl fmt::Debug for ProjectGitExecutionBackend {
 }
 
 #[cfg(test)]
-impl ExecutionBackend for ProjectGitExecutionBackend {
+impl GitExecutor for ProjectGitExecutionBackend {
     type Error = RuntimeError;
 
-    async fn run(&self, request: ExecutionRequest) -> Result<ExecutionOutput> {
+    async fn run(&self, request: GitCommand) -> Result<GitCommandOutput> {
         run_host_git_request(request).await
     }
 }
 
 #[cfg(test)]
-async fn run_host_git_request(request: ExecutionRequest) -> Result<ExecutionOutput> {
+async fn run_host_git_request(request: GitCommand) -> Result<GitCommandOutput> {
     let mut command = Command::new(&request.program);
     command.current_dir(&request.cwd).args(&request.args);
     apply_host_git_safety_environment(&mut command, &request.cwd);
@@ -305,7 +343,7 @@ async fn run_host_git_request(request: ExecutionRequest) -> Result<ExecutionOutp
             .map_err(|_| RuntimeError::InvalidInput("git command timed out".to_string()))?,
         None => command.output().await,
     }?;
-    Ok(ExecutionOutput {
+    Ok(GitCommandOutput {
         status: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
@@ -343,9 +381,51 @@ mod tests {
     use super::*;
     use crate::projects::workspace;
 
-    /// 读取 pl-tool Git 工具返回的完整业务载荷文本。
-    fn output_text(output: &pl_core::tool::ToolOutput) -> String {
-        output.payload().content().to_string()
+    async fn execute_git_tool(
+        context: GitToolContext<'_>,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolOutput> {
+        let config = git_workspace_config(&context);
+        if !config.worktree.exists() {
+            return Err(RuntimeError::InvalidInput(
+                "project git workspace is not available".to_string(),
+            ));
+        }
+        let tools = git_tools(
+            &config,
+            &Arc::new(ProjectGitExecutionBackend),
+            &Arc::new(MaiGitCredentialProvider::Static {
+                token: context.token,
+            }),
+        );
+        let (_, tool) = tools
+            .into_iter()
+            .find(|(definition, _)| definition.name() == name)
+            .expect("git tool registered");
+        let input = OpaquePayload::new("application/json", 1, arguments.to_string())
+            .expect("JSON arguments");
+        let call = CallContext {
+            grant: Default::default(),
+            context: Default::default(),
+            model_projection: None,
+            tasks: None,
+            thread_id: "test-thread".to_string(),
+            turn_id: "test-turn".to_string(),
+            call_id: "test-call".to_string(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            extensions: Default::default(),
+            catalog: Arc::from([]),
+            extension_sequence: 0,
+            history_fence: 0,
+        };
+        tool.execute(input, call)
+            .await
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+    }
+
+    fn output_text(output: &ToolOutput) -> String {
+        output.data().expect("git output data").to_string()
     }
 
     #[tokio::test]
@@ -367,7 +447,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_STATUS,
+            status::NAME,
             json!({}),
         )
         .await
@@ -398,16 +478,16 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_WORKSPACE_INFO,
+            workspace_info::NAME,
             json!({}),
         )
         .await
         .expect("execute info");
 
         let payload: Value = serde_json::from_str(&output_text(&execution)).expect("json payload");
-        assert_eq!(payload["project_id"], json!(project_id));
+        assert_eq!(payload["metadata"]["project_id"], json!(project_id));
         assert_eq!(
-            payload["repo_cache"],
+            payload["metadata"]["repo_cache"],
             json!(workspace::paths::project_repo_cache_path(
                 dir.path(),
                 project_id
@@ -435,7 +515,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_WORKSPACE_INFO,
+            workspace_info::NAME,
             json!({}),
         )
         .await
@@ -464,7 +544,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_DIFF,
+            diff::NAME,
             json!({ "path": "../secret" }),
         )
         .await
@@ -493,7 +573,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_BRANCH,
+            branch::NAME,
             json!({ "action": "create", "name": "../escape" }),
         )
         .await
@@ -522,7 +602,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: Some("secret-token".to_string()),
             },
-            pl_tool::git::TOOL_GIT_FETCH,
+            fetch::NAME,
             json!({ "remote": "upstream" }),
         )
         .await
@@ -551,7 +631,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: Some("secret-token".to_string()),
             },
-            pl_tool::git::TOOL_GIT_FETCH,
+            fetch::NAME,
             json!({ "refspec": "pull/679/head:refs/pull/679/head" }),
         )
         .await
@@ -585,7 +665,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: None,
             },
-            pl_tool::git::TOOL_GIT_COMMIT,
+            commit::NAME,
             json!({ "message": "save work" }),
         )
         .await
@@ -600,7 +680,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: Some("secret-token".to_string()),
             },
-            pl_tool::git::TOOL_GIT_PUSH,
+            push::NAME,
             json!({}),
         )
         .await
@@ -634,7 +714,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: Some("secret-token".to_string()),
             },
-            pl_tool::git::TOOL_GIT_SYNC_DEFAULT_BRANCH,
+            sync_default_branch::NAME,
             json!({}),
         )
         .await
@@ -644,7 +724,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_sync_default_branch_uses_pl_core_camel_case_input() {
+    async fn git_sync_default_branch_accepts_camel_case_input() {
         let dir = tempfile::tempdir().expect("tempdir");
         let git = fake_git_path_with_status(dir.path(), " M README.md\n");
         let project_id = uuid::Uuid::new_v4();
@@ -662,7 +742,7 @@ mod tests {
                 project: test_project(project_id, agent_id),
                 token: Some("secret-token".to_string()),
             },
-            pl_tool::git::TOOL_GIT_SYNC_DEFAULT_BRANCH,
+            sync_default_branch::NAME,
             json!({ "preserveChanges": true }),
         )
         .await

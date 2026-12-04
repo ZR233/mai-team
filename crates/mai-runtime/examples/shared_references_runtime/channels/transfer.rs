@@ -112,7 +112,7 @@ pub async fn case(
     let link_probe = Probe::new(
         format!("channels-link-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({ "command": format!("ln -sfn {private_target} {link} && echo linked=1") }),
         )],
     );

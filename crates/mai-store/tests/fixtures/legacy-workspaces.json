@@ -1,0 +1,45 @@
+[
+  {
+    "mode": "directory",
+    "projectRoot": "/project/repo",
+    "root": "/project/repo"
+  },
+  {
+    "mode": "directory",
+    "projectRoot": "/project/repo",
+    "root": "/project/repo",
+    "writablePaths": []
+  },
+  {
+    "mode": "directory",
+    "projectRoot": "/project/repo",
+    "root": "/project/repo",
+    "writablePaths": [
+      "/project/repo/src"
+    ]
+  },
+  {
+    "mode": "unrestricted",
+    "projectRoot": "/workspace",
+    "root": "/workspace"
+  },
+  {
+    "mode": "worktree",
+    "projectRoot": "/project/repo",
+    "root": "/project/worktree",
+    "worktree": {
+      "baseCommit": "0123456789abcdef",
+      "branch": "sample-branch",
+      "path": "/project/worktree",
+      "repositoryRoot": "/project/repo"
+    }
+  },
+  {
+    "mode": "review",
+    "projectRoot": "/project/repo",
+    "reviewTarget": {
+      "agentId": "archived-agent-1"
+    },
+    "root": "/project/worktree"
+  }
+]

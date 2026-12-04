@@ -46,10 +46,11 @@ Queued -> Preparing -> Running -> SubmissionPending -> Reconciling -> Succeeded
 `check_run`、`check_suite`、`workflow_run` 的 `completed` 会唤醒对应 PR。`push`
 不创建 Review Job，仍只同步默认分支与项目缓存。
 
-server 启动后每分钟复核到期的 CI watch；独立 discovery 每 10 分钟执行一次全量兜底扫描。
-CI 仍运行时 CAS 延期；变为合格时走同一个 PR 单活入队事务并删除 watch；PR 已
-关闭、变为 draft 或当前 head 已审查时删除 watch。GitHub 读取失败保留 watch
-等待重试。这样 completed webhook 偶发丢失或 server 重启都不会丢失待审查意图。
+server 启动后每分钟最多复核 10 条到期的 CI watch，按项目交错并优先检查较久未查的记录。
+独立 discovery 每 10 分钟执行一次全量兜底扫描。已关闭或转为 draft 的 PR 只读取详情。
+check-run 已确认 CI 在运行时省略旧式状态、Review 历史和提交时间请求。
+CI 仍运行时通过 head CAS 延期。同 head 的重复信号保留原检查时间，GitHub 限流时保存服务端的
+等待时间。变为合格时通过同一个 PR 单活事务入队并删除 watch，当前 head 已审查时也删除 watch。
 
 ## Discovery 契约
 
@@ -128,12 +129,14 @@ server 启动时：
 - worker 每次领取 Job 前也执行相同的 singleton repair，清理运行期间因取消、超时或旧版本缺陷
   留下的无主 Reviewer；修复失败时不领取新 Job，等待下一轮重试，避免反复制造
   `reviewer_slot_busy`。
+- 恢复和停用调度时按项目查询所有未结束的 `Syncing`、`Running` Run。历史页面可独立分页。
 
 ## Reviewer 与 Thread 生命周期
 
 Reviewer 是普通 project agent，但生命周期绑定 Job，而不是单次 Run。
 
 - 首次尝试创建 Reviewer、canonical Thread、精确 head 工作区和只读默认分支上下文。
+- Reviewer 身份和冻结审查上下文同时交给运行时。调用方在 canonical Thread 注册后通过 Agent 列表、项目详情和创建事件发现 Reviewer。
 - Reviewer system prompt 带有不可变的 Job ID、PR 和 head marker。若服务在 Agent 已持久化、但 `reviewer_agent_id` 尚未回写 Job 的窄窗口重启，只能由 marker 完全匹配的同一 Job 认领；不同 head 或不同 generation 不得复用。
 - 可重试失败保留同一个 Reviewer、Thread 和会话笔记；下一次尝试启动新的 continuation turn，不重放失败 turn。
 - 普通重启后，产品先恢复 Reviewer 身份；第一次查询进度或继续尝试时按 ID 惰性恢复持久化
@@ -158,7 +161,12 @@ PL 通过 `TurnFailure` 传递错误类别、provider code、HTTP status、用�
 
 PL 在单次模型请求内部仍可重试瞬态 provider 错误，但仅限尚未产生工具副作用的阶段。内部重试耗尽后，结构化失败交给 Job scheduler。
 
-每个 Job 最多五次尝试。第一次可重试失败开启 30 分钟窗口，后续四次本地退避依次为 5 秒、30 秒、2 分钟、5 分钟，并加入确定性的正负 20% jitter。Provider `Retry-After` 更长时优先使用，但不能把新尝试安排到窗口之外。窗口只限制启动新尝试，不中断已经正常运行的尝试。
+每个 Job 最多五次尝试。第一次可重试失败开启 30 分钟窗口，后续四次本地退避依次为 5 秒、30 秒、2 分钟、5 分钟，并加入确定性的正负 20% jitter。Provider `Retry-After` 更长时优先使用。GitHub 限流的等待可以越过本地窗口，仍受五次尝试上限约束。普通重试窗口只限制启动新尝试。
+
+项目 Review 的 GitHub JSON 读取与工具共用按凭据隔离的 ETag 缓存。账号身份缓存十分钟，
+固定提交 SHA 的 Git 对象缓存一小时。PR head、CI 状态与 Review 回执每次向 GitHub 校验。
+HTTP 403 或 429 指示限流时，同一 GitHub App 安装的后续读取等待 `Retry-After` 或配额重置时间。
+没有等待时间时使用一分钟退避，普通 403 权限错误按原路径返回。
 
 Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery 若确认 PR 仍满足 eligibility，
 可以使用同一 Job 的剩余尝试预算开启新的恢复窗口。恢复不复用已经按终态清理的 Reviewer，
@@ -176,7 +184,7 @@ Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery �
 - `Running` 连续 10 分钟没有模型、工具或进程 revision 进展时取消 turn。
 - 活跃 `exec` 使用其 `timeoutSeconds + 60 秒` 与 10 分钟中的较大值。
 - GitHub 提交 sidecar 最长 2 分钟。
-- `Reconciling` 最长 5 分钟，每 10 秒查询一次。
+- `Reconciling` 通常在 5 分钟内每 10 秒查询一次。GitHub 限流期间等待配额恢复，之后继续查询已提交的回执。
 - 终态 Reviewer 清理最长 2 分钟。
 
 租约心跳更新失败时重新读取 Job：如果当前 Job 已有有效提交回执，则只停止心跳并允许 turn 正常完成收尾；其他租约丢失或读取失败场景立即取消本地尝试，避免无法确认 owner 时继续产生副作用。取消 Agent turn 会同时触发 PL 对受管 exec 进程的清理。

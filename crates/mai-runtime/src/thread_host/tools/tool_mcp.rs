@@ -1,93 +1,66 @@
-//! 产品 Thread 的 MCP 工具装配。
-//!
-//! mai 只负责把本 Agent 容器已经冻结的 MCP generation 转成 PL Thread 独占的工具实例；连接、
-//! 探测、命名冲突、health 与工具发现都由 `pl_tool::mcp` 与 [`crate::mcp::ContainerMcpRuntime`]
-//! 提供。每个注册项持有同一 generation 的 lease 克隆，因此一次装配只能转移给一个 Thread。
-//!
-//! # 媒体保留
-//! PL 的 MCP 工具通过 [`pl_tool::media::ToolMediaHost`] 保留二进制结果。mai 把它委托给同一个
-//! 内容寻址存储 [`crate::thread_resources::MaiResourceStore`]：原始字节按摘要落盘，引用携带
-//! `image/png`、`audio/mpeg`、`application/pdf` 等原始 MIME。模型投影（图像归一化与 attachment
-//! Opaque payload）仍完全由 PL 负责，这里只做存储与 `RetainedToolMedia` 装配。
+//! 将 Agent 的冻结 MCP 租约和持久媒体端口绑定到独立工具。
 
-use std::sync::Arc;
+use std::{fmt::Debug, sync::Arc};
 
-use pl_core::{
-    context::ContextContent,
-    tool::opaque::{Registration, ToolError},
+use any_agent::binding::{CallContext, Registration, ToolError, ToolOutput, prepare_native_tool};
+use any_agent::context::{ContextContent, OpaquePayload, ResourceReference};
+use any_agent::model::{AttachmentModality, tool_projection};
+use any_agent::tool::opaque::{RuntimeTool, ToolAuthorization};
+use any_agent::{Tool, ToolDefinition, TypedTool};
+use pl_tool_mcp::{
+    list_resource_templates::ListMcpResourceTemplates,
+    list_resources::ListMcpResources,
+    read_resource::ReadMcpResource,
+    support::{Content, FrozenMcpLease, McpContext, McpError, McpOutput, Observed, ResultKind},
+    tool::McpTool,
 };
-use pl_tool::mcp::resources::{McpResourceToolKind, ThreadMcpResourceTool};
-use pl_tool::mcp::thread::ThreadMcpTool;
-use pl_tool::media::{RetainedToolMedia, ToolMedia, ToolMediaHost, ToolMediaKind};
+use pl_tool_media_support::{ImageOutputLimits, Media, MediaHost, MediaKind, Retained};
 
-use crate::state::AgentRecord;
+use crate::mcp::{ContainerMcpRuntime, McpLease};
 use crate::thread_resources::{MaiResourceStore, MaiResourceStoreError, thread_resources_root};
 use crate::{AgentRuntime, Result, RuntimeError};
 
-/// 把本 Agent 容器当前冻结的 MCP generation 装配成 Thread 独占的注册项。
-///
-/// 容器 MCP runtime 尚未驻留时返回显式错误：调用方必须先确保 Agent 容器存在，不能因为
-/// “没有 MCP 工具”而静默发布一个缺少已配置能力的 Thread。
+type McpMedia = Vec<ContextContent>;
+type ToolResult<T> = std::result::Result<T, ToolError>;
+
 pub(super) async fn registrations(
     runtime: &Arc<AgentRuntime>,
-    agent: &AgentRecord,
+    mcp: &ContainerMcpRuntime,
 ) -> Result<McpThreadTools> {
-    let Some(mcp) = agent.mcp.read().await.clone() else {
-        return Err(invalid(format!(
-            "agent {} has no resident MCP runtime; its container must be started before Thread tool \
-             assembly",
-            agent.summary.read().await.id
-        )));
-    };
-    let lease = mcp.handle().acquire_turn_lease().await.map_err(|error| {
-        invalid(format!(
-            "failed to freeze MCP tools for this Thread: {error}"
-        ))
-    })?;
-    let active_servers = lease.server_ids().to_vec();
+    let lease = mcp.acquire_turn_lease().await?;
+    let active_servers = lease.server_ids().cloned().collect();
     let media = Arc::new(MaiToolMediaHost {
         store: MaiResourceStore::new(thread_resources_root(&runtime.artifact_files_root)),
     });
-    let mut registrations = Vec::with_capacity(lease.tools().len());
+    let authorization = lease.authorization();
+    let mut registrations = Vec::new();
     for descriptor in lease.tools() {
-        let tool = ThreadMcpTool::new(lease.clone(), &descriptor.exposed_name, media.clone())
-            .map_err(|error| {
-                invalid(format!(
-                    "failed to bind MCP tool `{}`: {error}",
-                    descriptor.exposed_name
-                ))
-            })?;
-        let declaration =
-            pl_model::runtime::thread_tool_declaration(&tool.declaration()).map_err(|error| {
-                invalid(format!(
-                    "failed to encode MCP tool `{}` declaration: {error}",
-                    descriptor.exposed_name
-                ))
-            })?;
-        registrations.push(tool.registration(declaration).map_err(|error| {
-            invalid(format!(
-                "failed to register MCP tool `{}`: {error}",
-                descriptor.exposed_name
-            ))
-        })?);
+        let tool = McpTool::new(lease.clone(), &descriptor.exposed_name, media.clone())
+            .map_err(invalid)?;
+        let allow_programmatic = descriptor.output_schema.is_some()
+            && matches!(
+                descriptor.server_id.as_str(),
+                "zhipu_search" | "zhipu_reader" | "zhipu_zread" | "zhipu_vision"
+            );
+        registrations.push(register(
+            RuntimeTool::new(DynamicMcp(tool)),
+            &authorization,
+            allow_programmatic,
+        )?);
     }
-    if lease.has_resources() {
-        for kind in McpResourceToolKind::all() {
-            let tool = ThreadMcpResourceTool::new(lease.clone(), *kind, media.clone());
-            let declaration = pl_model::runtime::thread_tool_declaration(&tool.declaration())
-                .map_err(|error| {
-                    invalid(format!(
-                        "failed to encode MCP resource tool `{}` declaration: {error}",
-                        kind.name()
-                    ))
-                })?;
-            registrations.push(tool.registration(declaration).map_err(|error| {
-                invalid(format!(
-                    "failed to register MCP resource tool `{}`: {error}",
-                    kind.name()
-                ))
-            })?);
-        }
+    if !lease.resource_server_ids().is_empty() {
+        registrations.push(resource_tool(
+            ListMcpResources::new(lease.clone()),
+            &authorization,
+        )?);
+        registrations.push(resource_tool(
+            ListMcpResourceTemplates::new(lease.clone()),
+            &authorization,
+        )?);
+        registrations.push(resource_tool(
+            ReadMcpResource::new(lease, media),
+            &authorization,
+        )?);
     }
     Ok(McpThreadTools {
         active_servers,
@@ -95,10 +68,175 @@ pub(super) async fn registrations(
     })
 }
 
-/// 同一个冻结 generation 产生的工具注册项与产品展示事实。
 pub(super) struct McpThreadTools {
     pub(super) active_servers: Vec<String>,
     pub(super) registrations: Vec<Registration>,
+}
+
+fn register(
+    tool: RuntimeTool,
+    authorization: &ToolAuthorization,
+    allow_programmatic: bool,
+) -> Result<Registration> {
+    Registration::prepare(
+        tool.definition().name().to_owned(),
+        tool.definition().clone(),
+        allow_programmatic,
+    )
+    .map(|prepared| {
+        prepared
+            .attach(tool)
+            .deferred()
+            .with_authorization(authorization.clone())
+    })
+    .map_err(invalid)
+}
+
+struct DynamicMcp(McpTool<McpLease, MaiToolMediaHost>);
+
+impl Tool for DynamicMcp {
+    type Input = OpaquePayload;
+    type Context = CallContext;
+    type Output = ToolOutput;
+    type Error = ToolError;
+
+    fn definition(&self) -> &ToolDefinition {
+        self.0.definition()
+    }
+
+    async fn execute(&self, input: OpaquePayload, call: CallContext) -> ToolResult<ToolOutput> {
+        if input.format() != "application/json" || input.version() != 1 {
+            return Err(ToolError::new(invalid("unsupported argument encoding")));
+        }
+        let context = project_call(call)?;
+        self.0
+            .execute(input.content().to_owned(), context)
+            .await
+            .map(project_output)
+            .map_err(project_error)
+    }
+
+    async fn close(&self) -> ToolResult<()> {
+        self.0.close().await.map_err(project_error)
+    }
+}
+
+fn resource_tool<T, P>(tool: T, authorization: &ToolAuthorization) -> Result<Registration>
+where
+    T: TypedTool<Context = McpContext, Output = McpOutput<P>, Error = McpError<P>>,
+    P: IntoMcpContext,
+{
+    let prepared = prepare_native_tool::<ResourceTool<T>>()
+        .and_then(|tool| tool.with_output_schema(serde_json::json!({"type": "object"})))
+        .map_err(invalid)?;
+    let runtime = RuntimeTool::new(prepared.attach(ResourceTool(tool)));
+    register(runtime, authorization, true)
+}
+
+struct ResourceTool<T>(T);
+
+impl<T, P> TypedTool for ResourceTool<T>
+where
+    T: TypedTool<Context = McpContext, Output = McpOutput<P>, Error = McpError<P>>,
+    P: IntoMcpContext,
+{
+    const NAME: &'static str = T::NAME;
+    const DESCRIPTION: &'static str = T::DESCRIPTION;
+    type Args = T::Args;
+    type Context = CallContext;
+    type Output = ToolOutput;
+    type Error = ToolError;
+
+    async fn execute(&self, input: Self::Args, call: CallContext) -> ToolResult<ToolOutput> {
+        self.0
+            .execute(input, project_call(call)?)
+            .await
+            .map(project_output)
+            .map_err(project_error)
+    }
+
+    async fn close(&self) -> ToolResult<()> {
+        self.0.close().await.map_err(project_error)
+    }
+}
+
+/// 两类独立 MCP 执行器分别返回纯文本或宿主已经保留的媒体。
+trait IntoMcpContext: Debug + Send + Sync + 'static {
+    fn into_mcp_context(self) -> McpMedia;
+}
+
+impl IntoMcpContext for () {
+    fn into_mcp_context(self) -> McpMedia {
+        Vec::new()
+    }
+}
+
+impl IntoMcpContext for McpMedia {
+    fn into_mcp_context(self) -> McpMedia {
+        self
+    }
+}
+
+fn project_call(call: CallContext) -> ToolResult<McpContext> {
+    let image_limits = call
+        .model_projection
+        .as_ref()
+        .map(|payload| {
+            if payload.format() != tool_projection::FORMAT
+                || payload.version() != tool_projection::VERSION
+            {
+                return Err(ToolError::new(invalid("unsupported model tool projection")));
+            }
+            let projection: tool_projection::ToolProjection =
+                serde_json::from_str(payload.content()).map_err(ToolError::new)?;
+            Ok(projection.image.map(|limits| ImageOutputLimits {
+                max_count: limits.max_count,
+                max_bytes: limits.max_bytes,
+                max_total_bytes: limits.max_total_bytes,
+                max_width: limits.max_width,
+                max_height: limits.max_height,
+                media_types: limits.media_types,
+            }))
+        })
+        .transpose()?
+        .flatten();
+    Ok(McpContext {
+        image_limits,
+        cancellation: call.cancellation,
+    })
+}
+
+fn project_output<P: IntoMcpContext>(output: McpOutput<P>) -> ToolOutput {
+    ToolOutput::new(output.into_result(|content| match content {
+        Content::Text(text) => vec![ContextContent::Text { text: text.into() }],
+        Content::Media(media) => media.into_mcp_context(),
+    }))
+}
+
+fn project_error<P: IntoMcpContext>(error: McpError<P>) -> ToolError {
+    let message = error.to_string();
+    let mut source = match error.source.downcast::<ToolError>() {
+        Ok(error) => *error,
+        Err(source) => ToolError::new(std::io::Error::other(source)),
+    };
+    match error.observed {
+        Some(Observed::Projected(output)) => source = source.with_output(project_output(output)),
+        Some(Observed::Unarchived { protocol, kind }) => {
+            let note =
+                format!("MCP result was received, but resources could not be prepared: {message}");
+            let output = match kind {
+                ResultKind::Tool => project_output(McpOutput::<()> {
+                    protocol,
+                    content: vec![Content::Text(note)],
+                    kind,
+                }),
+                ResultKind::Resources => ToolOutput::text(note).with_details(protocol),
+            };
+            source = source.with_output(output);
+        }
+        None => {}
+    }
+    source
 }
 
 /// mai 的 MCP 媒体保留端口。
@@ -107,9 +245,16 @@ struct MaiToolMediaHost {
     store: MaiResourceStore,
 }
 
-impl ToolMediaHost for MaiToolMediaHost {
-    async fn retain(&self, media: ToolMedia) -> std::result::Result<RetainedToolMedia, ToolError> {
-        let ToolMedia {
+impl MediaHost for MaiToolMediaHost {
+    type Reference = ResourceReference;
+    type Projection = Vec<ContextContent>;
+    type Error = ToolError;
+
+    async fn retain(
+        &self,
+        media: Media,
+    ) -> std::result::Result<Retained<Self::Reference, Self::Projection>, ToolError> {
+        let Media {
             kind,
             bytes,
             media_type,
@@ -135,18 +280,15 @@ impl ToolMediaHost for MaiToolMediaHost {
                             .map_err(MaiResourceStoreError::tool_error)?
                     };
                 vec![
-                    pl_model::runtime::attachment_content(
-                        projected,
-                        pl_protocol::AttachmentModality::Image,
-                    )
-                    .map_err(ToolError::new)?,
+                    any_agent::model::attachment_content(projected, AttachmentModality::Image)
+                        .map_err(ToolError::new)?,
                 ]
             }
             None => {
                 let mut context = vec![ContextContent::Resource {
                     reference: reference.clone(),
                 }];
-                if matches!(kind, ToolMediaKind::Image) {
+                if matches!(kind, MediaKind::Image) {
                     context.push(ContextContent::Text {
                         text: Arc::from(
                             "Image retained as a resource; this prepared model does not advertise \
@@ -157,18 +299,22 @@ impl ToolMediaHost for MaiToolMediaHost {
                 context
             }
         };
-        Ok(RetainedToolMedia { reference, context })
+        reference.verify(&bytes).map_err(ToolError::new)?;
+        Ok(Retained {
+            reference,
+            projection: context,
+        })
     }
 }
 
-fn invalid(message: String) -> RuntimeError {
-    RuntimeError::InvalidInput(message)
+fn invalid(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::InvalidInput(format!("MCP: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use pl_core::context::ResourceReader;
-    use pl_tool::media::PreparedToolImage;
+    use any_agent::context::ResourceReader;
+    use pl_tool_media_support::PreparedImage;
     use pretty_assertions::assert_eq;
     use tokio_util::sync::CancellationToken;
 
@@ -187,8 +333,8 @@ mod tests {
         let bytes: Arc<[u8]> = Arc::from(b"%PDF-1.7 mcp blob".to_vec());
 
         let retained = host
-            .retain(ToolMedia {
-                kind: ToolMediaKind::Blob,
+            .retain(Media {
+                kind: MediaKind::Blob,
                 bytes: Arc::clone(&bytes),
                 media_type: "application/pdf".to_string(),
                 model_image: None,
@@ -203,7 +349,7 @@ mod tests {
             .verify(&bytes)
             .expect("reference binds the exact bytes");
         assert_eq!(
-            retained.context,
+            retained.projection,
             vec![ContextContent::Resource {
                 reference: retained.reference.clone(),
             }]
@@ -222,8 +368,8 @@ mod tests {
         let bytes: Arc<[u8]> = Arc::from(b"png bytes".to_vec());
 
         let retained = host
-            .retain(ToolMedia {
-                kind: ToolMediaKind::Image,
+            .retain(Media {
+                kind: MediaKind::Image,
                 bytes,
                 media_type: "image/png".to_string(),
                 model_image: None,
@@ -231,12 +377,15 @@ mod tests {
             .await
             .expect("image retained as a resource");
 
-        assert_eq!(retained.context.len(), 2);
+        assert_eq!(retained.projection.len(), 2);
         assert!(matches!(
-            &retained.context[0],
+            &retained.projection[0],
             ContextContent::Resource { reference } if reference == &retained.reference
         ));
-        assert!(matches!(&retained.context[1], ContextContent::Text { .. }));
+        assert!(matches!(
+            &retained.projection[1],
+            ContextContent::Text { .. }
+        ));
     }
 
     #[tokio::test]
@@ -247,11 +396,11 @@ mod tests {
         let projected: Arc<[u8]> = Arc::from(b"normalized model image".to_vec());
 
         let retained = host
-            .retain(ToolMedia {
-                kind: ToolMediaKind::Image,
+            .retain(Media {
+                kind: MediaKind::Image,
                 bytes: Arc::clone(&original),
                 media_type: "image/png".to_string(),
-                model_image: Some(PreparedToolImage {
+                model_image: Some(PreparedImage {
                     bytes: Arc::clone(&projected),
                     media_type: "image/png".to_string(),
                 }),
@@ -264,16 +413,16 @@ mod tests {
             .reference
             .verify(&original)
             .expect("returned reference binds the original bytes");
-        let ContextContent::Opaque { payload } = &retained.context[0] else {
+        let ContextContent::Media { payload } = &retained.projection[0] else {
             panic!(
                 "model projection must be an opaque attachment, got {:?}",
-                retained.context
+                retained.projection
             );
         };
-        let attachment = pl_model::runtime::decode_attachment(payload)
+        let attachment = any_agent::model::decode_attachment(payload)
             .expect("attachment projection decodes")
             .expect("mai emits the PL attachment projection");
-        assert_eq!(attachment.modality, pl_protocol::AttachmentModality::Image);
+        assert_eq!(attachment.modality, AttachmentModality::Image);
         assert_eq!(attachment.reference.media_type(), "image/png");
         attachment
             .reference
@@ -292,11 +441,11 @@ mod tests {
         let bytes: Arc<[u8]> = Arc::from(b"already-normalized".to_vec());
 
         let retained = host
-            .retain(ToolMedia {
-                kind: ToolMediaKind::Image,
+            .retain(Media {
+                kind: MediaKind::Image,
                 bytes: Arc::clone(&bytes),
                 media_type: "image/png".to_string(),
-                model_image: Some(PreparedToolImage {
+                model_image: Some(PreparedImage {
                     bytes: Arc::clone(&bytes),
                     media_type: "image/png".to_string(),
                 }),
@@ -304,13 +453,13 @@ mod tests {
             .await
             .expect("unchanged projection retained");
 
-        let ContextContent::Opaque { payload } = &retained.context[0] else {
+        let ContextContent::Media { payload } = &retained.projection[0] else {
             panic!(
                 "model projection must be an opaque attachment, got {:?}",
-                retained.context
+                retained.projection
             );
         };
-        let attachment = pl_model::runtime::decode_attachment(payload)
+        let attachment = any_agent::model::decode_attachment(payload)
             .expect("attachment projection decodes")
             .expect("mai emits the PL attachment projection");
         assert_eq!(attachment.reference, retained.reference);
@@ -327,8 +476,8 @@ mod tests {
         let temp = tempfile::tempdir().expect("isolated resource root");
         let host = host_in(&temp);
         let error = host
-            .retain(ToolMedia {
-                kind: ToolMediaKind::Blob,
+            .retain(Media {
+                kind: MediaKind::Blob,
                 bytes: Arc::from(b"payload".to_vec()),
                 media_type: "not-a-mime".to_string(),
                 model_image: None,

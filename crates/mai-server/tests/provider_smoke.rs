@@ -85,7 +85,13 @@ impl SmokeServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let id = provider.get("id").and_then(Value::as_str)?;
-                let model = provider.pointer("/models/0/slug").and_then(Value::as_str)?;
+                let model = provider
+                    .get("models")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find(|model| model["selectable_for_text"].as_bool() == Some(true))?
+                    .get("id")
+                    .and_then(Value::as_str)?;
                 if !has_api_key || model.trim().is_empty() {
                     return None;
                 }
@@ -108,75 +114,66 @@ impl SmokeServer {
             "running provider smoke test: {} ({}) / {}",
             provider.id, provider.name, provider.model
         );
-        let parent = self
-            .create_agent(provider, None, "mai-smoke-parent")
-            .await?;
-        let parent_id = required_string(&parent, "/agent/id", provider)?;
+        let session = self.create_agent(provider, "mai-smoke-session").await?;
+        let agent_id = required_string(&session, "/agent/id", provider)?;
 
         let first_turn = self
-            .send_message(
-                parent_id,
-                "Smoke turn 1. Reply with exactly: alpha-smoke-ok",
-            )
+            .send_message(agent_id, "Smoke turn 1. Reply with exactly: alpha-smoke-ok")
             .await?;
         let first_turn_id = required_string(&first_turn, "/turn_id", provider)?;
         let first_detail = self
-            .wait_for_agent_completed(provider, parent_id, first_turn_id)
+            .wait_for_agent_completed(provider, agent_id, first_turn_id)
             .await?;
         assert_assistant_messages(provider, &first_detail, 1)?;
 
         let second_turn = self
             .send_message(
-                parent_id,
+                agent_id,
                 "Smoke turn 2. Remember the previous marker and reply with exactly: beta-smoke-ok",
             )
             .await?;
         let second_turn_id = required_string(&second_turn, "/turn_id", provider)?;
         let second_detail = self
-            .wait_for_agent_completed(provider, parent_id, second_turn_id)
+            .wait_for_agent_completed(provider, agent_id, second_turn_id)
             .await?;
         assert_assistant_messages(provider, &second_detail, 2)?;
 
         let tool_turn = self
             .send_message(
-                parent_id,
+                agent_id,
                 "Use exactly one harmless tool call to inspect the current workspace, preferably list_files with max_files 3. After the tool result, reply with exactly: tool-smoke-ok",
             )
             .await?;
         let tool_turn_id = required_string(&tool_turn, "/turn_id", provider)?;
         let _tool_detail = self
-            .wait_for_agent_completed(provider, parent_id, tool_turn_id)
+            .wait_for_agent_completed(provider, agent_id, tool_turn_id)
             .await?;
-        self.assert_successful_tool_trace(provider, parent_id, tool_turn_id)
+        self.assert_successful_tool_trace(provider, agent_id, tool_turn_id)
             .await?;
 
-        let child = self
-            .create_agent(provider, Some(parent_id), "mai-smoke-child")
-            .await?;
-        let child_agent = child.pointer("/agent").unwrap_or(&Value::Null);
-        let child_id = required_string(&child, "/agent/id", provider)?;
-        assert_json_string(provider, child_agent, "parent_id", parent_id)?;
-        assert_json_string(provider, child_agent, "provider_id", &provider.id)?;
-        assert_json_string(provider, child_agent, "model", &provider.model)?;
+        let independent = self.create_agent(provider, "mai-smoke-independent").await?;
+        let independent_agent = independent.pointer("/agent").unwrap_or(&Value::Null);
+        let independent_id = required_string(&independent, "/agent/id", provider)?;
+        assert_json_string(provider, independent_agent, "provider_id", &provider.id)?;
+        assert_json_string(provider, independent_agent, "model", &provider.model)?;
 
-        let child_turn = self
+        let independent_turn = self
             .send_message(
-                child_id,
-                "Child smoke turn. Reply with exactly: child-smoke-ok",
+                independent_id,
+                "Independent smoke turn. Reply with exactly: independent-smoke-ok",
             )
             .await?;
-        let child_turn_id = required_string(&child_turn, "/turn_id", provider)?;
-        let child_detail = self
-            .wait_for_agent_completed(provider, child_id, child_turn_id)
+        let independent_turn_id = required_string(&independent_turn, "/turn_id", provider)?;
+        let independent_detail = self
+            .wait_for_agent_completed(provider, independent_id, independent_turn_id)
             .await?;
-        assert_assistant_messages(provider, &child_detail, 1)?;
+        assert_assistant_messages(provider, &independent_detail, 1)?;
         Ok(())
     }
 
     async fn create_agent(
         &self,
         provider: &SmokeProvider,
-        parent_id: Option<&str>,
         name: &str,
     ) -> Result<Value, SmokeError> {
         self.post_json(
@@ -185,7 +182,6 @@ impl SmokeServer {
                 "name": format!("{name}-{}-{}", provider.id, provider.model),
                 "provider_id": provider.id,
                 "model": provider.model,
-                "parent_id": parent_id,
                 "system_prompt": "You are a deterministic mai-server smoke test agent. Be concise. When asked to use a tool, perform one harmless tool call before the final answer.",
             }),
         )

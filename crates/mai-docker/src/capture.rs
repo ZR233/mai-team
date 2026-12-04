@@ -184,6 +184,7 @@ pub(crate) enum CaptureAcceptance {
 /// 因此已受理（可能已写盘）的字节始终是有界的，且不会出现两个互相矛盾的失败原因。
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureSession {
+    storage_copies: u64,
     limit_bytes: u64,
     charged_bytes: Arc<AtomicU64>,
     refused_bytes: Arc<AtomicU64>,
@@ -194,11 +195,20 @@ pub(crate) struct CaptureSession {
 impl CaptureSession {
     pub(crate) fn new(limit_bytes: u64) -> Self {
         Self {
+            storage_copies: 1,
             limit_bytes,
             charged_bytes: Arc::new(AtomicU64::new(0)),
             refused_bytes: Arc::new(AtomicU64::new(0)),
             fault: Arc::new(Mutex::new(None)),
             capture_stopped: CancellationToken::new(),
+        }
+    }
+
+    /// 工具命令还要把每个流发布到容器；接纳前同时预留该副本的真实成本。
+    pub(crate) fn with_publication(limit_bytes: u64) -> Self {
+        Self {
+            storage_copies: 2,
+            ..Self::new(limit_bytes)
         }
     }
 
@@ -279,6 +289,7 @@ impl CaptureSession {
 /// 一个流已写盘的捕获结果。
 #[derive(Debug)]
 pub(crate) struct StreamCapture {
+    pub(crate) text_lossy: bool,
     /// 有界的内存观察视图（可能被截断，与容量终止无关）。
     pub(crate) text: String,
     /// 真实写入捕获文件的字节数；artifact 大小必须用它。
@@ -311,6 +322,7 @@ where
                     message: error.to_string(),
                 });
                 return StreamCapture {
+                    text_lossy: false,
                     text: String::new(),
                     total_bytes,
                     truncated: false,
@@ -334,7 +346,7 @@ where
             let bytes = &chunk[..read];
 
             // 接纳前计费：被拒绝的字节不写盘，真实磁盘占用因此不会超过共享额度。
-            match session.charge(capture_storage_cost(read)) {
+            match session.charge(capture_storage_cost(read) * session.storage_copies) {
                 CaptureAcceptance::Accepted => {}
                 CaptureAcceptance::OutputLimitExceeded {
                     limit_bytes,
@@ -357,15 +369,36 @@ where
                 CaptureAcceptance::Faulted => break,
             }
 
-            if let Err(error) = file.write_all(bytes).await {
-                session.record_failure(ExecCaptureFailure::Write {
-                    stream,
-                    message: error.to_string(),
-                });
+            let mut written = 0;
+            let mut failed = false;
+            while written < bytes.len() {
+                match file.write(&bytes[written..]).await {
+                    Ok(0) => {
+                        session.record_failure(ExecCaptureFailure::Write {
+                            stream,
+                            message: "捕获文件停止接纳字节".into(),
+                        });
+                        failed = true;
+                        break;
+                    }
+                    Ok(count) => {
+                        view.push(&bytes[written..written + count]);
+                        total_bytes = total_bytes.saturating_add(count as u64);
+                        written += count;
+                    }
+                    Err(error) => {
+                        session.record_failure(ExecCaptureFailure::Write {
+                            stream,
+                            message: error.to_string(),
+                        });
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
                 break;
             }
-            view.push(bytes);
-            total_bytes = total_bytes.saturating_add(read as u64);
         }
 
         if let Err(error) = file.flush().await {
@@ -376,8 +409,11 @@ where
         }
 
         let truncated = view.truncated();
+        let bytes = view.into_bytes();
+        let text = String::from_utf8_lossy(&bytes);
         StreamCapture {
-            text: String::from_utf8_lossy(&view.into_bytes()).into_owned(),
+            text_lossy: matches!(text, std::borrow::Cow::Owned(_)),
+            text: text.into_owned(),
             total_bytes,
             truncated,
         }

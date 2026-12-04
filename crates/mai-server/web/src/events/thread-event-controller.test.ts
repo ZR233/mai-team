@@ -32,8 +32,8 @@ class FakeEventSource {
     this.readyState = FakeEventSource.CLOSED
   }
 
-  emit(type: "snapshot" | "notification", update: ThreadSubscriptionUpdate) {
-    this.listeners.get(type)?.(new MessageEvent(type, { data: JSON.stringify(update) }))
+  emit(type: "snapshot" | "notification", update: ThreadSubscriptionUpdate, lastEventId = "") {
+    this.listeners.get(type)?.(new MessageEvent(type, { data: JSON.stringify(update), lastEventId }))
   }
 
   disconnectPermanently() {
@@ -104,7 +104,7 @@ describe("ThreadEventController", () => {
     expect(store.getState().connection).toBe("live")
   })
 
-  it("底层连接永久关闭时创建新的 EventSource generation", () => {
+  it("底层连接永久关闭时从最后的持久水位重连", () => {
     vi.useFakeTimers()
     const store = new ThreadStoreRegistry().get("thread-a")
     const controller = new ThreadEventController(store)
@@ -112,13 +112,14 @@ describe("ThreadEventController", () => {
     controller.connect()
     const source = FakeEventSource.instances[0]
 
+    source.emit("snapshot", { type: "snapshot", snapshot: snapshot("thread-a") }, "history:74")
     source.disconnectPermanently()
 
     expect(source.closed).toBe(true)
     expect(store.getState().connection).toBe("resyncing")
     expect(store.getState().connectionMessage).toBe("Thread stream disconnected")
     vi.runAllTimers()
-    expect(FakeEventSource.instances[1].url).toBe("/threads/thread-a/events")
+    expect(FakeEventSource.instances[1].url).toBe("/threads/thread-a/events?after=74")
   })
 
   it("永久关闭使用有界退避并在 authoritative snapshot 后重置", () => {

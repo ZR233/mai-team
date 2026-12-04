@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::shell_quote_word;
 use chrono::{DateTime, Utc};
 use mai_docker::{SidecarParams, project_agent_workspace_volume};
 use mai_protocol::{
@@ -7,7 +8,7 @@ use mai_protocol::{
     ProjectReviewFailureCategory, ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt,
     ProjectSummary, now,
 };
-use pl_tool::shell::shell_quote_word;
+use mai_store::ProjectReviewSubmissionAdmission;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -51,14 +52,22 @@ impl AgentRuntime {
         ))
     }
 
-    pub(crate) async fn project_git_token_for_agent(
+    pub(crate) async fn project_github_api_get(
         &self,
-        agent: &AgentRecord,
-    ) -> Result<Option<String>> {
-        let Some(project_id) = agent.summary.read().await.project_id else {
-            return Ok(None);
-        };
-        self.project_git_token(project_id).await
+        account: Option<&GitAccountToken>,
+        path: &str,
+    ) -> Result<Value> {
+        let account = account.ok_or_else(|| {
+            RuntimeError::InvalidInput("project git account token is not configured".to_string())
+        })?;
+        self.github_get_cache
+            .get(
+                &self.deps.github_http,
+                &self.github_api_base_url,
+                account.into(),
+                path,
+            )
+            .await
     }
 
     pub(crate) async fn execute_project_github_api_request(
@@ -68,27 +77,28 @@ impl AgentRuntime {
     ) -> Result<GithubApiExecution> {
         let method = github::normalize_github_api_method(request.method.as_str())?;
         let path = github::normalize_github_api_get_path(&request.path)?;
-        let token = self
-            .project_git_token_for_agent(agent)
-            .await?
-            .ok_or_else(|| {
-                RuntimeError::InvalidInput(
-                    "project git account token is not configured".to_string(),
-                )
-            })?;
         let summary = agent.summary.read().await.clone();
         let project_id = summary.project_id.ok_or_else(|| {
             RuntimeError::InvalidInput("agent is not attached to a project".to_string())
         })?;
         let project = self.project(project_id).await?;
         let project_summary = project.summary.read().await.clone();
-        projects::review::validate_project_reviewer_github_api_target(
+        let path = projects::review::resolve_project_reviewer_github_api_path(
             &method,
-            &path,
+            path,
             summary.role.as_ref(),
             &project_summary.owner,
             &project_summary.repo,
         )?;
+        let account = self
+            .project_git_token_details(project_id)
+            .await?
+            .ok_or_else(|| {
+                RuntimeError::InvalidInput(
+                    "project git account token is not configured".to_string(),
+                )
+            })?;
+        let token = &account.token;
         let review_context = if summary.role == Some(mai_protocol::AgentRole::Reviewer) {
             Some(agent.review_context.read().await.clone().ok_or_else(|| {
                 RuntimeError::InvalidInput(
@@ -129,13 +139,9 @@ impl AgentRuntime {
                 github::github_path_segment(&project_summary.repo),
                 context.target.pr
             );
-            let detail = github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                Some(token.clone()),
-                &detail_path,
-            )
-            .await?;
+            let detail = self
+                .project_github_api_get(Some(&account), &detail_path)
+                .await?;
             let current_head = detail
                 .get("head")
                 .and_then(|head| head.get("sha"))
@@ -173,50 +179,28 @@ impl AgentRuntime {
             append_review_job_marker(body_object, context.run_id)?;
             let intent =
                 review_submission_intent(context.run_id, &context.target.head_sha, body_object)?;
-            let existing = self
+            match self
                 .deps
                 .store
-                .load_project_review_job(project_id, context.run_id)
+                .record_project_review_submission_intent(project_id, intent.clone())
                 .await?
-                .ok_or_else(|| {
-                    RuntimeError::InvalidInput(format!(
-                        "project review job {} is missing before GitHub submission",
-                        context.run_id
-                    ))
-                })?;
-            if let Some(receipt) = existing.submission_receipt.clone() {
-                return github_receipt_execution(&receipt);
-            }
-            let had_intent = existing.submission_intent.is_some();
-            let body_only_fallback_allowed = review_body_only_fallback_is_allowed(
-                existing.submission_intent.as_ref(),
-                existing.failure.as_ref(),
-                &intent,
-            );
-            let job = self
-                .deps
-                .store
-                .record_project_review_submission_intent(intent.clone())
-                .await?;
-            if let Some(receipt) = job.submission_receipt {
-                return github_receipt_execution(&receipt);
-            }
-            if had_intent
-                && let Some(receipt) = self
-                    .reconcile_project_review_submission(&token, &project_summary, &intent)
-                    .await?
             {
-                return github_receipt_execution(&receipt);
-            }
-            if had_intent && !body_only_fallback_allowed {
-                self.deps
-                    .store
-                    .mark_project_review_submission_reconciling(intent.job_id, now())
-                    .await?;
-                return Err(RuntimeError::InvalidInput(format!(
-                    "GitHub review submission for job {} remains uncertain; reconciliation found no receipt yet",
-                    context.run_id
-                )));
+                ProjectReviewSubmissionAdmission::Send => {}
+                ProjectReviewSubmissionAdmission::Submitted(receipt) => {
+                    return github_receipt_execution(&receipt);
+                }
+                ProjectReviewSubmissionAdmission::Reconcile(pending) => {
+                    if let Some(receipt) = self
+                        .reconcile_project_review_submission(&account, &project_summary, &pending)
+                        .await?
+                    {
+                        return github_receipt_execution(&receipt);
+                    }
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "GitHub review submission for job {} remains uncertain; reconciliation found no receipt yet",
+                        context.run_id
+                    )));
+                }
             }
             submission_intent = Some(intent);
             tracing::info!(
@@ -233,8 +217,9 @@ impl AgentRuntime {
                 &self.github_get_cache,
                 &self.deps.github_http,
                 &self.github_api_base_url,
-                &token,
-                request,
+                (&account).into(),
+                &path,
+                &request.fields,
             )
             .await;
         }
@@ -271,13 +256,15 @@ impl AgentRuntime {
             })
             .await?;
         if output.status != 0 {
-            let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), &token);
+            let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), token);
             if let Some(intent) = submission_intent.as_ref() {
-                if github_inline_position_is_invalid(&message) && intent.comment_count > 0 {
+                if github_inline_position_is_invalid(&output.stdout, &output.stderr)
+                    && intent.comment_count > 0
+                {
                     self.deps
                         .store
-                        .record_project_review_submission_failure(
-                            intent.job_id,
+                        .record_project_review_submission_rejection(
+                            intent.clone(),
                             invalid_inline_position_failure(message.clone()),
                             now(),
                         )
@@ -317,7 +304,7 @@ impl AgentRuntime {
 
     pub(crate) async fn reconcile_project_review_submission(
         &self,
-        token: &str,
+        account: &GitAccountToken,
         project: &ProjectSummary,
         intent: &ProjectReviewSubmissionIntent,
     ) -> Result<Option<ProjectReviewSubmissionReceipt>> {
@@ -340,13 +327,7 @@ impl AgentRuntime {
                 github::github_path_segment(&project.repo),
                 job.pr
             );
-            let reviews = github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                Some(token.to_string()),
-                &path,
-            )
-            .await?;
+            let reviews = self.project_github_api_get(Some(account), &path).await?;
             let Some(reviews) = reviews.as_array() else {
                 return Err(RuntimeError::InvalidInput(
                     "GitHub reviews response is not an array".to_string(),
@@ -398,13 +379,8 @@ impl projects::review::eligibility::ProjectReviewEligibilityOps for Arc<AgentRun
         let account = self.deps.git_accounts.summary(&account_id).await?;
         let user_id = match account.provider {
             GitProvider::Github => {
-                let value = github::project_github_api_get_json(
-                    &self.deps.github_http,
-                    &self.github_api_base_url,
-                    self.project_git_token(project_id).await?,
-                    "/user",
-                )
-                .await?;
+                let token = self.project_git_token_details(project_id).await?;
+                let value = self.project_github_api_get(token.as_ref(), "/user").await?;
                 value.get("id").and_then(Value::as_u64).ok_or_else(|| {
                     RuntimeError::InvalidInput(
                         "GitHub /user response missing durable user ID".to_string(),
@@ -428,13 +404,8 @@ impl projects::review::eligibility::ProjectReviewEligibilityOps for Arc<AgentRun
     }
 
     async fn github_api_get_json(&self, project_id: ProjectId, path: String) -> Result<Value> {
-        github::project_github_api_get_json(
-            &self.deps.github_http,
-            &self.github_api_base_url,
-            self.project_git_token(project_id).await?,
-            &path,
-        )
-        .await
+        let token = self.project_git_token_details(project_id).await?;
+        self.project_github_api_get(token.as_ref(), &path).await
     }
 }
 
@@ -462,29 +433,29 @@ fn review_job_marker(job_id: Uuid) -> String {
     format!("<!-- mai-review-job:{job_id} -->")
 }
 
-fn review_body_only_fallback_is_allowed(
-    previous: Option<&ProjectReviewSubmissionIntent>,
-    failure: Option<&ProjectReviewFailure>,
-    next: &ProjectReviewSubmissionIntent,
-) -> bool {
-    let Some(previous) = previous else {
+fn github_inline_position_is_invalid(response: &str, diagnostic: &str) -> bool {
+    if !diagnostic
+        .lines()
+        .any(|line| line.starts_with("gh: ") && line.ends_with("(HTTP 422)"))
+    {
+        return false;
+    }
+    let Ok(response) = serde_json::from_str::<Value>(response) else {
         return false;
     };
-    previous.job_id == next.job_id
-        && previous.head_sha == next.head_sha
-        && previous.event == next.event
-        && previous.body_hash == next.body_hash
-        && previous.comment_count > 0
-        && next.comment_count == 0
-        && failure
-            .and_then(|failure| failure.code.as_deref())
-            .is_some_and(|code| code == INVALID_INLINE_POSITION_CODE)
-}
-
-fn github_inline_position_is_invalid(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("line could not be resolved")
+    response
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            errors.iter().any(|error| {
+                error
+                    .as_str()
+                    .or_else(|| error.get("message").and_then(Value::as_str))
+                    .is_some_and(|message| {
+                        message.eq_ignore_ascii_case("Line could not be resolved")
+                    })
+            })
+        })
 }
 
 fn invalid_inline_position_failure(message: String) -> ProjectReviewFailure {
@@ -493,7 +464,7 @@ fn invalid_inline_position_failure(message: String) -> ProjectReviewFailure {
         code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
         http_status: Some(422),
         message,
-        retry: pl_protocol::RetryDisposition::Permanent,
+        retry: mai_protocol::RetryDisposition::Permanent,
     }
 }
 
@@ -526,7 +497,7 @@ fn review_submission_intent(
         job_id,
         head_sha: head_sha.to_string(),
         event,
-        body_hash: pl_core::context::content_hash(review_body.as_bytes()),
+        body_hash: any_agent::context::content_hash(review_body.as_bytes()),
         comment_count,
         created_at: now(),
     })
@@ -633,18 +604,13 @@ pub(super) fn select_github_fields(value: Value, requested: &[String]) -> Value 
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use mai_protocol::{
-        ProjectReviewDecision, ProjectReviewFailure, ProjectReviewFailureCategory,
-        ProjectReviewSubmissionIntent,
-    };
+    use mai_protocol::{ProjectReviewFailure, ProjectReviewFailureCategory};
     use pretty_assertions::assert_eq;
     use serde_json::json;
-    use uuid::Uuid;
 
     use super::{
         INVALID_INLINE_POSITION_CODE, github_inline_position_is_invalid,
-        review_body_only_fallback_is_allowed, select_github_fields,
+        invalid_inline_position_failure, select_github_fields,
     };
 
     #[test]
@@ -668,53 +634,35 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_submission_never_allows_a_second_full_post() {
-        let previous = submission_intent(2);
-        let repeated = previous.clone();
+    fn invalid_inline_rejection_requires_a_github_422_response() {
+        let failure = invalid_inline_position_failure("Line could not be resolved".to_string());
+        assert_eq!(
+            failure,
+            ProjectReviewFailure {
+                category: ProjectReviewFailureCategory::Github,
+                code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
+                http_status: Some(422),
+                message: "Line could not be resolved".to_string(),
+                retry: mai_protocol::RetryDisposition::Permanent,
+            }
+        );
 
-        assert!(!review_body_only_fallback_is_allowed(
-            Some(&previous),
-            None,
-            &repeated
-        ));
-    }
-
-    #[test]
-    fn body_only_retry_requires_persisted_invalid_inline_failure() {
-        let previous = submission_intent(2);
-        let mut body_only = previous.clone();
-        body_only.comment_count = 0;
-        let failure = ProjectReviewFailure {
-            category: ProjectReviewFailureCategory::Github,
-            code: Some(INVALID_INLINE_POSITION_CODE.to_string()),
-            http_status: Some(422),
-            message: "Line could not be resolved".to_string(),
-            retry: pl_protocol::RetryDisposition::Permanent,
-        };
-
-        assert!(!review_body_only_fallback_is_allowed(
-            Some(&previous),
-            None,
-            &body_only
-        ));
-        assert!(review_body_only_fallback_is_allowed(
-            Some(&previous),
-            Some(&failure),
-            &body_only
+        let response = r#"{"message":"Unprocessable Entity","errors":["Line could not be resolved"],"status":"422"}"#;
+        assert!(github_inline_position_is_invalid(
+            response,
+            "gh: Unprocessable Entity (HTTP 422)\n"
         ));
         assert!(github_inline_position_is_invalid(
-            "HTTP 422: Line could not be resolved"
+            r#"{"message":"Validation Failed","errors":[{"message":"Line could not be resolved"}]}"#,
+            "gh: Validation Failed (HTTP 422)\n"
         ));
-    }
-
-    fn submission_intent(comment_count: u64) -> ProjectReviewSubmissionIntent {
-        ProjectReviewSubmissionIntent {
-            job_id: Uuid::new_v4(),
-            head_sha: "head".to_string(),
-            event: ProjectReviewDecision::RequestChanges,
-            body_hash: "hash".to_string(),
-            comment_count,
-            created_at: Utc::now(),
-        }
+        assert!(!github_inline_position_is_invalid(
+            response,
+            "gh: connection reset"
+        ));
+        assert!(!github_inline_position_is_invalid(
+            r#"{"message":"Line could not be resolved"}"#,
+            "gh: Unprocessable Entity (HTTP 422)\n"
+        ));
     }
 }

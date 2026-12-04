@@ -11,7 +11,14 @@ mod image;
 mod inspect;
 mod mount;
 pub mod naming;
+mod process;
 mod selection;
+mod shell;
+
+pub use process::{
+    DockerInputTarget, DockerProcessInvocation, DockerProcessOwner, ProcessCapturePaths,
+};
+pub use shell::shell_quote_word;
 
 pub use args::ContainerCreateOptions;
 pub use capability::{

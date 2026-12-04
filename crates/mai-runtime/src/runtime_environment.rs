@@ -101,6 +101,7 @@ impl AgentRuntime {
             container: RwLock::new(None),
             mcp: RwLock::new(None),
             active_mcp_servers: RwLock::new(Vec::new()),
+            command_processes: Default::default(),
             review_context: RwLock::new(None),
             skill_catalog: RwLock::new(None),
             system_prompt: None,

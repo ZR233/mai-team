@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 mod agent_state;
 mod references;
+mod runtime;
 pub use references::{
     ALIAS_PATTERN, AgentReferenceApplication, AppliedReference, AppliedReferenceSnapshot,
     ApplyProjectReferencesRequest, DEFAULT_MAX_BINDINGS_PER_PROJECT,
@@ -23,23 +24,7 @@ pub use references::{
 };
 
 pub use agent_state::{AgentResourceSnapshot, AgentResourceState};
-pub use pl_protocol::InferenceBillingRecord;
-pub use pl_protocol::{
-    ChatWindowChange, ChatWindowDirection, ChatWindowFocus, ChatWindowItem, ChatWindowLifecycle,
-    ChatWindowPriority, ChatWindowQuery, ChatWindowSnapshot, ChatWindowUpdate,
-    CredentialDescriptorDto, ErrorSeverity, McpAvailabilityDescriptor, McpHealthSnapshot,
-    McpServerDescriptor, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
-    ModelPricingDto, ModelReasoningDescriptor, PROVIDER_CATALOG_SCHEMA_VERSION,
-    ProviderCatalogSnapshot, ProviderConnectionModeDescriptor, ProviderPresetDescriptor,
-    ProviderServiceCapabilitiesDescriptor, RuntimeUsageSnapshot, THREAD_SCHEMA_VERSION, Thread,
-    ThreadAttachment, ThreadContentField, ThreadContextDisposition, ThreadFieldChange,
-    ThreadFieldUpdate, ThreadItem, ThreadItemKind, ThreadItemState, ThreadModeId,
-    ThreadNotification, ThreadNotificationEnvelope, ThreadRuntimeSnapshot, ThreadRuntimeUsage,
-    ThreadSnapshot, ThreadStatus, ThreadSubscriptionRequest, ThreadSubscriptionUpdate,
-    ThreadTextChannel, ThreadToolItem, ThreadToolOutput, ThreadToolState, ThreadTurnHistory,
-    ThreadTurnPage, TokenUsageSnapshot, Turn, TurnBillingRecord, TurnPhase, TurnState,
-    WebSearchProviderCapabilitiesDescriptor, WebSearchResolutionDescriptor,
-};
+pub use runtime::*;
 
 pub type AgentId = Uuid;
 pub type EnvironmentId = Uuid;
@@ -286,7 +271,7 @@ pub struct ProjectReviewFailure {
     #[serde(default)]
     pub http_status: Option<u16>,
     pub message: String,
-    pub retry: pl_protocol::RetryDisposition,
+    pub retry: RetryDisposition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,19 +283,16 @@ pub struct ProjectReviewEnvironmentWarning {
     pub observed_at: DateTime<Utc>,
 }
 
-impl From<pl_protocol::TurnFailure> for ProjectReviewFailure {
-    fn from(failure: pl_protocol::TurnFailure) -> Self {
+impl From<TurnFailure> for ProjectReviewFailure {
+    fn from(failure: TurnFailure) -> Self {
         let category = match failure.category {
-            pl_protocol::TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
-            pl_protocol::TurnFailureCategory::ProviderCapacity => {
-                ProjectReviewFailureCategory::ProviderCapacity
+            TurnFailureCategory::Provider => ProjectReviewFailureCategory::Provider,
+            TurnFailureCategory::ProviderCapacity => ProjectReviewFailureCategory::ProviderCapacity,
+            TurnFailureCategory::Tool | TurnFailureCategory::Internal => {
+                ProjectReviewFailureCategory::Internal
             }
-            pl_protocol::TurnFailureCategory::Tool => ProjectReviewFailureCategory::Internal,
-            pl_protocol::TurnFailureCategory::Validation => {
-                ProjectReviewFailureCategory::Validation
-            }
-            pl_protocol::TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
-            pl_protocol::TurnFailureCategory::Internal => ProjectReviewFailureCategory::Internal,
+            TurnFailureCategory::Validation => ProjectReviewFailureCategory::Validation,
+            TurnFailureCategory::Protocol => ProjectReviewFailureCategory::Protocol,
         };
         Self {
             category,
@@ -411,12 +393,12 @@ pub struct AgentSummary {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub role: Option<AgentRole>,
-    /// 创建时冻结的 PL Agent Profile 标识；没有 Profile 的 Agent 为 `None`。
+    /// 创建时冻结的 Agent Profile 标识。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
-    /// 创建时冻结的 PL workspace assignment；资源尚未发布 receipt 时为 `None`。
+    /// 创建时冻结的 Agent 工作区分配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<pl_protocol::AgentWorkspaceAssignmentSnapshot>,
+    pub workspace: Option<AgentWorkspaceAssignmentSnapshot>,
     /// 该 Agent 作为 Project Review Thread 归属的 Review Run。
     ///
     /// 这是内部产品事实：只有 `ContainerSource::ProjectReviewWorkspace` 携带的 run id 会在创建时写入，
@@ -425,10 +407,10 @@ pub struct AgentSummary {
     pub review_run_id: Option<Uuid>,
     pub name: String,
     pub resource: AgentResourceSnapshot,
-    /// PL 的 canonical Thread 快照；资源创建或销毁窗口中可以暂时不存在。
+    /// 当前会话的执行投影，资源创建或销毁期间可缺失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<ThreadSnapshot>,
-    /// 由 PL typed effect 历史投影出的最近一条终态 Turn。
+    /// 历史中最近一条终态轮次。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn: Option<Turn>,
     pub container_id: Option<String>,
@@ -447,7 +429,7 @@ pub struct AgentSummary {
 }
 
 impl AgentSummary {
-    /// 只有产品资源就绪且 PL actor 完全空闲时才允许修改执行配置。
+    /// 产品资源就绪、会话空闲且没有挂起的交互时可修改执行配置。
     pub fn can_reconfigure(&self) -> bool {
         self.resource.state == AgentResourceState::Ready
             && self.runtime.as_ref().is_some_and(|snapshot| {
@@ -455,7 +437,7 @@ impl AgentSummary {
             })
     }
 
-    /// 返回当前由 PL runtime 管理的活动 Turn。
+    /// 返回当前活动轮次的 ID。
     pub fn active_turn(&self) -> Option<TurnId> {
         self.runtime
             .as_ref()?
@@ -816,10 +798,9 @@ pub struct ProjectReviewRunDetail {
     pub history: Option<ThreadTurnHistory>,
 }
 
-/// 一次 review Thread attempt 的 PL 计费与缓存诊断事实。
+/// 一次 Review 推理尝试的计费与缓存诊断。
 ///
-/// `effect_sequence` 和 `status` 让调用方可以稳定续读分页，并区分同一 Turn 的重试、拒绝
-/// 和失败调用；计费字段由 `pl-model` receipt 解码，不从 Mai 的持久化表重建。
+/// `effect_sequence` 提供分页水位，`status` 区分同一轮次的不同推理尝试结局。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewInferenceBilling {
@@ -1117,16 +1098,6 @@ pub enum AgentProfileScope {
     System,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct AgentCapabilities {
-    #[serde(default)]
-    pub spawn_agents: bool,
-    #[serde(default)]
-    pub close_agents: bool,
-    #[serde(default)]
-    pub communication: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentProfile {
     pub id: String,
@@ -1147,8 +1118,6 @@ pub struct AgentProfile {
     pub default_skills: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub capabilities: AgentCapabilities,
     pub hash: String,
 }
 
@@ -1171,8 +1140,6 @@ pub struct AgentProfileSummary {
     pub default_skills: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub capabilities: AgentCapabilities,
     pub hash: String,
 }
 
@@ -1191,7 +1158,6 @@ impl From<&AgentProfile> for AgentProfileSummary {
             default_model_role: profile.default_model_role.clone(),
             default_skills: profile.default_skills.clone(),
             mcp_servers: profile.mcp_servers.clone(),
-            capabilities: profile.capabilities.clone(),
             hash: profile.hash.clone(),
         }
     }
@@ -1315,87 +1281,8 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderConfig {
-    pub id: String,
-    /// Preset 只携带实例覆盖；custom 直接携带完整 PL provider 配置。
-    #[serde(flatten)]
-    pub source: ProviderConfigSource,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum ProviderConfigSource {
-    Preset {
-        preset_id: String,
-        name: String,
-        base_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token_env: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        http_headers: Option<std::collections::HashMap<String, String>>,
-    },
-    Custom {
-        /// Custom provider 的内容由 PL serde 与校验器直接解释。
-        config: pl_model::config::ProviderConfig,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProviderSummary {
-    pub id: String,
-    /// 脱敏后的 PL provider 配置。
-    pub config: pl_model::config::ProviderConfig,
-    /// PL 解析 bundled catalog 与 custom models 后的最终模型列表。
-    pub models: Vec<pl_model::model::ModelInfo>,
-    pub has_api_key: bool,
-    pub has_http_headers: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersResponse {
-    pub providers: Vec<ProviderSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ProvidersConfigRequest {
-    pub providers: Vec<ProviderConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProviderTestRequest {
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    #[serde(default = "default_true")]
-    pub deep: bool,
-}
-
-impl Default for ProviderTestRequest {
-    fn default() -> Self {
-        Self {
-            model: None,
-            reasoning_effort: None,
-            deep: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderTestResponse {
-    pub ok: bool,
-    pub provider_id: String,
-    pub provider_name: String,
-    pub transport: pl_model::model::ModelTransportProfile,
-    pub model: String,
-    pub base_url: String,
-    pub latency_ms: u64,
-    pub output_preview: String,
-    pub usage: Option<TokenUsageSnapshot>,
-    pub error: Option<String>,
-}
+mod model_settings;
+pub use model_settings::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct McpServersConfigRequest {
@@ -1415,8 +1302,6 @@ pub struct McpServerSecretClearRequest {
     #[serde(default)]
     pub headers: Vec<String>,
 }
-
-pub type AgentModelPreference = pl_model::config::ModelRouteConfig;
 
 #[derive(
     Debug,
@@ -1438,56 +1323,6 @@ pub enum AgentRole {
     #[default]
     Executor,
     Reviewer,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResolvedAgentModelPreference {
-    pub provider_id: String,
-    pub provider_name: String,
-    pub transport: pl_model::model::ModelTransportProfile,
-    pub model: String,
-    pub model_name: String,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    pub context_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_context_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct AgentConfigRequest {
-    #[serde(default)]
-    pub planner: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub explorer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub executor: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub reviewer: Option<AgentModelPreference>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentConfigResponse {
-    #[serde(default)]
-    pub planner: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub explorer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub executor: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub reviewer: Option<AgentModelPreference>,
-    #[serde(default)]
-    pub effective_planner: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_explorer: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_executor: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub effective_reviewer: Option<ResolvedAgentModelPreference>,
-    #[serde(default)]
-    pub validation_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1687,6 +1522,16 @@ pub struct WebSearchLocationSettings {
     pub city: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSearchResolutionDescriptor {
+    pub configured_mode: String,
+    pub effective_mode: String,
+    pub availability: String,
+    pub path: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2312,41 +2157,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_test_request_accepts_empty_body() {
-        let request: ProviderTestRequest = serde_json::from_value(json!({})).expect("request");
-
-        assert_eq!(request.model, None);
-        assert_eq!(request.reasoning_effort, None);
-        assert!(request.deep);
-    }
-
-    #[test]
-    fn preset_provider_request_contains_only_instance_overrides() {
-        let provider = ProviderConfig {
-            id: "openai-proxy".to_string(),
-            source: ProviderConfigSource::Preset {
-                preset_id: "openai".to_string(),
-                name: "OpenAI proxy".to_string(),
-                base_url: "https://proxy.example/v1".to_string(),
-                bearer_token: None,
-                bearer_token_env: Some("OPENAI_API_KEY".to_string()),
-                http_headers: None,
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(provider).expect("serialize provider"),
-            json!({
-                "id": "openai-proxy",
-                "source": "preset",
-                "preset_id": "openai",
-                "name": "OpenAI proxy",
-                "base_url": "https://proxy.example/v1",
-                "bearer_token_env": "OPENAI_API_KEY"
-            })
-        );
-    }
-
-    #[test]
     fn project_review_queue_response_serializes_queue_summary() {
         let response = ProjectReviewQueueResponse {
             queued: vec![7],
@@ -2394,7 +2204,7 @@ mod tests {
                 code: Some("server_is_overloaded".to_string()),
                 http_status: Some(503),
                 message: "provider overloaded".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: RetryDisposition::Retryable {
                     retry_after_ms: Some(30_000),
                 },
             }),

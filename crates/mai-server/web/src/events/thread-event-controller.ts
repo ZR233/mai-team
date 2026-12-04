@@ -14,6 +14,7 @@ export class ThreadEventController {
   private source: EventSource | null = null
   private reconnectTimer: number | null = null
   private reconnectAttempt = 0
+  private historyCursor: string | null = null
 
   constructor(private readonly store: ThreadStore) {}
 
@@ -21,13 +22,16 @@ export class ThreadEventController {
     this.disconnect()
     const state = this.store.getState()
     const generation = state.begin()
-    const source = new EventSource(`/threads/${encodeURIComponent(state.threadId)}/events`)
+    const suffix = this.historyCursor === null ? "" : `?after=${this.historyCursor}`
+    const source = new EventSource(`/threads/${encodeURIComponent(state.threadId)}/events${suffix}`)
     this.source = source
 
     const consume = (message: MessageEvent<string>) => {
       if (generation !== this.store.getState().generation) return
       try {
         this.consume(generation, parseThreadSubscriptionUpdate(JSON.parse(message.data)))
+        const cursor = /^history:(\d+)$/.exec(message.lastEventId)?.[1]
+        if (cursor !== undefined) this.historyCursor = cursor
       } catch (error) {
         this.resubscribe(generation, error instanceof Error ? error.message : "Invalid Thread update")
       }

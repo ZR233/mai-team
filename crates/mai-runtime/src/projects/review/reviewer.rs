@@ -180,7 +180,7 @@ async fn prepare_project_reviewer_inner(
         .await?;
     let model = ops.reviewer_model().await?;
     let context = ops
-        .create_project_review_context(project_id, run_id, target.clone(), project_revision.clone())
+        .create_project_review_context(project_id, run_id, target, project_revision)
         .await?;
     let agent = match ops
         .create_agent_with_container_source(
@@ -217,8 +217,8 @@ async fn prepare_project_reviewer_inner(
     };
     Ok(PreparedProjectReviewer {
         agent,
-        target,
-        project_revision,
+        target: context.target.clone(),
+        project_revision: context.project_revision.clone(),
     })
 }
 
@@ -226,7 +226,7 @@ fn project_reviewer_is_tombstone(reviewer: &AgentSummary) -> bool {
     reviewer.resource.state == AgentResourceState::Deleted
         || reviewer.runtime.as_ref().is_some_and(|snapshot| {
             snapshot.thread.archived
-                || matches!(snapshot.thread.status, pl_protocol::ThreadStatus::Closed)
+                || matches!(snapshot.thread.status, mai_protocol::ThreadStatus::Closed)
         })
 }
 
@@ -299,27 +299,18 @@ pub(crate) async fn resume_project_reviewer(
         .sync_project_repository_for_review(project_id, target.clone())
         .await?;
     let context = ops
-        .create_project_review_context(project_id, job_id, target.clone(), project_revision.clone())
+        .create_project_review_context(project_id, job_id, target, project_revision)
         .await?;
-    if let Err(error) = ops
-        .attach_project_review_context(reviewer_id, Arc::clone(&context))
-        .await
-    {
-        // 旧 Agent 及历史继续保留；尚未交给 Agent 的新快照仍由本次恢复负责回收。
-        if let Err(cleanup_error) = ops.delete_project_review_context(project_id, context).await {
-            return Err(RuntimeError::InvalidInput(format!(
-                "review context attachment failed: {error}; context cleanup failed: {cleanup_error}"
-            )));
-        }
-        return Err(error);
-    }
+    // 冻结工作区由 Job 持有。附加失败时保留现有容器挂载和下次恢复所需的目录。
+    ops.attach_project_review_context(reviewer_id, Arc::clone(&context))
+        .await?;
     ops.ensure_project_reviewer_container(reviewer_id, Arc::clone(&context))
         .await?;
     ops.ensure_project_reviewer_thread(reviewer_id).await?;
     Ok(PreparedProjectReviewer {
         agent: ops.agent_summary(reviewer_id).await?,
-        target,
-        project_revision,
+        target: context.target.clone(),
+        project_revision: context.project_revision.clone(),
     })
 }
 
@@ -475,7 +466,7 @@ mod tests {
 
         async fn reviewer_model(&self) -> Result<AgentModelPreference> {
             Ok(AgentModelPreference {
-                provider: pl_model::config::ProviderId::new("provider").unwrap(),
+                provider: "provider".to_string(),
                 model: "model".to_string(),
                 effort: None,
             })
@@ -700,7 +691,7 @@ mod tests {
         let mut ops = fake_reviewer_ops(PreparationFailure::Create);
         ops.reviewer_system_prompt = Some("stale reviewer".to_string());
         ops.reviewer.resource.state = AgentResourceState::Deleted;
-        let mut runtime = pl_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
+        let mut runtime = mai_protocol::ThreadSnapshot::empty(ops.reviewer.id.to_string());
         runtime.thread.archived = true;
         ops.reviewer.runtime = Some(runtime);
 
@@ -748,7 +739,7 @@ mod tests {
         assert!(error.to_string().contains("attach failed"));
         assert_eq!(
             *ops.operations.lock().await,
-            vec!["create_context", "attach_context", "delete_context"]
+            vec!["create_context", "attach_context"]
         );
     }
 

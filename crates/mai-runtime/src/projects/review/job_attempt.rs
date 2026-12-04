@@ -8,22 +8,19 @@ use mai_protocol::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::ProjectReviewCycleResult;
 use super::cycle::{
-    ProjectReviewCycleOps, REVIEWER_TURN_CANCEL_TIMEOUT, ReviewTimeoutKind, ReviewerProgress,
-    cancel_reviewer_turn_with_timeout, parse_reviewer_final_response,
+    ProjectReviewCycleOps, ReviewTimeoutKind, parse_reviewer_final_response,
     retryable_review_timeout_result,
 };
 use super::reviewer::PreparedProjectReviewer;
 use super::reviewer::PreparedProjectReviewerImage;
 use super::runs::FinishReviewRun;
 use super::target::ProjectReviewRequest;
-use super::{ProjectReviewCycleResult, REVIEW_RUNNING_DEADLINE};
-use crate::runtime_agent_api::ThreadWaitOutcome;
 use crate::{Result, RuntimeError};
 
 const REVIEW_CONTINUATION_PROMPT: &str = "Continue the same pull request review after a retryable interruption. Keep using the existing session note as the append-only findings ledger. Re-check the fixed PR head before submission and do not repeat completed investigation unnecessarily. Treat a GitHub review as already submitted by this logical Job only when it targets the fixed head and contains the exact `mai-review-job:<current job UUID>` marker identified by your system prompt, or when this same Job's final submission call returned an ambiguous network result that you are actively reconciling. Existing reviews without that exact marker, including reviews from another Job or another head, are context only and do not fulfill this Job. Never return `review_submitted` unless this Job submitted the review or you confirmed its exact marker and head. Complete the review and return only the required final JSON object.";
 const REVIEW_PREPARING_TIMEOUT: Duration = Duration::from_secs(16 * 60);
-const REVIEW_RUNNING_WATCHDOG_POLL: Duration = Duration::from_secs(30);
 const REVIEW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, PartialEq)]
@@ -376,15 +373,9 @@ async fn execute_turn(
         .await?
     };
     let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-    ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.clone())
+    ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id)
         .await?;
-    let wait_outcome =
-        match wait_reviewer_with_watchdog(ops, reviewer_id, turn_id, cancellation_token).await? {
-            ReviewerWait::Completed(wait_outcome) => *wait_outcome,
-            ReviewerWait::TimedOut(timeout_kind) => {
-                return Ok(retryable_review_timeout_result(timeout_kind));
-            }
-        };
+    let wait_outcome = ops.wait_agent_turn(reviewer_id, cancellation_token).await?;
     if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
         return Err(RuntimeError::TurnCancelled);
     }
@@ -393,91 +384,6 @@ async fn execute_turn(
         None => parse_reviewer_final_response(ops, reviewer_id, cancellation_token).await?,
     };
     validate_attempt_result(ops, reviewer_id, &prepared, result).await
-}
-
-enum ReviewerWait {
-    Completed(Box<ThreadWaitOutcome>),
-    TimedOut(ReviewTimeoutKind),
-}
-
-async fn wait_reviewer_with_watchdog(
-    ops: &impl ProjectReviewJobAttemptOps,
-    reviewer_id: AgentId,
-    turn_id: TurnId,
-    cancellation_token: &CancellationToken,
-) -> Result<ReviewerWait> {
-    let deadline = tokio::time::Instant::now() + REVIEW_RUNNING_DEADLINE;
-    let mut progress =
-        match tokio::time::timeout_at(deadline, ops.reviewer_progress(reviewer_id)).await {
-            Ok(progress) => progress?,
-            Err(_) => {
-                cancel_reviewer_turn_with_timeout(
-                    ops,
-                    reviewer_id,
-                    &turn_id,
-                    REVIEWER_TURN_CANCEL_TIMEOUT,
-                )
-                .await;
-                return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningDeadline));
-            }
-        };
-    let mut last_progress = tokio::time::Instant::now();
-    let wait = ops.wait_agent_turn(reviewer_id, cancellation_token);
-    tokio::pin!(wait);
-    let total_deadline = tokio::time::sleep_until(deadline);
-    tokio::pin!(total_deadline);
-    loop {
-        tokio::select! {
-            result = &mut wait => return result.map(|wait_outcome| ReviewerWait::Completed(Box::new(wait_outcome))),
-            _ = &mut total_deadline => {
-                cancel_reviewer_turn_with_timeout(
-                    ops,
-                    reviewer_id,
-                    &turn_id,
-                    REVIEWER_TURN_CANCEL_TIMEOUT,
-                ).await;
-                return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningDeadline));
-            }
-            _ = tokio::time::sleep(REVIEW_RUNNING_WATCHDOG_POLL) => {
-                let current = match tokio::time::timeout_at(
-                    deadline,
-                    ops.reviewer_progress(reviewer_id),
-                ).await {
-                    Ok(progress) => progress?,
-                    Err(_) => {
-                        cancel_reviewer_turn_with_timeout(
-                            ops,
-                            reviewer_id,
-                            &turn_id,
-                            REVIEWER_TURN_CANCEL_TIMEOUT,
-                        ).await;
-                        return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningDeadline));
-                    }
-                };
-                update_progress_deadline(&mut progress, current, &mut last_progress);
-                if last_progress.elapsed() >= progress.inactivity_timeout {
-                    cancel_reviewer_turn_with_timeout(
-                        ops,
-                        reviewer_id,
-                        &turn_id,
-                        REVIEWER_TURN_CANCEL_TIMEOUT,
-                    ).await;
-                    return Ok(ReviewerWait::TimedOut(ReviewTimeoutKind::RunningInactivity));
-                }
-            }
-        }
-    }
-}
-
-fn update_progress_deadline(
-    progress: &mut ReviewerProgress,
-    current: ReviewerProgress,
-    last_progress: &mut tokio::time::Instant,
-) {
-    if current.revision != progress.revision {
-        *last_progress = tokio::time::Instant::now();
-    }
-    *progress = current;
 }
 
 async fn validate_attempt_result(
@@ -583,56 +489,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn running_watchdog_resets_only_when_runtime_revision_advances() {
-        let mut progress = ReviewerProgress {
-            revision: 7,
-            inactivity_timeout: Duration::from_secs(600),
-        };
-        let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(90);
-
-        update_progress_deadline(
-            &mut progress,
-            ReviewerProgress {
-                revision: 7,
-                inactivity_timeout: Duration::from_secs(660),
-            },
-            &mut last_progress,
-        );
-        assert!(last_progress.elapsed() >= Duration::from_secs(89));
-        assert_eq!(Duration::from_secs(660), progress.inactivity_timeout);
-
-        update_progress_deadline(
-            &mut progress,
-            ReviewerProgress {
-                revision: 8,
-                inactivity_timeout: Duration::from_secs(600),
-            },
-            &mut last_progress,
-        );
-        assert!(last_progress.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn watchdog_timeout_is_a_structured_retryable_failure() {
-        let result = retryable_review_timeout_result(ReviewTimeoutKind::RunningInactivity);
-
-        assert_eq!(ProjectReviewOutcome::Failed, result.outcome);
-        assert_eq!(
-            Some(mai_protocol::ProjectReviewFailureCategory::Timeout),
-            result
-                .failure
-                .as_ref()
-                .map(|failure| failure.category.clone())
-        );
-        assert!(
-            result
-                .failure
-                .as_ref()
-                .is_some_and(|failure| failure.retry.is_retryable())
-        );
-    }
-
-    #[test]
     fn continuation_requires_the_current_job_marker_before_claiming_submission() {
         assert!(
             REVIEW_CONTINUATION_PROMPT.contains("exact `mai-review-job:<current job UUID>` marker")
@@ -664,7 +520,7 @@ mod tests {
                 code: None,
                 http_status: None,
                 message: "agent_close_requested".to_string(),
-                retry: pl_protocol::RetryDisposition::Permanent,
+                retry: mai_protocol::RetryDisposition::Permanent,
             }),
         };
 

@@ -4,7 +4,7 @@ use mai_protocol::ProjectId;
 #[cfg(test)]
 use mai_protocol::preview;
 #[cfg(test)]
-use pl_tool::git::{GIT_TOKEN_ENV, git_askpass_script};
+use pl_tool_git::{GIT_TOKEN_ENV, git_askpass_script};
 #[cfg(test)]
 use tokio::process::Command;
 

@@ -1,54 +1,55 @@
-//! 产品 Thread 的工具装配入口。
-//!
-//! PL core 要求每个 Thread 在装配时一次性转移自己独占的工具实例和 hosted tool 声明。本模块是
-//! 产品事实与 [`crate::turn::core_adapter::MaiThreadToolContext`] 之间唯一的装配点：它从 Agent、
-//! 容器、MCP、Skill 与产品配置读出真实后端，再交给 `turn::core_adapter` 生成完整工具目录。工具
-//! 实现全部来自 pl-tool 与 `turn` 中的产品绑定，本模块不实现任何工具语义。
-//!
-//! 契约：
-//! - 输入只有产品已经解析完成的事实（运行时、Agent 记录、Thread id）；容器、MCP、Skill 与项目
-//!   状态在本模块内读取，配置与会话 SQLite 都不交给 PL core；
-//! - `registrations` 是一次性转移所有权，每个调用都返回全新的 executor，不能复制或跨 Thread 复用；
-//! - `hosted_tools` 只包含 provider 侧执行的声明（如 web search），不混入本地工具；
-//! - 装配失败返回产品错误，由装配入口在发布 owner 前关闭未转移的资源，不留下半成品 Thread；
-//! - 能力不由配置或依赖决定时不允许静默缺失：缺少物理后端或搜索规划都返回显式错误；协作工具组
-//!   只有 Review Thread 这一种明确的例外，它按产品语义不挂载父子协作。
+//! 根据业务场景与真实工作区装配 SDK 的工具清单。
 
 use std::sync::Arc;
 
-use pl_core::tool::opaque::Registration;
-use pl_model::runtime::HostedTool;
+use any_agent::{
+    model::{HostedTool, ResolvedModelRoute},
+    tool::opaque::Registration,
+};
+use mai_references::AgentEnvironmentLease;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MaiConfig;
+use crate::mcp::ContainerMcpRuntime;
+use crate::skills::FrozenSkillCatalog;
 use crate::state::AgentRecord;
 use crate::tools::git::native_git_tool_runtime;
-use crate::turn::core_adapter::{
-    CollaborationAvailability, MaiThreadToolContext, assemble_thread_tools as assemble_tool_catalog,
-};
-use crate::turn::tool_sets::MaiSearchBinding;
-use crate::{AgentRuntime, Result, RuntimeError};
+use crate::turn::{product_tools::MaiProductTools, tool_sets::control_registrations};
+use crate::{AgentRuntime, Result};
 
 mod tool_mcp;
 mod tool_workspace;
 
 use tool_workspace::MaiThreadWorkspaceTools;
 
-pub(crate) use tool_workspace::child_workspace_assignment;
-
 /// 一次 Thread 工具装配的输入；只含产品已经解析完成的事实。
-pub(crate) struct ThreadToolRequest {
+pub(crate) struct ThreadToolRequest<'a> {
     /// 产品运行时所有者；装配时用于读取容器、MCP、Skill 与产品配置。
     pub(crate) runtime: Arc<AgentRuntime>,
     pub(crate) agent: Arc<AgentRecord>,
-    pub(crate) thread_id: String,
+    pub(crate) lease: Arc<AgentEnvironmentLease>,
+    pub(crate) mcp: Arc<ContainerMcpRuntime>,
+    pub(crate) route: &'a ResolvedModelRoute,
 }
 
 /// 一个 Thread 独占的完整工具集。
-#[derive(Debug, Default)]
 pub(crate) struct ThreadToolAssembly {
     pub(crate) hosted_tools: Vec<HostedTool>,
     pub(crate) registrations: Vec<Registration>,
+    pub(crate) projection: ToolProjection,
+}
+
+pub(crate) struct ToolProjection {
+    skill_catalog: Option<Arc<FrozenSkillCatalog>>,
+    active_mcp_servers: Vec<String>,
+}
+
+impl ToolProjection {
+    /// 在 SDK 接受同一工具目录后同步产品读取端点。
+    pub(crate) async fn publish(self, agent: &AgentRecord) {
+        *agent.skill_catalog.write().await = self.skill_catalog;
+        *agent.active_mcp_servers.write().await = self.active_mcp_servers;
+    }
 }
 
 /// 请求装配一个产品 Thread 的工具。
@@ -57,50 +58,47 @@ pub(crate) struct ThreadToolAssembly {
 /// 容器、MCP、Skill、Git 或搜索绑定不可用，或任一注册项构造失败时返回产品错误；调用方必须把失败
 /// 当作装配失败处理，不能发布一个缺少声明工具的 Thread。
 pub(crate) async fn assemble_thread_tools(
-    request: ThreadToolRequest,
+    request: ThreadToolRequest<'_>,
 ) -> Result<ThreadToolAssembly> {
     let ThreadToolRequest {
         runtime,
         agent,
-        thread_id,
+        lease,
+        mcp,
+        route,
     } = request;
     let summary = agent.summary.read().await.clone();
     let agent_id = summary.id;
 
-    // 命令、文件与 Git 都在 Agent 容器内执行，MCP runtime 也随容器启动；先确保容器驻留，缺少物理
-    // 后端时在这里显式失败，而不是装配一个之后必然报错的工具目录。
-    runtime.container_id(agent_id).await?;
-
     let config = runtime.mai_config.read().await.clone();
     let workspace =
-        Arc::new(MaiThreadWorkspaceTools::new(Arc::clone(&runtime), agent_id, &summary).await?);
-    let git = native_git_tool_runtime(Arc::clone(&runtime), &agent).await?;
-    let skill_catalog = skill_catalog(&runtime, &agent, &config).await?;
-    *agent.skill_catalog.write().await = skill_catalog.clone();
-    let mcp = tool_mcp::registrations(&runtime, &agent).await?;
-    let active_mcp_servers = mcp.active_servers;
-    // Review 身份来自创建时写入的产品事实；Review Context 在 Thread 装配之后才附加，
-    // 不能用它判定是否是 Review Thread，否则装配会把 Review Thread 误判成普通 Thread。
-    let collaboration = collaboration_availability(&runtime, summary.review_run_id.is_some());
-    let search = search_binding(&config, &summary)?;
-
-    let catalog = assemble_tool_catalog(MaiThreadToolContext {
-        runtime,
-        agent: Arc::clone(&agent),
-        agent_id,
-        workspace,
-        git,
-        skill_catalog,
-        mcp: mcp.registrations,
-        collaboration,
-        search,
-    })
-    .await?;
-    let (hosted_tools, registrations) = catalog.into_parts();
-    *agent.active_mcp_servers.write().await = active_mcp_servers;
+        MaiThreadWorkspaceTools::new(Arc::clone(&runtime), &agent, &summary, Arc::clone(&lease))
+            .await?;
+    let mut registrations = workspace.command_registrations()?;
+    registrations.extend(workspace.workspace_file_registrations()?);
+    if let Some(git) =
+        native_git_tool_runtime(Arc::clone(&runtime), &agent, Arc::clone(&lease)).await?
+    {
+        registrations.extend(git.registrations(workspace.access())?);
+    }
+    let skill_catalog = skill_catalog(&runtime, &agent, lease.container_id(), &config).await?;
+    if let Some(catalog) = &skill_catalog {
+        registrations.extend(crate::skills::skill_registrations(catalog)?);
+    }
+    let mcp = tool_mcp::registrations(&runtime, &mcp).await?;
+    registrations.extend(mcp.registrations);
+    registrations.extend(
+        MaiProductTools::new(runtime, Arc::clone(&agent), agent_id)
+            .registrations(&summary)
+            .await?,
+    );
+    registrations.extend(control_registrations(&summary)?);
+    let search = crate::runtime_tool_settings::search_binding(&config, route)?;
+    registrations.extend(search.registrations);
+    let hosted_tools = search.hosted_tools;
     tracing::debug!(
         agent_id = %agent_id,
-        thread_id = %thread_id,
+        generation = %lease.generation(),
         hosted_tools = hosted_tools.len(),
         registrations = registrations.len(),
         "assembled product thread tools"
@@ -108,6 +106,10 @@ pub(crate) async fn assemble_thread_tools(
     Ok(ThreadToolAssembly {
         hosted_tools,
         registrations,
+        projection: ToolProjection {
+            skill_catalog,
+            active_mcp_servers: mcp.active_servers,
+        },
     })
 }
 
@@ -118,8 +120,9 @@ pub(crate) async fn assemble_thread_tools(
 async fn skill_catalog(
     runtime: &Arc<AgentRuntime>,
     agent: &Arc<AgentRecord>,
+    container_id: &str,
     config: &MaiConfig,
-) -> Result<Option<Arc<pl_tool::skill::FrozenSkillCatalog>>> {
+) -> Result<Option<Arc<FrozenSkillCatalog>>> {
     if !config.skills.enabled {
         return Ok(None);
     }
@@ -140,45 +143,7 @@ async fn skill_catalog(
             .await;
     }
     runtime
-        .sync_agent_skills_to_container(agent, &projected)
+        .sync_agent_skills_to_container(container_id, &projected)
         .await?;
     Ok(Some(catalog))
-}
-
-/// 解析本 Thread 的协作工具可见性。
-///
-/// Review Thread 物理上不挂载协作工具组，因此审查会话无法 spawn、投递或关闭其它 Agent。
-/// 普通 Thread 挂载真实的 PL collaboration 工具组：host 只持 runtime 的弱引用，父子关系、
-/// Profile 能力与工作区处置都留在产品侧判定。
-fn collaboration_availability(
-    runtime: &Arc<AgentRuntime>,
-    review_thread: bool,
-) -> CollaborationAvailability {
-    if review_thread {
-        return CollaborationAvailability::Disabled;
-    }
-    CollaborationAvailability::Enabled(Arc::new(crate::thread_host::MaiThreadCollaboration::new(
-        runtime,
-    )))
-}
-
-/// 由 PL 的公共 provider 能力规划，装配独占于本 Thread 的搜索工具或托管声明。
-fn search_binding(
-    config: &MaiConfig,
-    summary: &mai_protocol::AgentSummary,
-) -> Result<MaiSearchBinding> {
-    let route = match crate::thread_host::resolve_agent_route(&config.models, summary) {
-        crate::thread_host::ProductRoute::Available(route) => route,
-        crate::thread_host::ProductRoute::Unavailable { reason, .. } => {
-            return Err(RuntimeError::InvalidInput(reason));
-        }
-    };
-    let plans = crate::runtime_tool_settings::product_web_search_plans(config, &route)?;
-    let binding = plans.build_thread(&config.web_search).map_err(|error| {
-        RuntimeError::InvalidInput(format!("cannot bind web search for Thread: {error}"))
-    })?;
-    Ok(MaiSearchBinding {
-        hosted_tools: binding.hosted,
-        registrations: binding.tools,
-    })
 }

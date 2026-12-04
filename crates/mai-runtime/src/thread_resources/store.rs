@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use pl_core::{
+use any_agent::{
     context::{ResourceError, ResourceReadError, ResourceReader, ResourceReference},
     thread::cold::{ColdStoreError, OutputStorageFault, StorageFaultKind},
     tool::opaque::ToolError,
@@ -182,20 +182,6 @@ impl ResourceReader for MaiResourceStore {
     }
 }
 
-impl pl_tool::exec::CommandOutputArchive for MaiResourceStore {
-    async fn retain(
-        &self,
-        _thread_id: &str,
-        snapshot: &pl_tool::command::CommandOutputSnapshot,
-    ) -> Result<ResourceReference, ToolError> {
-        // 身份只来自归档字节的摘要，不来自 Thread/call 字符串；调用方不需要、也不允许用这些
-        // 字符串参与文件系统路径。
-        self.retain_command_capture(&snapshot.capture_file)
-            .await
-            .map_err(MaiResourceStoreError::tool_error)
-    }
-}
-
 impl MaiResourceStoreError {
     /// 把存储失败映射到 PL 工具边界。
     ///
@@ -303,7 +289,7 @@ fn content_reference(
     content: &[u8],
 ) -> Result<ResourceReference, MaiResourceStoreError> {
     validate_media_type(media_type)?;
-    let content_digest = pl_core::context::content_hash(content);
+    let content_digest = any_agent::context::content_hash(content);
     let hash = content_digest
         .strip_prefix(SHA256_PREFIX)
         .ok_or(MaiResourceStoreError::Integrity(
@@ -472,7 +458,7 @@ mod tests {
             .retain_command_capture(&source)
             .await
             .expect("capture archived");
-        let expected_digest = pl_core::context::content_hash(content);
+        let expected_digest = any_agent::context::content_hash(content);
         assert_eq!(reference.byte_len(), content.len() as u64);
         assert_eq!(reference.content_digest(), expected_digest.as_str());
         assert_eq!(reference.media_type(), COMMAND_CAPTURE_MEDIA_TYPE);
@@ -621,7 +607,7 @@ mod tests {
         let (_store, root) = store_in(&temp);
         std::fs::create_dir_all(&root).expect("resource root created");
         let store = MaiResourceStore::new(root);
-        let digest = pl_core::context::content_hash(b"outside");
+        let digest = any_agent::context::content_hash(b"outside");
 
         let traversal = ResourceReference::new(
             "../outside".to_string(),
@@ -668,7 +654,7 @@ mod tests {
         assert_eq!(reference.byte_len(), bytes.len() as u64);
         assert_eq!(
             reference.content_digest(),
-            pl_core::context::content_hash(&bytes).as_str()
+            any_agent::context::content_hash(&bytes).as_str()
         );
         let hash = reference
             .id()

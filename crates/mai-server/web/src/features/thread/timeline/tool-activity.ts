@@ -192,6 +192,7 @@ function toolSummary(
 ): string {
   switch (name) {
     case "exec":
+    case "exec_command":
       return inlinePreview(stringValue(args?.command) || stringValue(result?.message) || "Shell command")
     case "write_stdin":
       return inlinePreview(`Process ${stringValue(args?.processId) || stringValue(result?.processId) || "update"}`)

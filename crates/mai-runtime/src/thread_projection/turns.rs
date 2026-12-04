@@ -4,16 +4,16 @@
 //! [`mai_protocol::Turn`]。终态、运行阶段与失败都由 core 事实派生，不从旧 `AgentSnapshot` /
 //! `ThreadCommit` 反推，也不读取任何存储。
 
-use mai_protocol::{Turn, TurnPhase, TurnState};
-use pl_core::thread::{
+use any_agent::thread::{
     AttemptStatus, ThreadSnapshot as CoreThreadSnapshot, TurnOutcome as CoreTurnOutcome,
     TurnRecord, TurnState as CoreTurnState, task::TaskStatus,
 };
-use pl_protocol::{
+use mai_protocol::{
     BudgetLimitKind, BudgetLimitSnapshot, BudgetLimitedTurnState, BudgetUsage, CancelledTurnState,
     CompletedTurnState, FailedTurnState, RunningTurnState, TurnCancellationCause, TurnCompletion,
     TurnFailure, TurnFailureCategory, TurnRolloverOutcome,
 };
+use mai_protocol::{Turn, TurnPhase, TurnState};
 
 use super::ProjectionError;
 
@@ -33,7 +33,7 @@ pub(crate) fn project_turn(
     thread_id: &str,
     snapshot: &CoreThreadSnapshot,
     record: &TurnRecord,
-    attempt_failure: Option<&pl_core::model::ModelError>,
+    attempt_failure: Option<&any_agent::model::ModelError>,
     created_at: i64,
     updated_at: i64,
     revision: u64,
@@ -87,7 +87,7 @@ pub(crate) fn project_active_turn(
 fn state(
     snapshot: &CoreThreadSnapshot,
     record: &TurnRecord,
-    attempt_failure: Option<&pl_core::model::ModelError>,
+    attempt_failure: Option<&any_agent::model::ModelError>,
     stamp: &Stamp,
 ) -> Result<TurnState, ProjectionError> {
     let started = Some(stamp.started_at);
@@ -194,25 +194,52 @@ fn phase(snapshot: &CoreThreadSnapshot, turn_id: &str) -> TurnPhase {
 /// 从 PL core 的持久化失败类别投影结构化失败。完整 provider receipt 属于 effect history，
 /// 驻留快照只保留这里使用的稳定类别。
 fn failure(
-    attempt_failure: Option<&pl_core::model::ModelError>,
-    model_failure: Option<&pl_core::model::ModelFailureFacts>,
+    attempt_failure: Option<&any_agent::model::ModelError>,
+    model_failure: Option<&any_agent::model::ModelFailureFacts>,
     description: &str,
 ) -> TurnFailure {
     if let Some(error) = attempt_failure {
-        return match pl_model::runtime::model_failure_receipt(error) {
+        return match any_agent::model::model_failure_receipt(error) {
             Ok(Some(receipt)) => match receipt.provider_failure {
-                Some(failure) => TurnFailure {
-                    category: if failure.kind == pl_protocol::ProviderFailureKind::Capacity {
-                        TurnFailureCategory::ProviderCapacity
-                    } else {
-                        TurnFailureCategory::Provider
-                    },
-                    provider_kind: Some(failure.kind),
-                    code: failure.code,
-                    http_status: failure.http_status,
-                    message: failure.message,
-                    retry: failure.retry,
-                },
+                Some(failure) => {
+                    use any_agent::model::{
+                        ProviderFailureKind as SdkKind, RetryDisposition as SdkRetry,
+                    };
+                    use mai_protocol::{ProviderFailureKind as Kind, RetryDisposition};
+                    let kind = match failure.kind {
+                        SdkKind::Authentication => Kind::Authentication,
+                        SdkKind::Authorization => Kind::Authorization,
+                        SdkKind::Quota
+                        | SdkKind::RateLimit
+                        | SdkKind::ServiceBusy
+                        | SdkKind::ContextLimit
+                        | SdkKind::OutputLimit => Kind::Capacity,
+                        SdkKind::InvalidRequest => Kind::Configuration,
+                        SdkKind::ContentBlocked | SdkKind::Protocol => Kind::Protocol,
+                        SdkKind::Transport => Kind::Transport,
+                        SdkKind::Unknown => Kind::Unknown,
+                    };
+                    let retry = match failure.retry {
+                        SdkRetry::Retryable { retry_after_ms } => {
+                            RetryDisposition::Retryable { retry_after_ms }
+                        }
+                        SdkRetry::Permanent | SdkRetry::WaitUnrepresentable => {
+                            RetryDisposition::Permanent
+                        }
+                    };
+                    TurnFailure {
+                        category: if kind == Kind::Capacity {
+                            TurnFailureCategory::ProviderCapacity
+                        } else {
+                            TurnFailureCategory::Provider
+                        },
+                        provider_kind: Some(kind),
+                        code: failure.code,
+                        http_status: failure.http_status,
+                        message: failure.message,
+                        retry,
+                    }
+                }
                 None => TurnFailure::permanent(
                     TurnFailureCategory::Provider,
                     if receipt.message.is_empty() {
@@ -230,15 +257,15 @@ fn failure(
         };
     }
     let category = match model_failure.map(|failure| failure.kind) {
-        Some(pl_core::model::ModelFailureKind::Unavailable)
-        | Some(pl_core::model::ModelFailureKind::ContextLimit) => TurnFailureCategory::Provider,
-        Some(pl_core::model::ModelFailureKind::InvalidResponse)
-        | Some(pl_core::model::ModelFailureKind::UnsupportedContent)
-        | Some(pl_core::model::ModelFailureKind::IncompatibleContext) => {
+        Some(any_agent::model::ModelFailureKind::Unavailable)
+        | Some(any_agent::model::ModelFailureKind::ContextLimit) => TurnFailureCategory::Provider,
+        Some(any_agent::model::ModelFailureKind::InvalidResponse)
+        | Some(any_agent::model::ModelFailureKind::UnsupportedContent)
+        | Some(any_agent::model::ModelFailureKind::IncompatibleContext) => {
             TurnFailureCategory::Protocol
         }
-        Some(pl_core::model::ModelFailureKind::Cancelled)
-        | Some(pl_core::model::ModelFailureKind::ImplementationPanicked)
+        Some(any_agent::model::ModelFailureKind::Cancelled)
+        | Some(any_agent::model::ModelFailureKind::ImplementationPanicked)
         | None => TurnFailureCategory::Internal,
     };
     TurnFailure::permanent(category, description)

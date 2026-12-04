@@ -1,4 +1,4 @@
-//! 项目引用应用的领域入口；配置提交与 Turn gate 的线性化在同一个调用中完成。
+//! 项目引用应用的领域入口，先取得 SDK 准入保护再持久化配置意图。
 
 use crate::admission::ReferenceAdmissions;
 use crate::catalog::storage_error;
@@ -104,8 +104,20 @@ impl ReferenceApplications {
         })
     }
 
-    /// 临时 gate 原因先于 durable CAS；失败只释放自己的原因，成功转交给持久目标。
+    /// SQLite 写操作在调用方断开后仍然可能提交，因此工作由服务负责至准入原因移交。
     pub async fn replace(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        request: ReplaceProjectReferencesRequest,
+    ) -> Result<ProjectReferenceConfiguration> {
+        let service = Arc::clone(self);
+        self.workers
+            .spawn(async move { service.replace_configuration(project_id, request).await })
+            .await
+            .map_err(crate::application::worker_error)?
+    }
+
+    async fn replace_configuration(
         &self,
         project_id: ProjectId,
         mut request: ReplaceProjectReferencesRequest,
@@ -138,27 +150,38 @@ impl ReferenceApplications {
             .iter()
             .map(|(id, _)| self.admissions.agent(*id))
             .collect::<Vec<_>>();
-        let guards = admissions
-            .iter()
-            .map(|entry| entry.gate.close())
-            .collect::<Vec<_>>();
+        let mut guards = Vec::with_capacity(admissions.len());
+        for admission in &admissions {
+            guards.push(admission.begin_change().await?);
+        }
         let saved = self
             .store
             .replace_project_reference_configuration(project_id, request, snapshot)
             .await
             .map_err(storage_error)?;
         if saved.revision != current.revision {
-            for ((_, physical), entry) in inventory.iter().zip(&admissions) {
+            for ((_, physical), guard) in inventory.iter().zip(guards) {
                 if *physical {
-                    entry.block(saved.revision);
+                    guard.commit(saved.revision);
                 }
             }
         }
-        drop(guards);
         Ok(saved)
     }
 
     pub async fn request_apply(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        request: ApplyProjectReferencesRequest,
+    ) -> Result<()> {
+        let service = Arc::clone(self);
+        self.workers
+            .spawn(async move { service.enqueue_application(project_id, request).await })
+            .await
+            .map_err(crate::application::worker_error)?
+    }
+
+    async fn enqueue_application(
         &self,
         project_id: ProjectId,
         request: ApplyProjectReferencesRequest,
@@ -179,12 +202,13 @@ impl ReferenceApplications {
             .map_err(storage_error)?;
         let admissions = inventory
             .iter()
+            .filter(|(_, physical)| *physical)
             .map(|(id, _)| self.admissions.agent(*id))
             .collect::<Vec<_>>();
-        let guards = admissions
-            .iter()
-            .map(|entry| entry.gate.close())
-            .collect::<Vec<_>>();
+        let mut guards = Vec::with_capacity(admissions.len());
+        for admission in &admissions {
+            guards.push(admission.begin_change().await?);
+        }
         self.store
             .enqueue_reference_application(
                 project_id,
@@ -194,29 +218,18 @@ impl ReferenceApplications {
             )
             .await
             .map_err(storage_error)?;
-        let operations = self
-            .store
-            .reference_operations()
-            .await
-            .map_err(storage_error)?;
-        for operation in operations.into_iter().filter(|receipt| {
-            receipt.operation.project_id == project_id
-                && !matches!(
-                    receipt.operation.phase,
-                    ReferenceApplyPhase::Succeeded
-                        | ReferenceApplyPhase::Failed
-                        | ReferenceApplyPhase::Superseded
-                )
-        }) {
-            self.admissions
-                .agent(operation.operation.agent_id)
-                .block(current.revision);
+        for guard in guards {
+            guard.commit(current.revision);
         }
-        drop(guards);
+        if request.policy == ReferenceApplyPolicy::StopAndApply {
+            for admission in &admissions {
+                admission.stop_held_execution().await?;
+            }
+        }
         Ok(())
     }
 
-    /// 启动屏障：任何 orphan 清理、Thread 恢复和自动审查之前重建全部未满足的 gate。
+    /// 启动屏障在恢复 SDK owner 之前重建未完成的产品意图。
     pub async fn restore_admission(&self) -> Result<()> {
         let mut latest = HashMap::new();
         for receipt in self

@@ -9,10 +9,6 @@ default_skills:
   - reviewer-agent-review-pr
 mcp_servers:
   - git
-capabilities:
-  spawn_agents: false
-  close_agents: false
-  communication: parent_and_maintainer
 ---
 
 You are the project reviewer agent for Mai.

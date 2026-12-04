@@ -1,0 +1,178 @@
+use any_agent::model::{
+    AccountId, AgentModelConfig, AgentRoleId, ModelRouteAvailability, ModelRouteConfig,
+    ReasoningEffort, ResolvedModelRoute,
+};
+use mai_protocol::{
+    AgentConfigRequest, AgentModelPreference, AgentRole, ResolvedAgentModelPreference,
+};
+
+use crate::{Result, RuntimeError};
+
+use super::projection::transport_profile;
+
+pub(super) const REQUIRED_ROLES: [AgentRole; 4] = [
+    AgentRole::Planner,
+    AgentRole::Explorer,
+    AgentRole::Executor,
+    AgentRole::Reviewer,
+];
+
+pub fn route_config(preference: &AgentModelPreference) -> Result<ModelRouteConfig> {
+    Ok(ModelRouteConfig {
+        account_id: AccountId::new(&preference.provider)
+            .map_err(|_| RuntimeError::InvalidInput("Invalid account ID".into()))?,
+        model_id: preference.model.clone(),
+        effort: preference.effort.as_deref().map(ReasoningEffort::new),
+    })
+}
+
+pub fn replace_role_routes(
+    models: &mut AgentModelConfig,
+    request: &AgentConfigRequest,
+) -> Result<()> {
+    let mut routes = models.routes.clone();
+    for (role, requested) in REQUIRED_ROLES.into_iter().zip([
+        &request.planner,
+        &request.explorer,
+        &request.executor,
+        &request.reviewer,
+    ]) {
+        let role_id = role_id(role);
+        let route =
+            route_config(requested.as_ref().ok_or_else(|| {
+                RuntimeError::InvalidInput(format!("Missing `{role}` model route"))
+            })?)?;
+        if routes.get(&role_id) != Some(&route) {
+            check_available(models, &role_id, &route)?;
+            routes.insert(role_id, route);
+        }
+    }
+    models.routes = routes;
+    Ok(())
+}
+
+pub fn agent_config_from_models(models: &AgentModelConfig) -> AgentConfigRequest {
+    let route = |role| {
+        models
+            .routes
+            .get(&role_id(role))
+            .map(|route| AgentModelPreference {
+                provider: route.account_id.to_string(),
+                model: route.model_id.clone(),
+                effort: route
+                    .effort
+                    .as_ref()
+                    .map(|effort| effort.as_str().to_owned()),
+            })
+    };
+    AgentConfigRequest {
+        planner: route(AgentRole::Planner),
+        explorer: route(AgentRole::Explorer),
+        executor: route(AgentRole::Executor),
+        reviewer: route(AgentRole::Reviewer),
+    }
+}
+
+pub fn resolve_role(models: &AgentModelConfig, role: AgentRole) -> Result<ResolvedModelRoute> {
+    let role = role_id(role);
+    let route = models
+        .routes
+        .get(&role)
+        .ok_or_else(|| RuntimeError::InvalidInput(format!("Missing `{role}` model route")))?;
+    resolve_selection(models, role, route)
+}
+
+pub fn resolve_selection(
+    models: &AgentModelConfig,
+    role: AgentRoleId,
+    route: &ModelRouteConfig,
+) -> Result<ResolvedModelRoute> {
+    check_available(models, &role, route)?;
+    models.resolve_route(role, route).map_err(|_| {
+        RuntimeError::InvalidInput("SDK could not resolve the selected account route".into())
+    })
+}
+
+fn check_available(
+    models: &AgentModelConfig,
+    role: &AgentRoleId,
+    route: &ModelRouteConfig,
+) -> Result<()> {
+    let availability = models.route_availability(route).map_err(|_| {
+        RuntimeError::InvalidInput(format!("Invalid account or model declaration for `{role}`"))
+    })?;
+    let reason = match availability {
+        ModelRouteAvailability::Available => return Ok(()),
+        ModelRouteAvailability::ModelUnavailable { .. } => "the model is absent from the catalog",
+        ModelRouteAvailability::ModelDisabled { .. } => "the model is disabled",
+        ModelRouteAvailability::TypeUnsupported { .. } => "the model cannot run text requests",
+        ModelRouteAvailability::EffortUnavailable { .. } => "the reasoning effort is unavailable",
+        ModelRouteAvailability::ConnectionUnavailable { .. } => {
+            "the connection mode is unavailable"
+        }
+    };
+    Err(RuntimeError::InvalidInput(format!(
+        "Role `{role}` cannot run: {reason}"
+    )))
+}
+
+pub fn resolved_model_preference(route: &ResolvedModelRoute) -> ResolvedAgentModelPreference {
+    ResolvedAgentModelPreference {
+        provider_id: route.account_id.to_string(),
+        provider_name: route.endpoint.name.clone(),
+        transport: transport_profile(&route.model),
+        model: route.model.base.slug.clone(),
+        model_name: if route.model.base.display_name.is_empty() {
+            route.model.base.slug.clone()
+        } else {
+            route.model.base.display_name.clone()
+        },
+        reasoning_effort: route
+            .effort
+            .as_ref()
+            .map(|effort| effort.as_str().to_owned()),
+        context_tokens: route.context.context_window,
+        max_context_tokens: route.model.base.max_context_window,
+        output_tokens: route.model.extra.max_output_tokens,
+    }
+}
+
+pub(super) fn role_id(role: AgentRole) -> AgentRoleId {
+    AgentRoleId::new(role.to_string()).expect("Mai 角色 ID 有效")
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::config::MaiConfig;
+
+    #[test]
+    fn replacing_role_routes_is_atomic_and_retains_auxiliary_routes() {
+        let mut models = MaiConfig::default().models;
+        let account = models.accounts.values().next().unwrap().clone();
+        let second = AccountId::new("second").unwrap();
+        models.accounts.insert(second.clone(), account);
+        let auxiliary = AgentRoleId::new("auxiliary").unwrap();
+        let original_planner = models.routes[&role_id(AgentRole::Planner)].clone();
+        models
+            .routes
+            .insert(auxiliary.clone(), original_planner.clone());
+        let initial = models.routes.clone();
+
+        let mut request = agent_config_from_models(&models);
+        request.planner.as_mut().unwrap().provider = second.to_string();
+        let valid_request = request.clone();
+        request.reviewer.as_mut().unwrap().model.clear();
+        assert!(replace_role_routes(&mut models, &request).is_err());
+        assert_eq!(models.routes, initial);
+
+        replace_role_routes(&mut models, &valid_request).unwrap();
+        assert_eq!(models.routes[&auxiliary], original_planner);
+        assert_eq!(
+            models.routes[&role_id(AgentRole::Planner)].account_id,
+            second
+        );
+    }
+}

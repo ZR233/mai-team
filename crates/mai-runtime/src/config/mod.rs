@@ -1,26 +1,27 @@
-//! mai 产品配置；通过组合 PL 值对象形成独立 serde 文档。
+//! Mai 产品配置及 SDK 账号边界。
 
-mod conversion;
+mod accounts;
+mod migration;
+mod projection;
+mod routes;
+mod settings;
 
 use std::collections::BTreeMap;
 
-use pl_model::config::{
-    AgentModelConfig, AgentRoleId, ModelRouteConfig, ProviderId, ReasoningEffort,
-    builtin_provider_catalog,
+use crate::runtime_tool_settings::WebSearchConfig;
+use any_agent::model::{
+    AccountConfig, AccountId, AgentModelConfig, ModelRouteAvailability, ModelRouteConfig,
 };
-use pl_protocol::search::WebSearchConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, RuntimeError};
 
-pub use conversion::model_config_from_api;
-pub(crate) use conversion::{
-    agent_config_from_models, preserve_provider_secrets, providers_request_from_models,
-    providers_response_from_models, resolve_provider_model,
-};
-pub const MAI_CONFIG_SCHEMA_VERSION: u32 = 10;
+pub use migration::{migrate_config_document, validate_config_document};
+pub use projection::{provider_catalog_snapshot, public_endpoint, transport_profile};
+pub use routes::{resolve_role, resolve_selection, resolved_model_preference, route_config};
 
-const REQUIRED_ROLES: [&str; 4] = ["planner", "explorer", "executor", "reviewer"];
+pub const MAI_CONFIG_SCHEMA_VERSION: u32 = 11;
+
 pub(crate) const BUILTIN_MCP_SERVER_IDS: [&str; 4] = [
     "zhipu_search",
     "zhipu_reader",
@@ -49,6 +50,8 @@ pub struct MaiConfig {
     pub review: MaiReviewConfig,
     #[serde(default)]
     pub retention: MaiRetentionConfig,
+    #[serde(flatten)]
+    pub extra_sections: toml::Table,
 }
 
 /// 容器与 turn 资源参数。
@@ -119,7 +122,7 @@ pub struct MaiRetentionConfig {
 }
 
 impl MaiConfig {
-    /// 校验 schema、PL 模型引用和 mai 必需角色。
+    /// 校验配置声明和 Mai 必需角色，无需解析环境变量或连接账号。
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != MAI_CONFIG_SCHEMA_VERSION {
             return Err(RuntimeError::InvalidInput(format!(
@@ -127,17 +130,22 @@ impl MaiConfig {
                 self.schema_version
             )));
         }
-        self.models.validate().map_err(RuntimeError::Model)?;
+        for role in routes::REQUIRED_ROLES {
+            if !self.models.routes.contains_key(&routes::role_id(role)) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "Missing `{role}` model route"
+                )));
+            }
+        }
+        self.models.validate_declarations().map_err(|_| {
+            RuntimeError::InvalidInput("Invalid SDK account or model route declaration".into())
+        })?;
         for server_id in self.mcp.builtin_servers.keys() {
             if !BUILTIN_MCP_SERVER_IDS.contains(&server_id.as_str()) {
                 return Err(RuntimeError::InvalidInput(format!(
                     "unknown built-in MCP server: {server_id}"
                 )));
             }
-        }
-        for role in REQUIRED_ROLES {
-            let role = AgentRoleId::new(role).map_err(RuntimeError::Model)?;
-            self.models.resolve(&role).map_err(RuntimeError::Model)?;
         }
         if self.containers.turn_cancel_grace_ms == 0 {
             return Err(RuntimeError::InvalidInput(
@@ -174,17 +182,15 @@ impl MaiConfig {
 
 pub(crate) async fn load_or_initialize(store: &mai_store::MaiStore) -> Result<MaiConfig> {
     let documents = store.config_documents();
-    match documents.load::<MaiConfig>().await? {
-        Some(config) => {
-            config.validate()?;
-            Ok(config)
-        }
-        None => {
+    match tokio::fs::read_to_string(documents.path()).await {
+        Ok(source) => migration::load_current(migration::parse(&source)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = MaiConfig::default();
             config.validate()?;
             documents.save(&config).await?;
             Ok(config)
         }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -199,7 +205,7 @@ pub async fn seed_default_provider_from_env(
     store: &mai_store::MaiStore,
     api_key: Option<String>,
     base_url: String,
-    model: String,
+    model: Option<String>,
 ) -> Result<()> {
     let documents = store.config_documents();
     if tokio::fs::try_exists(documents.path()).await? {
@@ -208,96 +214,58 @@ pub async fn seed_default_provider_from_env(
     let Some(api_key) = api_key.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
-    let registry = builtin_provider_catalog().map_err(RuntimeError::Model)?;
-    let preset = registry
-        .presets
-        .into_iter()
-        .find(|preset| preset.id.as_str() == "openai")
-        .ok_or_else(|| RuntimeError::InvalidInput("PL openai preset is missing".to_string()))?;
-    let mut provider = preset.provider;
-    provider.base_url = base_url;
-    provider.bearer_token = Some(api_key);
-    provider.bearer_token_env = None;
-    let selected = provider
-        .effective_models()
-        .map_err(RuntimeError::Model)?
-        .into_iter()
-        .find(|candidate| candidate.slug == model)
-        .ok_or_else(|| {
-            RuntimeError::InvalidInput(format!(
-                "model `{model}` is not present in the PL openai preset"
-            ))
-        })?;
-    let provider_id = ProviderId::new("openai").map_err(RuntimeError::Model)?;
-    let route = ModelRouteConfig {
-        provider: provider_id.clone(),
-        model,
-        effort: selected.default_effort().map(ReasoningEffort::new),
-    };
-    let models = AgentModelConfig {
-        providers: BTreeMap::from([(provider_id, provider)]),
-        routes: REQUIRED_ROLES
-            .into_iter()
-            .map(|role| {
-                (
-                    AgentRoleId::new(role).expect("static role id is valid"),
-                    route.clone(),
-                )
-            })
-            .collect(),
-    };
+    let template = accounts::account_template("openai")?;
+    let mut account = template.account;
+    account.base_url = base_url;
+    account.bearer_token = Some(api_key);
+    account.bearer_token_env = None;
     let config = MaiConfig {
-        models,
+        models: initial_model_config(
+            "openai",
+            account,
+            model.unwrap_or(template.suggested_model_id),
+        )?,
         ..MaiConfig::default()
     };
     save(store, &config).await
 }
 
-/// 返回 PL canonical provider/model catalog，供 HTTP 与其它 mai 产品边界直接透传。
-pub fn provider_catalog_snapshot() -> Result<pl_protocol::ProviderCatalogSnapshot> {
-    builtin_provider_catalog()
-        .map_err(RuntimeError::Model)?
-        .snapshot()
-        .map_err(RuntimeError::Model)
+fn initial_model_config(
+    id: &str,
+    account: AccountConfig,
+    model_id: String,
+) -> Result<AgentModelConfig> {
+    let account_id = AccountId::new(id).expect("Mai 内置账号 ID 有效");
+    let route = ModelRouteConfig {
+        account_id: account_id.clone(),
+        model_id,
+        effort: None,
+    };
+    let models = AgentModelConfig {
+        accounts: BTreeMap::from([(account_id, account)]),
+        routes: routes::REQUIRED_ROLES
+            .into_iter()
+            .map(|role| (routes::role_id(role), route.clone()))
+            .collect(),
+    };
+    if !matches!(
+        models.route_availability(&route),
+        Ok(ModelRouteAvailability::Available)
+    ) {
+        return Err(RuntimeError::InvalidInput(
+            "Initial SDK model is unavailable for this account".into(),
+        ));
+    }
+    Ok(models)
 }
 
 impl Default for MaiConfig {
     fn default() -> Self {
-        let provider_id = ProviderId::new("deepseek").expect("static provider id is valid");
-        let preset = builtin_provider_catalog()
-            .expect("PL provider catalog resolves")
-            .presets
-            .into_iter()
-            .find(|preset| preset.id.as_str() == "deepseek")
-            .expect("PL deepseek preset exists");
-        let provider = preset.provider;
-        let model = provider
-            .effective_models()
-            .expect("PL deepseek catalog resolves")
-            .into_iter()
-            .find(|model| model.slug == preset.suggested_model)
-            .expect("PL deepseek suggested model exists");
-        let effort = model.default_effort().map(ReasoningEffort::new);
-        let route = ModelRouteConfig {
-            provider: provider_id.clone(),
-            model: model.slug,
-            effort,
-        };
-        let routes = REQUIRED_ROLES
-            .into_iter()
-            .map(|role| {
-                (
-                    AgentRoleId::new(role).expect("static role id is valid"),
-                    route.clone(),
-                )
-            })
-            .collect();
+        let template = accounts::account_template("deepseek").expect("SDK 包含 DeepSeek 模板");
         Self {
             schema_version: MAI_CONFIG_SCHEMA_VERSION,
-            models: AgentModelConfig {
-                providers: BTreeMap::from([(provider_id, provider)]),
-                routes,
-            },
+            models: initial_model_config("deepseek", template.account, template.suggested_model_id)
+                .expect("SDK 包含可用的 DeepSeek 默认模型"),
             web_search: WebSearchConfig::default(),
             containers: MaiContainerConfig::default(),
             instructions: MaiInstructionsConfig::default(),
@@ -306,6 +274,7 @@ impl Default for MaiConfig {
             github: MaiGithubConfig::default(),
             review: MaiReviewConfig::default(),
             retention: MaiRetentionConfig::default(),
+            extra_sections: toml::Table::new(),
         }
     }
 }
@@ -424,7 +393,7 @@ mod tests {
         config
             .models
             .routes
-            .remove(&AgentRoleId::new("reviewer").unwrap());
+            .remove(&routes::role_id(mai_protocol::AgentRole::Reviewer));
 
         assert!(
             config

@@ -2,8 +2,8 @@
 //!
 //! 本模块把 PL core 的 canonical 事实投影成 `mai_protocol` 重导出的 `pl_protocol` 产品 DTO。
 //! 输入都是调用方通过 pl-core typed API 取得的事实：当前状态是
-//! [`pl_core::thread::ThreadSnapshot`]，已提交的 history 批次是
-//! [`pl_core::thread::ThreadEffectBatch`]；输出是 [`mai_protocol::ThreadSnapshot`]、
+//! [`any_agent::thread::ThreadSnapshot`]，已提交的 history 批次是
+//! [`any_agent::thread::ThreadEffectBatch`]；输出是 [`mai_protocol::ThreadSnapshot`]、
 //! [`mai_protocol::Turn`]、[`mai_protocol::ThreadTurnPage`] 等产品 DTO。
 //!
 //! 设计边界：
@@ -17,16 +17,22 @@
 //! 消费入口见 [`project_snapshot`]（权威首帧）、[`project_turn`]（Turn 帧）、
 //! [`project_turn_history_from_effects`]（按 effect 归并的 Turn history 页）与 [`status`]。
 
+mod artifacts;
 mod effect_items;
 mod history;
 mod snapshot;
+mod sse;
 mod turns;
 
+pub(crate) use artifacts::artifact_receipt;
 pub(crate) use history::{
-    project_active_turn_items_from_effects, project_turn_history_from_effects,
-    turn_terminal_sequence,
+    project_active_turn_items_from_effects, project_completed_turn,
+    project_turn_history_from_effects, turn_terminal_sequence,
 };
-pub(crate) use snapshot::{ThreadProjectionMetadata, project_snapshot, status};
+pub(crate) use snapshot::{
+    ThreadProjectionMetadata, project_snapshot, project_usage_snapshot, status,
+};
+pub(crate) use sse::{ThreadUpdateValidator, invalid_thread_update, project_notifications};
 pub(crate) use turns::project_turn;
 
 /// 投影无法由 core typed 事实确定地完成时的显式错误。

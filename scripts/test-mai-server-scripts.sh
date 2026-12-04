@@ -94,6 +94,7 @@ for output in "$install_output" "$update_output"; do
 done
 
 assert_contains "$update_output" "DRY RUN: systemctl restart mai-server"
+assert_contains "$update_output" "DRY RUN: install mai-migrate-any-agent to /opt/mai-server/mai-migrate-any-agent"
 assert_contains "$update_output" "DRY RUN: systemctl stop mai-server"
 assert_contains "$update_output" "DRY RUN: use Python 3 sqlite3 backup API for /var/lib/mai-server/mai-team.sqlite3"
 assert_contains "$update_output" "DRY RUN: stop server after schema/startup cleanup and VACUUM /var/lib/mai-server/mai-team.sqlite3 with Python 3"

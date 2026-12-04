@@ -2,18 +2,19 @@ pub(crate) mod definitions;
 mod names;
 
 #[cfg(test)]
-use pl_protocol::ToolSpec;
+use any_agent::ToolDefinition;
 
 pub use names::*;
 
 #[cfg(test)]
-pub(crate) fn build_tool_specs() -> Vec<ToolSpec> {
-    definitions::builtin_tool_specs()
+pub(crate) fn build_tool_specs() -> Vec<ToolDefinition> {
+    crate::turn::product_tools::definitions()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
 
     #[test]
@@ -41,14 +42,8 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_GITHUB_API_REQUEST)
             .expect("github_api_request");
-        let ToolSpec::Function {
-            description,
-            input_schema,
-            ..
-        } = request
-        else {
-            panic!("github_api_request must be a function tool");
-        };
+        let description = request.description();
+        let input_schema = json_schema(request);
         assert_eq!(
             input_schema.get("required"),
             Some(&json!(["method", "path"]))
@@ -64,6 +59,12 @@ mod tests {
         assert!(description.contains("single POST"));
         assert!(description.contains("event"));
         assert!(description.contains("pending review"));
+        assert!(
+            input_schema
+                .pointer("/properties/body/properties/comments/items/properties/line")
+                .is_some()
+        );
+        assert!(!properties.contains_key("comments"));
         for forbidden in ["token", "env", "cwd", "repo_path", "worktree_path"] {
             assert!(
                 !properties.contains_key(forbidden),
@@ -79,14 +80,8 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_READ_TOOL_ARTIFACT)
             .expect("read_tool_artifact");
-        let ToolSpec::Function {
-            description,
-            input_schema,
-            ..
-        } = artifact
-        else {
-            panic!("read_tool_artifact must be a function tool");
-        };
+        let description = artifact.description();
+        let input_schema = json_schema(artifact);
         let properties = input_schema
             .get("properties")
             .and_then(Value::as_object)
@@ -94,7 +89,7 @@ mod tests {
 
         assert_eq!(
             input_schema.get("required"),
-            Some(&json!(["callId", "artifactId", "range"]))
+            Some(&json!(["callId", "range"]))
         );
         assert_eq!(
             input_schema.pointer("/$defs/ToolArtifactRange/enum"),
@@ -102,6 +97,7 @@ mod tests {
         );
         assert!(properties.contains_key("offset"));
         assert!(properties.contains_key("limit"));
+        assert!(properties.contains_key("artifactId"));
         for ambiguous in ["startLine", "maxLines", "startByte", "maxBytes"] {
             assert!(!properties.contains_key(ambiguous), "{ambiguous}");
         }
@@ -121,9 +117,7 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == TOOL_QUEUE_PROJECT_REVIEW_PRS)
             .expect("queue_project_review_prs");
-        let ToolSpec::Function { input_schema, .. } = queue else {
-            panic!("queue_project_review_prs must be a function tool");
-        };
+        let input_schema = json_schema(queue);
         let item_properties = input_schema
             .pointer("/$defs/QueueProjectReviewPr/properties")
             .and_then(Value::as_object)
@@ -133,7 +127,16 @@ mod tests {
         assert!(!item_properties.contains_key("head_sha"));
     }
 
-    fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
-        tools.iter().map(ToolSpec::name).collect()
+    fn json_schema(definition: &ToolDefinition) -> Value {
+        let mut input = serde_json::to_value(definition.input()).expect("工具输入可序列化");
+        input
+            .as_object_mut()
+            .expect("需要 JSON Schema 输入")
+            .remove("JsonSchema")
+            .expect("需要 JSON Schema 输入")
+    }
+
+    fn tool_names(tools: &[ToolDefinition]) -> Vec<&str> {
+        tools.iter().map(ToolDefinition::name).collect()
     }
 }

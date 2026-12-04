@@ -1,45 +1,34 @@
-# Provider 与模型目录维护
+# 账号与模型目录维护
 
 ## 单一来源
 
-mai 不维护内置 provider preset 或模型元数据。canonical 数据位于 PL：
-
-- `pl-model`：`ModelInfo`、能力、参数 wire、token 限制、价格和模型目录。
-- `pl-core::ProviderCatalogRegistry`：preset ID、endpoint、凭证描述、协议、连接策略和 catalog 绑定。
-- `pl-protocol::ProviderCatalogSnapshot`：Web 与 Flutter 共用的无 secret、版本化 wire 快照。
-
-`MaiConfig.models` 直接持有 PL `AgentModelConfig`。Preset provider 每次写入都从 PL registry
-重新实例化，mai 只保留实例 ID、名称、endpoint override、凭证与 headers；catalog、transport、
-capabilities、reasoning、token 限制和 tool wire policy 不允许由 mai 覆盖。Custom provider 直接保存
-完整 PL `ProviderConfig`，mai 不解析或补齐其中的模型语义。
+`any_agent::model` 提供账号模板、模型目录、协议能力、推理参数、上下文限制和价格。Mai 的配置通过
+`AgentModelConfig` 保存 `AccountConfig` 和角色路由。模板账号保存实例 ID、名称、endpoint 覆盖、
+凭据及 headers。模型声明与传输规则来自上游目录和用户显式配置。Mai 查询接口将这些事实投影为自有
+的无密钥 DTO。
 
 ## 传输边界
 
-transport 完全由选中模型的 PL `ModelTransportProfile` 决定。即使 preset 实例覆盖 endpoint，mai
-也不得改变协议、连接模式或持久化运行时 fallback。若 Linux、WebSocket、HTTP、rmcp 或进程集成
-存在缺陷，必须在 PL 增加确定性测试并修复。
-
-同一 preset 可创建多个 provider 实例，唯一性只约束 `ProviderId`。每个实例独立保存 secret、
-endpoint 与 routes；运行中的 Agent 保留创建时解析出的不可变 `ResolvedModelRoute`。
+SDK 根据已解析的路由执行协议与连接模式。每个 `AccountId` 独立保存凭据和 endpoint。同一模板可以
+创建多个账号。Agent 使用一次解析的 `ResolvedModelRoute`。换模时由 SDK 原子安装新路由，执行使用
+该轮已冻结的选择。
 
 ## 产品消费
 
 - `GET /provider-catalog` 返回 canonical snapshot，并以确定性 `revision` 作为 ETag。
-- `GET /providers` 返回脱敏 PL `ProviderConfig`、effective `ModelInfo` 和 secret 存在标记。
-- Web 新建表单、模型选择和 reasoning 候选完全读取上述接口，不保留本地 preset/model fallback。
-- `PUT /providers` 只接受两种来源：`preset` 提交实例覆盖，`custom` 提交完整 PL
-  `ProviderConfig`。Provider 更新不改写角色 routes。
-- 凭证省略表示保留、非空值表示设置、空字符串表示清除。
-- `PUT /providers` 的 `http_headers` 是 write-only 可选字段：省略时，仅在 provider ID、preset、
-  endpoint 均未改变的情况下保留现有 headers；显式对象替换 headers，显式空对象
-  清空 headers。`GET /providers` 不返回 header 值，避免把可能敏感的供应商配置暴露给 Web。
+- 账号查询返回脱敏配置、可选模型和凭据状态。Web 新建表单、模型选择及推理强度从这些接口读取。
+- 账号编辑支持模板实例与自定义账号。角色路由按独立产品操作更新。
+- 凭据更新分别表达保留、设置和清除。账号身份、模板、endpoint、协议及认证方式共同限定可保留的
+  凭据作用域。Token、环境变量值以及账号或模型 headers 仅用于写入和发起授权调用。
+- 旧配置只在离线升级中解析，见[配置迁移与 runner 验收](any-agent-upgrade.md)。
 
 目录加载失败时 UI 显示错误与重试，不能退回陈旧常量。未知 preset、model、mode 或 icon 必须由
 通用组件展示。
 
 ## Web Search 能力规划
 
-Web Search 默认配置为 `Cached`。`pl-core::plan_web_search` 按如下顺序确定路径：
+Web Search 默认配置为 `Cached`。按所选账号、模型与工具暴露能力选择 SDK hosted tool 或
+`pl-tool-search` 的独立工具：
 
 1. 校验配置是否启用。
 2. 根据当前已解析 provider、协议和模型能力形成 hosted candidate。
@@ -72,9 +61,8 @@ HTTP transport，不增加专用 provider enum/runtime。
 4. 重新编译部署 mai；确认 `/provider-catalog` ETag 变化且 `/providers` 自动获得新模型。
 5. 对受影响 transport 执行真实 smoke turn，并检查日志不泄漏凭证、不发生静默 fallback。
 
-Responses-compatible 网关需要额外 header 时，把它保存在 provider 实例的 `http_headers`，由同一
-`ProviderInfo` 路径同时注入 HTTP 和 WebSocket。不得按 endpoint 或供应商 ID 在 transport 中增加
-条件分支。
+Responses-compatible 网关的额外 header 保存在账号实例的 `http_headers` 中，HTTP 和 WebSocket
+使用同一账号路由配置。
 
 模型输出 token 字段使用类型化策略 `omit | max_output_tokens | max_completion_tokens | max_tokens`。
 产品投影必须同时携带 provider wire protocol：Responses 的 `omit` 不得回退成 Chat Completions 的

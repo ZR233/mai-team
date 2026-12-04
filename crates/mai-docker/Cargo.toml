@@ -5,18 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-pl-tool.workspace = true
+pl-tool-command.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+pl-agent-tool.workspace = true
 pretty_assertions.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

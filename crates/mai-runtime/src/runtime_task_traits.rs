@@ -104,13 +104,13 @@ impl tasks::TaskLifecycleOps for Arc<AgentRuntime> {
 }
 
 impl tasks::TaskWorkflowOps for Arc<AgentRuntime> {
-    async fn spawn_task_role_agent(
+    async fn create_task_phase_agent(
         &self,
         parent_agent_id: AgentId,
         role: AgentRole,
         name: Option<String>,
     ) -> Result<AgentSummary> {
-        AgentRuntime::spawn_task_role_agent(self, parent_agent_id, role, name).await
+        AgentRuntime::create_task_phase_agent(self, parent_agent_id, role, name).await
     }
 
     async fn start_agent_turn(&self, agent_id: AgentId, message: String) -> Result<TurnId> {
@@ -163,10 +163,7 @@ impl tasks::TaskArtifactOps for AgentRuntime {
 
 impl tasks::TaskCreateOps for Arc<AgentRuntime> {
     async fn planner_model(&self) -> Result<AgentModelPreference> {
-        Ok(self
-            .resolve_role_agent_model(AgentRole::Planner)
-            .await?
-            .preference)
+        Ok(self.resolve_role_agent_model(AgentRole::Planner).await?)
     }
 
     async fn create_task_planner_agent(
@@ -234,7 +231,7 @@ impl tasks::TaskCreateOps for Arc<AgentRuntime> {
 impl tasks::EnvironmentOps for Arc<AgentRuntime> {
     async fn environment_model(&self) -> Result<Option<AgentModelPreference>> {
         match self.resolve_role_agent_model(AgentRole::Planner).await {
-            Ok(model) => Ok(Some(model.preference)),
+            Ok(model) => Ok(Some(model)),
             Err(RuntimeError::Store(mai_store::StoreError::InvalidConfig(_))) => Ok(None),
             Err(err) => Err(err),
         }

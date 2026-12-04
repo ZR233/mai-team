@@ -1,23 +1,31 @@
-//! mai 的会话存储句柄目录；Thread effect 的编解码和查询由 pl-core 负责。
+//! 产品会话的只读窗口与计费关联。
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
-pub(crate) use mai_sessions::SessionLease;
-use mai_sessions::SessionStores;
-
+use any_agent::model::{InferenceAttemptOutcome, InferenceBillingRecord};
 use mai_protocol::{
-    AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus, TurnId,
+    AgentId, InferenceTiming, ReviewInferenceBilling, ReviewInferenceBillingPage,
+    ReviewInferenceStatus, TurnId,
 };
-use pl_core::persistence::{SessionStoreError, ThreadEffectPage, ThreadEffectQuery};
-use pl_core::thread::AttemptOutcome;
+use mai_sessions::{BillingBefore, HistoryEffect, HistoryQuery, SessionStoreError, SessionStores};
+pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
 
-/// 将产品 Agent 身份映射到由实际使用者持有的会话租约。
-///
-/// 驻留 Thread 与并发历史查询复用同一 writer；最后一个使用者退出后排空 writer、释放内存和
-/// 数据库锁。目录本身不永久保留已完成会话，磁盘历史仍按既有保留策略管理。
+use crate::{Result as RuntimeResult, agent_registry::ResidentAgent};
+
 #[derive(Debug)]
 pub(crate) struct SessionHistory {
     stores: SessionStores,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EffectWindow {
+    pub(crate) before_sequence: Option<u64>,
+    pub(crate) limit: usize,
+}
+
+pub(crate) struct EffectPage {
+    pub(crate) effects: Vec<HistoryEffect>,
+    pub(crate) next_before_sequence: Option<u64>,
 }
 
 impl SessionHistory {
@@ -27,110 +35,196 @@ impl SessionHistory {
         }
     }
 
-    /// 打开或复用某个 Agent 的 pl-core 会话存储。AgentId 是 UUID，不进入用户可控路径。
-    pub(crate) async fn open(&self, agent_id: AgentId) -> Result<SessionLease, SessionStoreError> {
-        self.stores.open(agent_id).await
+    pub(crate) async fn open(&self, id: AgentId) -> Result<SessionLease, SessionStoreError> {
+        self.stores.open(id).await
     }
 
-    /// 按序号倒序读取已持久化的 Thread effects。
-    pub(crate) async fn effects(
-        &self,
-        agent_id: AgentId,
-        query: ThreadEffectQuery,
-    ) -> Result<ThreadEffectPage, SessionStoreError> {
-        self.stores.effects(agent_id, query).await
+    pub(crate) async fn read(&self, id: AgentId) -> Result<SessionReadLease, SessionStoreError> {
+        self.stores.read(id).await
     }
 
-    /// 查询一个 review Turn 的模型计费事实；分页和完整性校验仍由 PL effect 查询负责。
+    /// 分页消费原始 SDK 结算记录。Review 输入和其 SDK 轮次的关联由产品拥有。
     pub(crate) async fn billing(
         &self,
-        agent_id: AgentId,
-        turn_id: &TurnId,
+        id: AgentId,
+        input: &TurnId,
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<ReviewInferenceBillingPage, SessionStoreError> {
-        let page = self
-            .effects(
-                agent_id,
-                ThreadEffectQuery {
-                    before_sequence,
-                    limit,
-                },
-            )
+        let limit = limit.clamp(1, 1000);
+        let entries = self
+            .stores
+            .billing_before(BillingBefore {
+                agent_id: id,
+                input_id: input.clone(),
+                before: before_sequence,
+                limit: limit + 1,
+            })
             .await?;
+        let next_before_sequence = (entries.len() > limit).then(|| entries[limit - 1].cursor);
         let mut records = Vec::new();
-        for effect in page.effects {
-            let Some(attempt) = effect.attempt else {
-                continue;
-            };
-            if !attempt_belongs_to_input(&attempt.turn_id, turn_id) {
-                continue;
-            }
-            let status = match &attempt.outcome {
-                AttemptOutcome::Committed(_) => ReviewInferenceStatus::Committed,
-                AttemptOutcome::Rejected { .. } => ReviewInferenceStatus::Rejected,
-                AttemptOutcome::Cancelled { .. } => ReviewInferenceStatus::Cancelled,
-                AttemptOutcome::Failed(_) => ReviewInferenceStatus::Failed,
-                AttemptOutcome::Running | AttemptOutcome::Interrupted => continue,
-            };
-            let Some(billing) =
-                pl_model::runtime::model_attempt_billing(&attempt, effect.committed_at)
-                    .map_err(|error| SessionStoreError::Invalid(error.to_string()))?
-            else {
-                continue;
+        for entry in entries.into_iter().take(limit) {
+            let turn_id = entry
+                .turn_id
+                .ok_or_else(|| SessionStoreError::Invalid("已关联输入的结算缺少原轮次".into()))?;
+            let source = entry.record;
+            let attempt_id = source
+                .attempt
+                .as_ref()
+                .map(|attempt| attempt.core_attempt_id.clone())
+                .unwrap_or_default();
+            let billing = project_billing(&source)?;
+            let status = match source.attempt.as_ref().map(|attempt| attempt.outcome) {
+                Some(InferenceAttemptOutcome::Failed) => ReviewInferenceStatus::Failed,
+                Some(InferenceAttemptOutcome::Cancelled) => ReviewInferenceStatus::Cancelled,
+                Some(InferenceAttemptOutcome::Succeeded) | None => ReviewInferenceStatus::Committed,
             };
             records.push(ReviewInferenceBilling {
-                effect_sequence: effect.sequence,
-                committed_at: effect.committed_at,
-                turn_id: attempt.turn_id,
-                attempt_id: attempt.attempt_id,
+                effect_sequence: entry.cursor,
+                committed_at: source.recorded_at,
+                turn_id,
+                attempt_id,
                 status,
                 billing,
             });
         }
         Ok(ReviewInferenceBillingPage {
             records,
-            next_before_sequence: page.next_before_sequence,
+            next_before_sequence,
         })
     }
 
-    /// 产品 Agent 已删除且保留期到期后，通过 PL 的维护接口删除该会话。
-    pub(crate) async fn delete(&self, agent_id: AgentId) -> Result<bool, SessionStoreError> {
-        self.stores.delete(agent_id).await
+    pub(crate) async fn delete(&self, id: AgentId) -> Result<bool, SessionStoreError> {
+        self.stores.delete(id).await
     }
 
-    /// Thread 关闭后等待该会话的空闲 writer 释放；仍有真实读取者时由最后一个租约负责。
-    pub(crate) async fn close_idle(&self, agent_id: AgentId) -> Result<(), SessionStoreError> {
-        self.stores.close_idle(agent_id).await
+    pub(crate) async fn close_idle(&self, id: AgentId) -> Result<(), SessionStoreError> {
+        self.stores.close(id).await
     }
 
-    /// 停止所有已打开的持久化 writer；失败的句柄仍留在目录中以供重试。
-    pub(crate) async fn shutdown(&self) -> Vec<(AgentId, std::sync::Arc<SessionStoreError>)> {
+    pub(crate) async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
         self.stores.shutdown().await
     }
 }
 
-fn attempt_belongs_to_input(attempt_turn_id: &str, input_id: &TurnId) -> bool {
-    attempt_turn_id.starts_with(&format!("input:{input_id}:"))
+fn project_billing(
+    source: &InferenceBillingRecord,
+) -> Result<mai_protocol::InferenceBillingRecord, SessionStoreError> {
+    // 持久层保留 SDK 的完整记录，Review API 使用产品字段。
+    let mut wire = serde_json::to_value(source)?;
+    let fields = wire
+        .as_object_mut()
+        .ok_or_else(|| SessionStoreError::Invalid("SDK 结算不是 JSON 对象".into()))?;
+    fields.insert(
+        "providerInstanceId".into(),
+        source.account_id.as_str().into(),
+    );
+    fields.insert(
+        "provider".into(),
+        source
+            .account_display_name
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+    );
+    fields.insert(
+        "model".into(),
+        source.model_id.as_deref().unwrap_or_default().into(),
+    );
+    if let Some(effort) = fields.remove("effort") {
+        fields.insert("reasoningEffort".into(), effort);
+    }
+    if let Some(timing) = source.timing {
+        fields.insert(
+            "timing".into(),
+            serde_json::to_value(InferenceTiming {
+                ttft_millis: timing.ttft_millis,
+                decode_millis: timing.decode_millis,
+                total_millis: timing.response_millis,
+            })?,
+        );
+    }
+    Ok(serde_json::from_value(wire)?)
+}
+
+/// 从同一读租约查询指定游标之前的提交，保持原生事件的运行代和原始序号。
+pub(crate) async fn effects_before(
+    reader: &SessionReadLease,
+    window: EffectWindow,
+) -> Result<EffectPage, SessionStoreError> {
+    let watermark = reader.durable_through().await?;
+    let end = window
+        .before_sequence
+        .map_or(watermark, |before| watermark.min(before.saturating_sub(1)));
+    let limit = window.limit.clamp(1, 1000);
+    let start = end.saturating_sub(limit as u64);
+    let mut effects = reader
+        .history_effects(HistoryQuery {
+            after: start,
+            through: Some(end),
+            limit,
+        })
+        .await?
+        .events;
+    effects.reverse();
+    let next_before_sequence = effects
+        .last()
+        .map(|effect| effect.cursor)
+        .filter(|cursor| *cursor > 1);
+    Ok(EffectPage {
+        effects,
+        next_before_sequence,
+    })
+}
+
+/// 排空同一个已取得的运行代。会话读 API 可以在冷态直接读取。
+pub(crate) async fn flush_resident_history(resident: &ResidentAgent) -> RuntimeResult<()> {
+    if let Some(storage) = &resident.storage {
+        match storage.flush_history().await {
+            Err(SessionStoreError::Inactive)
+                if resident.handle.snapshot().lifecycle
+                    == any_agent::thread::ThreadLifecycle::Closed => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::attempt_belongs_to_input;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    use super::*;
 
     #[test]
-    fn matches_only_the_canonical_input_turn_prefix() {
-        assert!(attempt_belongs_to_input(
-            "input:review-input:2",
-            &"review-input".to_owned(),
-        ));
-        assert!(!attempt_belongs_to_input(
-            "input:review-input-other:2",
-            &"review-input".to_owned(),
-        ));
-        assert!(!attempt_belongs_to_input(
-            "message:7",
-            &"review-input".to_owned(),
-        ));
+    fn billing_projects_sdk_timing_and_preserves_unknown_usage() {
+        let source = serde_json::from_value(json!({
+            "inferenceId": "original",
+            "accountId": "account",
+            "accountDisplayName": "Account",
+            "modelId": "model",
+            "timing": {"firstOutputSource": "unobserved", "responseMillis": 345},
+            "accounting": {"usage": {"outputTokens": 17}, "pricing": {"kind": "noCharge"}},
+            "recordedAt": 42
+        }))
+        .unwrap();
+        let result = project_billing(&source).unwrap();
+
+        assert_eq!(
+            (result.inference_id, result.timing, result.accounting.usage),
+            (
+                "original".to_owned(),
+                Some(InferenceTiming {
+                    ttft_millis: None,
+                    decode_millis: None,
+                    total_millis: 345
+                }),
+                mai_protocol::InferenceUsageReport {
+                    output_tokens: Some(17),
+                    ..Default::default()
+                },
+            ),
+        );
     }
 }

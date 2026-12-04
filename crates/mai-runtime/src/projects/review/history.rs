@@ -1,64 +1,89 @@
-//! 用 PL 的完整耐久 effect 区分已执行 Turn 与只受理、从未启动的输入。
+//! 从短期会话租约读取 Review 输入、完整轮次与累计用量。
 
-use super::runs::{ReviewRunSnapshot, runtime_usage_snapshot};
-use crate::{Result, thread_projection::project_turn_history_from_effects};
-use mai_protocol::{AgentId, ProjectReviewHistoryStatus};
-use pl_core::{
-    persistence::{SqliteSessionStore, ThreadEffectQuery},
-    thread::{
-        ThreadEffectBatch,
-        input::{InputChange, InputDelivery, InputState},
+use any_agent::thread::{
+    TurnState,
+    input::{InputChange, InputState},
+};
+use mai_protocol::ProjectReviewHistoryStatus;
+use mai_sessions::{HistoryEffect, HistoryQuery, SessionReadLease, SessionStoreError};
+
+use super::runs::ReviewRunSnapshot;
+use crate::{
+    Result, RuntimeError,
+    session_history::{EffectWindow, effects_before},
+    thread_projection::{
+        project_completed_turn, project_turn_history_from_effects, project_usage_snapshot,
     },
 };
 
 pub(crate) async fn snapshot(
-    store: &SqliteSessionStore,
-    agent: AgentId,
+    reader: &SessionReadLease,
     input: Option<&str>,
 ) -> Result<ReviewRunSnapshot> {
-    let id = agent.to_string();
+    let thread = reader.agent_id().to_string();
     let mut effects = Vec::new();
     let mut before_sequence = None;
-    loop {
-        let page = store
-            .query_thread_effects(
-                &id,
-                ThreadEffectQuery {
-                    before_sequence,
-                    limit: 200,
-                },
-            )
-            .await?;
-        let reached_input = input.is_some_and(|id| page.effects.iter().any(|effect| effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))));
+    let history = loop {
+        let page = effects_before(
+            reader,
+            EffectWindow {
+                before_sequence,
+                limit: 200,
+            },
+        )
+        .await?;
+        let reached_input = input.is_some_and(|id| page.effects.iter().any(|event| {
+            event.effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))
+        }));
         effects.extend(page.effects);
-        // 输入受理之前不可能执行它；覆盖到受理 effect 已经包含该输入的全部事实。
-        if reached_input {
-            break;
+        let mut found = project_turn_history_from_effects(&thread, &effects)
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
+            .into_iter()
+            .find(|history| input.is_none_or(|id| history.turn.input_id.as_deref() == Some(id)));
+        if (reached_input || page.next_before_sequence.is_none())
+            && let Some(record) = effects.iter().find_map(|event| {
+                event.effect.turn.as_ref().filter(|turn| {
+                    turn.state != TurnState::Running
+                        && input.is_none_or(|id| turn.input_id.as_deref() == Some(id))
+                })
+            })
+            && found
+                .as_ref()
+                .is_none_or(|history| history.turn.id != record.turn_id)
+        {
+            found = project_completed_turn(&thread, &effects, &record.turn_id)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         }
         match page.next_before_sequence {
-            Some(next) => before_sequence = Some(next),
-            None => break,
+            Some(next) if found.is_none() && !reached_input => before_sequence = Some(next),
+            _ => break found,
         }
-    }
-    let history = project_turn_history_from_effects(&id, &effects)
-        .map_err(|error| crate::RuntimeError::InvalidInput(error.to_string()))?
-        .into_iter()
-        .find(|history| input.is_none_or(|id| history.turn.input_id.as_deref() == Some(id)));
+    };
     let history_status = if input.is_some_and(|id| accepted_without_turn(&effects, id)) {
         ProjectReviewHistoryStatus::NotStarted
     } else {
         ProjectReviewHistoryStatus::Available
     };
-    let usage = store
-        .read_thread_checkpoint(&id)
-        .await?
-        .map(|checkpoint| {
-            runtime_usage_snapshot(
-                &checkpoint.state.usage_summary,
-                mai_protocol::now().timestamp(),
+    let usage = match effects.first() {
+        Some(latest) => {
+            // 用首批最新 effect 的游标固定用量来源，后续提交不会改变本次窗口。
+            let page = reader
+                .history(HistoryQuery {
+                    after: latest.cursor - 1,
+                    through: Some(latest.cursor),
+                    limit: 1,
+                })
+                .await?;
+            let event = page.events.first().ok_or_else(|| {
+                SessionStoreError::Invalid("Review 历史窗口缺少已提交的用量快照".into())
+            })?;
+            project_usage_snapshot(
+                &event.export.state.usage_summary,
+                latest.effect.committed_at,
             )
-        })
-        .unwrap_or_default();
+        }
+        None => Default::default(),
+    };
     Ok(ReviewRunSnapshot {
         usage,
         history,
@@ -66,9 +91,10 @@ pub(crate) async fn snapshot(
     })
 }
 
-fn accepted_without_turn(effects: &[ThreadEffectBatch], input: &str) -> bool {
+fn accepted_without_turn(effects: &[HistoryEffect], input: &str) -> bool {
     let mut accepted = false;
-    for effect in effects {
+    for event in effects {
+        let effect = &event.effect;
         if effect
             .turn
             .as_ref()
@@ -79,9 +105,7 @@ fn accepted_without_turn(effects: &[ThreadEffectBatch], input: &str) -> bool {
         for change in effect.inputs.iter() {
             match change {
                 InputChange::Accepted(record) if record.input.id == input => {
-                    if record.delivery != InputDelivery::NextTurn
-                        || matches!(record.state, InputState::Consumed { .. })
-                    {
+                    if matches!(record.state, InputState::Consumed { .. }) {
                         return false;
                     }
                     accepted = true;
@@ -101,91 +125,174 @@ fn accepted_without_turn(effects: &[ThreadEffectBatch], input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pl_core::{
+    use any_agent::{
         context::OpaquePayload,
-        persistence::SqliteSessionOptions,
         thread::{
-            TurnRecord, TurnState,
-            input::{InputRecord, ThreadInput},
+            ThreadEffectBatch, ThreadSnapshot, TurnRecord,
+            current::RuntimeEpoch,
+            input::{InputPurpose, InputRecord, ThreadInput},
         },
     };
+    use mai_sessions::SessionStores;
     use pretty_assertions::assert_eq;
+    use rusqlite::{Connection, params};
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn native_history_distinguishes_queued_input_from_missing_or_started_turn() {
-        let temp = tempfile::tempdir().unwrap();
-        let id = AgentId::new_v4();
-        let store = SqliteSessionStore::open(SqliteSessionOptions {
-            path: temp.path().join("history.sqlite"),
-        })
-        .await
+    async fn review_history_spans_pages_without_reading_older_views() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = SessionStores::new(directory.path().to_owned());
+        let id = mai_protocol::AgentId::new_v4();
+        stores.open(id).await.unwrap().close().await.unwrap();
+        let thread = id.to_string();
+        let epoch = RuntimeEpoch::new().to_string();
+        let archive_path = directory
+            .path()
+            .join("any-agent-v1")
+            .join("agents")
+            .join(&thread)
+            .join("archive-v1.sqlite3");
+        let mut db = Connection::open(archive_path).unwrap();
+        let tx = db.transaction().unwrap();
+        // 起始 effect 在第二页，终态后的提交携带本次窗口的累计用量。
+        let latest = 201_i64;
+        for cursor in 1..=latest {
+            let sequence = u64::try_from(cursor).unwrap();
+            let effect = ThreadEffectBatch {
+                thread_id: thread.clone(),
+                sequence,
+                committed_at: 1_760_000_000 + cursor,
+                turn: match sequence {
+                    1 => Some((TurnState::Running, None)),
+                    200 => Some((TurnState::Cancelled, Some(42))),
+                    _ => None,
+                }
+                .map(|(state, elapsed_ms)| TurnRecord {
+                    state,
+                    elapsed_ms,
+                    input_id: Some("review-input".into()),
+                    turn_id: "review-turn".into(),
+                    model_steps: 0,
+                }),
+                ..Default::default()
+            };
+            let mut view = ThreadSnapshot {
+                commit_sequence: sequence,
+                ..Default::default()
+            };
+            view.usage_summary.totals.prompt_tokens = sequence * 10;
+            tx.execute(
+                "INSERT INTO events (cursor, runtime_epoch, sequence, effect, view)
+                VALUES (?1, ?2, ?1, ?3, ?4)",
+                params![
+                    cursor,
+                    epoch,
+                    serde_json::to_vec(&effect).unwrap(),
+                    serde_json::to_vec(&view).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let reader = stores.read(id).await.unwrap();
+        let query = HistoryQuery {
+            limit: latest as usize,
+            ..HistoryQuery::default()
+        };
+        let mut full = reader.history(query).await.unwrap().events;
+        full.reverse();
+        let head = &full[0].export;
+        let expected_usage =
+            project_usage_snapshot(&head.state.usage_summary, head.effect.committed_at);
+        let canonical_effects = full
+            .into_iter()
+            .map(|event| HistoryEffect {
+                cursor: event.cursor,
+                runtime_epoch: event.runtime_epoch,
+                effect: Arc::clone(&event.export.effect),
+            })
+            .collect::<Vec<_>>();
+        let expected_history = project_completed_turn(&thread, &canonical_effects, "review-turn")
+            .unwrap()
+            .unwrap();
+        db.execute("UPDATE events SET view = x'00' WHERE cursor < ?1", [latest])
+            .unwrap();
+        assert!(matches!(
+            reader.history(query).await,
+            Err(SessionStoreError::Json(_))
+        ));
+        let actual = snapshot(&reader, Some("review-input")).await.unwrap();
+        assert_eq!(
+            (actual.usage, actual.history, actual.history_status),
+            (
+                expected_usage,
+                Some(expected_history),
+                ProjectReviewHistoryStatus::Available,
+            ),
+        );
+
+        db.execute(
+            "UPDATE events SET view = ?1 WHERE cursor = ?2",
+            params![
+                serde_json::to_vec(&ThreadSnapshot::default()).unwrap(),
+                latest
+            ],
+        )
         .unwrap();
-        let input = InputRecord {
-            accepted_sequence: 1,
-            delivery: InputDelivery::NextTurn,
-            input: ThreadInput {
-                id: "queued".into(),
-                payload: OpaquePayload::text("request"),
-                context: vec![],
+        assert!(matches!(
+            snapshot(&reader, Some("review-input")).await,
+            Err(RuntimeError::SessionStore(SessionStoreError::Invalid(_)))
+        ));
+    }
+
+    #[test]
+    fn queued_input_differs_from_missing_and_from_its_started_turn() {
+        let epoch = RuntimeEpoch::new();
+        let event = |mut effect: ThreadEffectBatch, sequence: u64| {
+            effect.sequence = sequence;
+            HistoryEffect {
+                cursor: sequence,
+                runtime_epoch: epoch,
+                effect: Arc::new(effect),
+            }
+        };
+        let mut history = vec![event(
+            ThreadEffectBatch {
+                inputs: vec![InputChange::Accepted(InputRecord {
+                    accepted_sequence: 1,
+                    ordinal: 1,
+                    revision: 1,
+                    state: InputState::Pending,
+                    input: ThreadInput {
+                        id: "queued".into(),
+                        purpose: InputPurpose::Queued,
+                        payload: OpaquePayload::text("Review"),
+                        context: vec![],
+                    },
+                })]
+                .into(),
+                ..Default::default()
             },
-            ordinal: 1,
-            revision: 1,
-            state: InputState::Pending,
-        };
-        let effect = ThreadEffectBatch {
-            thread_id: id.to_string(),
-            sequence: 1,
-            inputs: Arc::from([InputChange::Accepted(input)]),
-            ..Default::default()
-        };
-        store
-            .register_resource(
-                &id.to_string(),
-                "thread-commit.00000000000000000001",
-                effect.encode().unwrap(),
-            )
-            .unwrap();
-        store.flush().await.unwrap();
-        assert_eq!(
-            snapshot(&store, id, Some("queued"))
-                .await
-                .unwrap()
-                .history_status,
-            ProjectReviewHistoryStatus::NotStarted
+            1,
+        )];
+        assert!(accepted_without_turn(&history, "queued"));
+        assert!(!accepted_without_turn(&history, "missing"));
+        history.insert(
+            0,
+            event(
+                ThreadEffectBatch {
+                    turn: Some(TurnRecord {
+                        turn_id: "opaque-turn".into(),
+                        input_id: Some("queued".into()),
+                        state: TurnState::Running,
+                        elapsed_ms: None,
+                        model_steps: 0,
+                    }),
+                    ..Default::default()
+                },
+                2,
+            ),
         );
-        assert_eq!(
-            snapshot(&store, id, Some("missing"))
-                .await
-                .unwrap()
-                .history_status,
-            ProjectReviewHistoryStatus::Available
-        );
-        let effect = ThreadEffectBatch {
-            thread_id: id.to_string(),
-            sequence: 2,
-            turn: Some(TurnRecord {
-                turn_id: "input:queued:1".into(),
-                input_id: Some("queued".into()),
-                state: TurnState::Running,
-                model_steps: 0,
-                elapsed_ms: None,
-            }),
-            ..Default::default()
-        };
-        store
-            .register_resource(
-                &id.to_string(),
-                "thread-commit.00000000000000000002",
-                effect.encode().unwrap(),
-            )
-            .unwrap();
-        store.flush().await.unwrap();
-        let started = snapshot(&store, id, Some("queued")).await.unwrap();
-        assert_eq!(
-            (started.history_status, started.history),
-            (ProjectReviewHistoryStatus::Available, None)
-        );
-        store.shutdown().await.unwrap();
+        assert!(!accepted_without_turn(&history, "queued"));
     }
 }

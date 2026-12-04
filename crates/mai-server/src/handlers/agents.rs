@@ -53,7 +53,7 @@ pub(crate) struct DownloadQuery {
 pub(crate) async fn list_agents(
     State(state): State<Arc<AppState>>,
 ) -> std::result::Result<Json<Vec<mai_protocol::AgentSummary>>, ApiError> {
-    Ok(Json(state.runtime.list_agents().await))
+    Ok(Json(state.runtime.list_registered_agents().await))
 }
 
 pub(crate) async fn create_agent(

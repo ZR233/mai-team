@@ -1,3 +1,4 @@
+mod agent_registry;
 use crate::agents::profiles::AgentProfilesManager;
 use crate::skills::SkillCatalogService;
 use chrono::{DateTime, Utc};
@@ -25,15 +26,12 @@ mod facade;
 pub mod github;
 mod instructions;
 mod mcp;
-mod model_projection;
 mod projects;
 mod runtime_agent_api;
-mod runtime_agent_collaboration;
 mod runtime_agent_creation;
 mod runtime_agent_recovery;
 mod runtime_agent_traits;
 mod runtime_bootstrap;
-mod runtime_child_reports;
 mod runtime_config;
 mod runtime_environment;
 mod runtime_input_cancel;
@@ -47,6 +45,7 @@ mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
 mod runtime_review_traits;
+mod runtime_sdk;
 mod runtime_skills;
 mod runtime_task_traits;
 mod runtime_thread_events;
@@ -57,7 +56,6 @@ mod skills;
 mod state;
 mod tasks;
 mod thread_host;
-mod thread_kernel;
 mod thread_projection;
 mod thread_resources;
 mod thread_subscriptions;
@@ -67,7 +65,9 @@ mod turn;
 pub use config::{
     MAI_CONFIG_SCHEMA_VERSION, MaiConfig, MaiContainerConfig, MaiGithubConfig,
     MaiInstructionsConfig, MaiMcpConfig, MaiRetentionConfig, MaiReviewConfig, MaiSkillsConfig,
-    model_config_from_api, provider_catalog_snapshot, seed_default_provider_from_env,
+    migrate_config_document, provider_catalog_snapshot, public_endpoint, resolve_role,
+    resolve_selection, resolved_model_preference, route_config, seed_default_provider_from_env,
+    transport_profile, validate_config_document,
 };
 use deps::RuntimeDeps;
 use events::{RECENT_EVENT_LIMIT, RuntimeEvents};
@@ -75,10 +75,6 @@ use github::{
     DEFAULT_GITHUB_API_BASE_URL, DirectGithubAppBackend, GITHUB_HTTP_TIMEOUT_SECS, GithubAppBackend,
 };
 use instructions::CONTAINER_SKILLS_ROOT;
-pub use model_projection::{
-    completion_response_to_model_response, completion_response_usage, model_token_usage,
-};
-use pl_tool::shell::shell_quote_word;
 use projects::instructions::ProjectInstructionSourceFile;
 use projects::review::ProjectReviewCycleResult;
 use projects::review::pool::{ProjectReviewPoolEnqueueSummary, ProjectReviewSignalInput};
@@ -89,7 +85,6 @@ use projects::workspace::ProjectWorkspaceManager;
 pub use runtime_thread_events::MaiThreadEventSubscription;
 use state::{AgentRecord, ProjectRecord, RuntimeState, TaskRecord};
 
-const PROJECT_REVIEW_RUN_LIST_LIMIT: usize = 50;
 const DEFAULT_SIDECAR_IMAGE: &str = "ghcr.io/zr233/mai-team-sidecar:latest";
 const UNCONFIGURED_PROVIDER_ID: &str = "unconfigured";
 const UNCONFIGURED_PROVIDER_NAME: &str = "No provider configured";
@@ -172,13 +167,13 @@ pub enum RuntimeError {
     #[error("docker error: {0}")]
     Docker(#[from] mai_docker::DockerError),
     #[error("model error: {0}")]
-    Model(#[from] pl_protocol::PureError),
+    Model(#[from] any_agent::model::PureError),
     #[error("store error: {0}")]
     Store(#[from] mai_store::StoreError),
     #[error("Thread error: {0}")]
-    Thread(#[from] pl_core::thread::ThreadError),
+    Thread(#[from] any_agent::ThreadError),
     #[error("session storage error: {0}")]
-    SessionStore(#[from] pl_core::persistence::SessionStoreError),
+    SessionStore(#[from] mai_sessions::SessionStoreError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("io error: {0}")]
@@ -225,9 +220,8 @@ pub struct AgentRuntime {
     state: RuntimeState,
     events: RuntimeEvents,
     mai_config: Arc<RwLock<MaiConfig>>,
-    thread_kernel: thread_kernel::ThreadKernel,
+    agent_registry: agent_registry::AgentRegistry,
     session_history: session_history::SessionHistory,
-    child_report_progress: Mutex<HashMap<AgentId, u64>>,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
     cache_root: PathBuf,
@@ -239,50 +233,8 @@ pub struct AgentRuntime {
     workspace_manager: projects::workspace::LocalProjectWorkspaceManager,
 }
 
-struct ResolvedAgentModel {
-    preference: AgentModelPreference,
-    effective: ResolvedAgentModelPreference,
-}
-
-fn resolved_agent_model(
-    selection: pl_model::config::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModel {
-    let effective = resolved_agent_model_preference(selection.clone(), reasoning_effort.clone());
-    ResolvedAgentModel {
-        preference: pl_model::config::ModelRouteConfig {
-            provider: selection.provider_id.clone(),
-            model: selection.model.slug.clone(),
-            effort: reasoning_effort.map(pl_model::config::ReasoningEffort::new),
-        },
-        effective,
-    }
-}
-
-fn resolved_agent_model_preference(
-    selection: pl_model::config::ResolvedModelRoute,
-    reasoning_effort: Option<String>,
-) -> ResolvedAgentModelPreference {
-    ResolvedAgentModelPreference {
-        provider_id: selection.provider_id.to_string(),
-        provider_name: selection.endpoint.name,
-        transport: selection.model.binding.transport.clone(),
-        model: selection.model.slug,
-        model_name: selection.model.display_name,
-        reasoning_effort,
-        context_tokens: selection.model.context_window,
-        max_context_tokens: selection.model.max_context_window,
-        output_tokens: selection.model.max_output_tokens,
-    }
-}
-
-fn role_preference(config: &AgentConfigRequest, role: AgentRole) -> Option<&AgentModelPreference> {
-    match role {
-        AgentRole::Planner => config.planner.as_ref(),
-        AgentRole::Explorer => config.explorer.as_ref(),
-        AgentRole::Executor => config.executor.as_ref(),
-        AgentRole::Reviewer => config.reviewer.as_ref(),
-    }
+fn shell_quote_word(word: &str) -> String {
+    shell_words::quote(word).into_owned()
 }
 
 fn agent_role_label(role: AgentRole) -> &'static str {

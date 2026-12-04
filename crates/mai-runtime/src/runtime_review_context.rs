@@ -16,7 +16,7 @@ impl AgentRuntime {
         project_id: ProjectId,
         run_id: Uuid,
         target: projects::review::target::ResolvedProjectReviewTarget,
-        project_revision: projects::workspace::ProjectRepositoryRevision,
+        mut project_revision: projects::workspace::ProjectRepositoryRevision,
     ) -> Result<Arc<ProjectReviewContext>> {
         let root = self
             .cache_root
@@ -24,7 +24,7 @@ impl AgentRuntime {
             .join(run_id.to_string());
         let stage_root = root.join("stage");
         let skills_cache_dir = root.join("skills");
-        let repository_view = ProjectRepositoryView::for_job(
+        let mut repository_view = ProjectRepositoryView::for_job(
             project_cache_volume(&project_id.to_string()),
             run_id,
             project_revision.base_sha.clone(),
@@ -32,24 +32,12 @@ impl AgentRuntime {
 
         let project = self.project(project_id).await?;
         let repo_sync_guard = project.repo_sync_lock.lock().await;
-        if let Err(error) = self
+        let preparation = self
             .create_project_review_repository_view(project_id, &repository_view)
-            .await
-        {
-            let cleanup_error = self
-                .remove_project_review_repository_view(project_id, &repository_view)
-                .await
-                .err();
-            drop(repo_sync_guard);
-            let _ = std::fs::remove_dir_all(&root);
-            if let Some(cleanup_error) = cleanup_error {
-                return Err(RuntimeError::InvalidInput(format!(
-                    "project review snapshot creation failed: {error}; snapshot cleanup failed: {cleanup_error}"
-                )));
-            }
-            return Err(error);
-        }
+            .await?;
         drop(repo_sync_guard);
+        repository_view.base_sha = preparation.base_sha.clone();
+        project_revision.base_sha = preparation.base_sha;
 
         let result = async {
             let workspace_root = repository_view.workspace_path();
@@ -108,9 +96,10 @@ impl AgentRuntime {
         if let Err(error) = result {
             let _ = std::fs::remove_dir_all(&root);
             let _repo_sync_guard = project.repo_sync_lock.lock().await;
-            if let Err(cleanup_error) = self
-                .remove_project_review_repository_view(project_id, &repository_view)
-                .await
+            if preparation.created
+                && let Err(cleanup_error) = self
+                    .remove_project_review_repository_view(project_id, &repository_view)
+                    .await
             {
                 return Err(RuntimeError::InvalidInput(format!(
                     "project review context preparation failed: {error}; snapshot cleanup failed: {cleanup_error}"
@@ -292,14 +281,30 @@ impl AgentRuntime {
         &self,
         project_id: ProjectId,
         view: &ProjectRepositoryView,
-    ) -> Result<()> {
-        self.run_project_repository_command(
-            project_id,
-            &view.volume,
-            &create_review_snapshot_command(view),
-            "review snapshot creation",
-        )
-        .await
+    ) -> Result<ReviewSnapshotPreparation> {
+        let output = self
+            .capture_project_repository_command(
+                project_id,
+                &view.volume,
+                &create_review_snapshot_command(view),
+                "review snapshot creation",
+            )
+            .await?;
+        let (kind, sha) = output.trim().split_once(' ').ok_or_else(|| {
+            RuntimeError::InvalidInput("Review 冻结工作区回执缺少提交身份".to_owned())
+        })?;
+        if !matches!(kind, "created" | "existing")
+            || !matches!(sha.len(), 40 | 64)
+            || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "Review 冻结工作区回执无效".to_owned(),
+            ));
+        }
+        Ok(ReviewSnapshotPreparation {
+            base_sha: sha.to_owned(),
+            created: kind == "created",
+        })
     }
 
     async fn remove_project_review_repository_view(
@@ -398,7 +403,7 @@ impl AgentRuntime {
                 let content = std::fs::read(host_path)?;
                 Ok(ReviewConstraintSource {
                     path: format!("{}/{}", repository_view.container_path, source.file_name),
-                    content_hash: pl_core::context::content_hash(&content),
+                    content_hash: any_agent::context::content_hash(&content),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -419,7 +424,7 @@ impl AgentRuntime {
                 .map(|file| file.chars().take(MAX_MANIFEST_CHANGED_FILE_CHARS).collect())
                 .collect(),
             changed_files_total: all_changed_files.len(),
-            changed_files_hash: pl_core::context::content_hash(changed_files_output.as_bytes()),
+            changed_files_hash: any_agent::context::content_hash(changed_files_output.as_bytes()),
             constraint_sources,
             skill_sources,
             github,
@@ -435,7 +440,7 @@ impl AgentRuntime {
         let summary = project.summary.read().await.clone();
         let owner = github::github_path_segment(&summary.owner);
         let repo = github::github_path_segment(&summary.repo);
-        let token = self.project_git_token(project_id).await?;
+        let token = self.project_git_token_details(project_id).await?;
         let reviews_path = format!(
             "/repos/{owner}/{repo}/pulls/{}/reviews?per_page=100",
             target.pr
@@ -445,18 +450,8 @@ impl AgentRuntime {
             github::github_path_segment(&target.head_sha)
         );
         let (reviews, checks) = tokio::join!(
-            github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                token.clone(),
-                &reviews_path,
-            ),
-            github::project_github_api_get_json(
-                &self.deps.github_http,
-                &self.github_api_base_url,
-                token,
-                &checks_path,
-            )
+            self.project_github_api_get(token.as_ref(), &reviews_path),
+            self.project_github_api_get(token.as_ref(), &checks_path)
         );
         Ok(ReviewGithubSummary {
             reviews: summarize_reviews(project_id, target.pr, reviews),
@@ -477,7 +472,7 @@ fn summarize_reviews(
             return ReviewCollectionSummary::default();
         }
     };
-    let content_hash = pl_core::context::content_hash(value.to_string().as_bytes());
+    let content_hash = any_agent::context::content_hash(value.to_string().as_bytes());
     let Some(items) = value.as_array() else {
         tracing::warn!(project_id = %project_id, pr, "review manifest received a non-array GitHub reviews response");
         return ReviewCollectionSummary::default();
@@ -533,7 +528,7 @@ fn summarize_checks(
             return CheckCollectionSummary::default();
         }
     };
-    let content_hash = pl_core::context::content_hash(value.to_string().as_bytes());
+    let content_hash = any_agent::context::content_hash(value.to_string().as_bytes());
     let Some(items) = value
         .get("check_runs")
         .and_then(serde_json::Value::as_array)
@@ -631,6 +626,11 @@ fn project_review_workspace_instructions(
     )
 }
 
+struct ReviewSnapshotPreparation {
+    base_sha: String,
+    created: bool,
+}
+
 fn create_review_snapshot_command(view: &ProjectRepositoryView) -> String {
     let snapshot = shell_quote_word(&view.workspace_path());
     let base_sha = shell_quote_word(&view.base_sha);
@@ -639,16 +639,28 @@ fn create_review_snapshot_command(view: &ProjectRepositoryView) -> String {
 snapshot={snapshot}
 base_sha={base_sha}
 test "$(git --git-dir=/workspace/repo.git rev-parse --is-bare-repository)" = true
+if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
+    test -d "$snapshot" && test ! -L "$snapshot" && test -f "$snapshot/.git" || exit 1
+    common_dir="$(git -C "$snapshot" rev-parse --path-format=absolute --git-common-dir)"
+    test "$common_dir" = /workspace/repo.git
+    # 冻结快照只提供主仓库文件。未初始化的子模块目录可由维护任务移除。
+    status="$(git -C "$snapshot" status --porcelain --ignore-submodules=all)"
+    if [ -n "$status" ]; then
+        printf '%s\n' 'frozen review snapshot contains uncommitted changes' >&2
+        exit 1
+    fi
+    original_sha="$(git -C "$snapshot" rev-parse HEAD)"
+    if git -C "$snapshot" symbolic-ref --quiet HEAD; then exit 1; fi
+    printf 'existing %s\n' "$original_sha"
+    exit 0
+fi
 test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{{commit}}")" = "$base_sha"
-git --git-dir=/workspace/repo.git worktree remove --force "$snapshot" >/dev/null 2>&1 || true
-rm -rf "$snapshot"
 mkdir -p "$(dirname "$snapshot")"
 git --git-dir=/workspace/repo.git worktree prune
-git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha"
-git -C "$snapshot" reset --hard "$base_sha"
-git -C "$snapshot" clean -fdx
+git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha" >&2
 test "$(git -C "$snapshot" rev-parse HEAD)" = "$base_sha"
 test -z "$(git -C "$snapshot" status --porcelain)"
+printf 'created %s\n' "$base_sha"
 "#
     )
 }
@@ -796,6 +808,17 @@ mod tests {
         std::fs::write(source.join("AGENTS.md"), "base constraints\n").expect("base rules");
         run(Command::new("git").args(["-C", &path(&source), "add", "AGENTS.md"]));
         run(Command::new("git").args(["-C", &path(&source), "commit", "-m", "base"]));
+        let linked_commit =
+            output(Command::new("git").args(["-C", &path(&source), "rev-parse", "HEAD"]));
+        run(Command::new("git").args([
+            "-C",
+            &path(&source),
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{linked_commit},assets"),
+        ]));
+        run(Command::new("git").args(["-C", &path(&source), "commit", "-m", "assets gitlink"]));
         run(Command::new("git").args([
             "-C",
             &path(&source),
@@ -823,6 +846,33 @@ mod tests {
         run(Command::new("git").args(["-C", &path(&source), "push", "origin", "main"]));
 
         let snapshot = volume_root.join(&view.volume_subpath);
+        // 打开的目录描述符模拟 Docker 固定到旧目录身份的子路径挂载。
+        #[cfg(unix)]
+        let held_directory = std::fs::File::open(&snapshot).expect("mounted directory");
+        let advanced = ProjectRepositoryView {
+            base_sha: output(Command::new("git").args(["-C", &path(&source), "rev-parse", "HEAD"])),
+            ..view.clone()
+        };
+        std::fs::remove_dir(snapshot.join("assets")).expect("丢失未初始化的子模块目录");
+        assert_eq!(
+            output(Command::new("git").args(["-C", &path(&snapshot), "status", "--porcelain"])),
+            "D assets"
+        );
+        assert_eq!(
+            output(Command::new("/bin/sh").args([
+                "-c",
+                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+            ])),
+            format!("existing {base_sha}")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                held_directory.metadata().expect("held directory").ino(),
+                snapshot.metadata().expect("snapshot directory").ino()
+            );
+        }
         assert_eq!(
             output(Command::new("git").args(["-C", &path(&snapshot), "rev-parse", "HEAD",])),
             base_sha
@@ -834,6 +884,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(source.join("AGENTS.md")).expect("proposed rules"),
             "proposed constraints\n"
+        );
+        std::fs::write(snapshot.join("AGENTS.md"), "changed rules\n").expect("修改冻结文件");
+        let dirty_snapshot = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+            ])
+            .output()
+            .expect("核对冻结文件");
+        assert_eq!(
+            (dirty_snapshot.status.code(), dirty_snapshot.stderr),
+            (
+                Some(1),
+                b"frozen review snapshot contains uncommitted changes\n".to_vec(),
+            )
         );
 
         run_shell(&host_command(

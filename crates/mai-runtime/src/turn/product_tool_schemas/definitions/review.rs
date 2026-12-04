@@ -1,10 +1,5 @@
-#[cfg(test)]
-use pl_protocol::ToolSpec;
 use schemars::JsonSchema;
 use serde::Deserialize;
-
-#[cfg(test)]
-use super::{super::names::TOOL_QUEUE_PROJECT_REVIEW_PRS, input_schema};
 
 pub(crate) const QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION: &str = "Queue one or more pull requests for the current Mai project's automatic review pool. \
      The server infers the project from the calling agent; do not provide a project id. \
@@ -27,13 +22,4 @@ pub(crate) struct QueueProjectReviewPr {
     pub(crate) head_sha: Option<String>,
     /// Optional short reason this PR was selected.
     pub(crate) reason: Option<String>,
-}
-
-#[cfg(test)]
-pub(crate) fn definitions() -> Vec<ToolSpec> {
-    vec![ToolSpec::function(
-        TOOL_QUEUE_PROJECT_REVIEW_PRS,
-        QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION,
-        input_schema::<QueueProjectReviewPrsInput>(),
-    )]
 }

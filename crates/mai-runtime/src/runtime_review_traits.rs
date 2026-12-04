@@ -7,16 +7,10 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
         turn_id: Option<&str>,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
-            self.await_agent_durable(
-                reviewer_agent_id,
-                resident.handle.snapshot().commit_sequence,
-            )
-            .await?;
+            crate::session_history::flush_resident_history(&resident).await?;
         }
-        let store = self.session_history.open(reviewer_agent_id).await?;
-        let result = projects::review::history::snapshot(&store, reviewer_agent_id, turn_id).await;
-        store.release().await?;
-        result
+        let reader = self.session_history.read(reviewer_agent_id).await?;
+        projects::review::history::snapshot(&reader, turn_id).await
     }
 }
 
@@ -257,13 +251,8 @@ impl projects::review::target::ProjectReviewTargetOps for Arc<AgentRuntime> {
     }
 
     async fn github_api_get_json(&self, project_id: ProjectId, path: String) -> Result<Value> {
-        github::project_github_api_get_json(
-            &self.deps.github_http,
-            &self.github_api_base_url,
-            self.project_git_token(project_id).await?,
-            &path,
-        )
-        .await
+        let token = self.project_git_token_details(project_id).await?;
+        self.project_github_api_get(token.as_ref(), &path).await
     }
 }
 
@@ -279,10 +268,7 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     }
 
     async fn reviewer_model(&self) -> Result<AgentModelPreference> {
-        Ok(self
-            .resolve_role_agent_model(AgentRole::Reviewer)
-            .await?
-            .preference)
+        Ok(self.resolve_role_agent_model(AgentRole::Reviewer).await?)
     }
 
     fn project_reviewer_agents(
@@ -416,23 +402,12 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     }
 
     async fn last_turn_response(&self, agent_id: AgentId) -> Result<Option<String>> {
-        // 最终回复是 typed history 里最后一条 Final 文本 Item，不在 store 或旧 AgentSnapshot 里。
-        let page = self
-            .thread_turns(
-                agent_id.to_string(),
-                None,
-                REVIEWER_FINAL_RESPONSE_TURN_LIMIT,
-            )
-            .await?;
-        Ok(page
-            .turns
-            .iter()
-            .find_map(|history| last_final_text(&history.items)))
+        Ok(self
+            .completed_thread_turn(agent_id, None)
+            .await?
+            .and_then(|history| last_final_text(&history.items)))
     }
 }
-
-/// 读取 reviewer 最终回复最多回看的已提交 Thread effect 数。
-const REVIEWER_FINAL_RESPONSE_TURN_LIMIT: usize = 64;
 
 /// 返回一条已提交 Turn history 中最后一条 Final 文本。
 fn last_final_text(items: &[mai_protocol::ThreadItem]) -> Option<String> {
@@ -517,8 +492,8 @@ impl projects::review::discovery::ProjectReviewDiscoveryOps for Arc<AgentRuntime
 
 #[cfg(test)]
 mod tests {
+    use mai_protocol::{ThreadContentLifecycle, ThreadTextItem};
     use mai_protocol::{ThreadItem, ThreadItemState, ThreadTextChannel};
-    use pl_protocol::{ThreadContentLifecycle, ThreadTextItem};
     use pretty_assertions::assert_eq;
 
     use super::last_final_text;
@@ -649,24 +624,10 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, cancellation_token)
     }
 
-    async fn reviewer_progress(
-        &self,
-        reviewer_id: AgentId,
-    ) -> Result<projects::review::cycle::ReviewerProgress> {
-        let resident = self.ensure_thread(reviewer_id).await?;
-        let state = resident.handle.snapshot();
-        Ok(projects::review::cycle::ReviewerProgress {
-            revision: state.commit_sequence,
-            inactivity_timeout: reviewer_inactivity_timeout(&state),
-        })
-    }
-
-    fn cancel_reviewer_turn(
-        &self,
-        reviewer_id: AgentId,
-        turn_id: TurnId,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id)
+    async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
+        AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id).await?;
+        self.wait_thread_settled(reviewer_id, None).await?;
+        Ok(())
     }
 
     fn reviewer_final_response(
@@ -916,38 +877,6 @@ fn redact_url_userinfo(word: &str) -> String {
     format!("{}[redacted]{}", &word[..scheme_end], &word[at..])
 }
 
-/// reviewer 的运行看门狗在没有任何 canonical 进展时允许的最长停顿。
-///
-/// 默认十分钟以上的停顿都算无进展；当 canonical Thread 里仍有正在运行的 exec 任务时，按该任务
-/// 声明的 `timeoutSeconds` 加固定宽限延长，避免把正常的长工具执行误判为卡死。所有事实都来自
-/// typed core 快照，不从旧 AgentSnapshot 或工具文本反推。
-fn reviewer_inactivity_timeout(state: &pl_core::thread::ThreadSnapshot) -> std::time::Duration {
-    const RUNNING_INACTIVITY_SECS: u64 = 10 * 60;
-    const TOOL_TIMEOUT_GRACE_SECS: u64 = 60;
-    let mut timeout = std::time::Duration::from_secs(RUNNING_INACTIVITY_SECS);
-    let declared_timeout = state
-        .tasks
-        .values()
-        .filter(|task| task.status == pl_core::thread::task::TaskStatus::Running)
-        .filter(|task| task.tool_id == pl_tool::exec::TOOL_EXEC)
-        .find_map(|task| running_tool_timeout_seconds(state, &task.call_id));
-    if let Some(declared_timeout) = declared_timeout {
-        timeout = timeout.max(std::time::Duration::from_secs(
-            declared_timeout.saturating_add(TOOL_TIMEOUT_GRACE_SECS),
-        ));
-    }
-    timeout
-}
-
-/// 在仍驻留的 attempt 输出里找到指定 call 的声明超时秒数。
-fn running_tool_timeout_seconds(
-    _state: &pl_core::thread::ThreadSnapshot,
-    _call_id: &str,
-) -> Option<u64> {
-    // pl-core 的驻留快照不再保留已提交模型输出；工具超时参数由执行任务的产品配置负责。
-    None
-}
-
 impl projects::review::ci_watch::ProjectReviewCiWatchOps for Arc<AgentRuntime> {
     async fn load_due_project_review_ci_watches(
         &self,
@@ -1059,16 +988,14 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         AgentRuntime::project_auto_reviewer_agents(self.as_ref(), project_id)
     }
 
-    async fn load_project_review_runs(
+    async fn load_active_project_review_runs(
         &self,
         project_id: ProjectId,
-        offset: usize,
-        limit: usize,
     ) -> Result<Vec<ProjectReviewRunSummary>> {
         Ok(self
             .deps
             .store
-            .load_project_review_runs(project_id, None, offset, limit)
+            .load_active_project_review_runs(project_id)
             .await?)
     }
 
@@ -1085,14 +1012,12 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         &self,
         project_id: ProjectId,
         reviewer_agent_id: Option<AgentId>,
-        run_list_limit: usize,
     ) -> Result<()> {
         projects::review::runs::cancel_active_project_review_runs(
             &self.deps.store,
             self.as_ref(),
             project_id,
             reviewer_agent_id,
-            run_list_limit,
         )
         .await
     }
@@ -1373,7 +1298,7 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         let project = AgentRuntime::project(self.as_ref(), job.project_id).await?;
         let project_summary = project.summary.read().await.clone();
         let token = self
-            .project_git_token(job.project_id)
+            .project_git_token_details(job.project_id)
             .await?
             .ok_or_else(|| {
                 RuntimeError::InvalidInput(

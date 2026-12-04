@@ -42,11 +42,20 @@ impl MaiStore {
         tokio::task::spawn_blocking(move || {
             let connection = open_ci_watch_connection(&path)?;
             let mut statement = connection.prepare(
-                "SELECT project_id, pr, head_sha, delivery_id, reason,
+                // 每个项目先取最久未检查的记录，再交错项目，避免大项目占满批次。
+                "WITH due AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY project_id
+                        ORDER BY updated_at ASC, next_check_at ASC, pr ASC
+                    ) AS project_position
+                    FROM project_review_ci_watches
+                    WHERE next_check_at <= ?1
+                 )
+                 SELECT project_id, pr, head_sha, delivery_id, reason,
                         next_check_at, created_at, updated_at
-                 FROM project_review_ci_watches
-                 WHERE next_check_at <= ?1
-                 ORDER BY next_check_at ASC, project_id ASC, pr ASC
+                 FROM due
+                 ORDER BY project_position ASC, updated_at ASC,
+                          next_check_at ASC, project_id ASC, pr ASC
                  LIMIT ?2",
             )?;
             statement
@@ -238,8 +247,16 @@ pub(crate) fn upsert_project_review_ci_watch_on_connection(
                 ELSE project_review_ci_watches.reason
             END,
             head_sha = excluded.head_sha,
-            next_check_at = excluded.next_check_at,
-            updated_at = excluded.updated_at",
+            next_check_at = CASE
+                WHEN project_review_ci_watches.head_sha != excluded.head_sha
+                    THEN excluded.next_check_at
+                ELSE project_review_ci_watches.next_check_at
+            END,
+            updated_at = CASE
+                WHEN project_review_ci_watches.head_sha != excluded.head_sha
+                    THEN excluded.updated_at
+                ELSE project_review_ci_watches.updated_at
+            END",
         params![
             id,
             watch.project_id.to_string(),
@@ -288,3 +305,6 @@ fn open_ci_watch_connection(path: &Path) -> Result<Connection> {
     connection.busy_timeout(Duration::from_secs(CI_WATCH_SQLITE_BUSY_TIMEOUT_SECS))?;
     Ok(connection)
 }
+
+#[cfg(test)]
+mod tests;

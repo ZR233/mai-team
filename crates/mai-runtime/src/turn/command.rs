@@ -1,155 +1,221 @@
-use std::collections::HashMap;
+//! 冻结租约与命令 capability；Docker 层独占进程、捕获和 stdin。
+
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use mai_protocol::ToolOutputArtifactInfo;
+use super::workspace_registrations::{CommandCapabilities, MaiWorkspaceAccess, WorkspaceReadScope};
+use mai_docker::{DockerInputTarget, DockerProcessOwner};
 use mai_references::AgentEnvironmentLease;
-use pl_tool::command::{
-    CommandBackend, CommandCaptureOwnership, CommandCaptureStream, CommandOutputSizes,
-    CommandOutputTarget, CommandSpawnRequest, ManagedCommand, command_output_model_path,
+use pl_tool_command::process::{
+    CommandOutputSnapshot, InputRequest, InputTarget, ProcessExecutor, ProcessInput, ProcessRequest,
 };
-use pl_tool::shell::shell_quote_word;
-use uuid::Uuid;
 
-use super::command_capture::CommandCaptureFiles;
-use super::container::{
-    MaiToolOutputCapture, MaiToolOutputStreamSizes, ensure_lease_active,
-    tool_output_artifact_file_path,
-};
+use super::container::ensure_lease_active;
 use crate::{AgentRuntime, Result, RuntimeError};
 
-/// Mai 每个命令的落盘捕获硬上限。
-///
-/// 上限约束的是**真实磁盘占用**，不是单一流的字节数：合并输出文件与 per-stream 捕获各写一份，
-/// 因此 [`MaiCommandBackend::capture_storage_cost`] 按两份计费。达到上限即取消命令并等待其真实
-/// 结束，已写字节保留、由 artifact 归档，按 typed 输出上限报告。
-pub(crate) const MAI_COMMAND_CAPTURE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Mai 的容器工作区命令后端。
-///
-/// PL 统一管理进程表、stdin、超时和输出截断；该类型只负责把命令映射到
-/// 本 Thread 冻结环境租约的容器，并把完整输出同步回容器 workspace 与 Mai artifact。
-///
-/// 装配租约之后**不再**按 agent 重新查容器：同一个 turn 内的 spawn、cwd 解析、输出发布与后台进程
-/// 清理都用同一个 container_id，因此环境换代不会把旧调用漂移到新环境。
-#[derive(Clone)]
+/// 一个 Thread 的命令边界；任何物理操作都绑定构造时的 generation。
 pub(crate) struct MaiCommandBackend {
     runtime: Arc<AgentRuntime>,
     lease: Arc<AgentEnvironmentLease>,
     workspace_root: PathBuf,
-    captures: Arc<Mutex<HashMap<PathBuf, MaiToolOutputCapture>>>,
-    capture_files: Arc<CommandCaptureFiles>,
+    boundary: WorkspaceReadScope,
+    processes: Arc<DockerProcessOwner>,
 }
+
+/// 宿主完成工具授权后，为当前原始任务回执创建的单次 capability。
+pub(crate) struct MaiCommandInvocation {
+    backend: Arc<MaiCommandBackend>,
+    receipt: String,
+    started: AtomicBool,
+}
+
+/// stdin 工具的可克隆 capability；它和 exec 共用同一个 Thread 进程所有者。
+#[derive(Debug, Clone)]
+pub(crate) struct MaiCommandInput(Arc<MaiCommandBackend>);
 
 impl MaiCommandBackend {
     pub(crate) fn new(
         runtime: Arc<AgentRuntime>,
         lease: Arc<AgentEnvironmentLease>,
-        workspace_root: impl Into<PathBuf>,
+        workspace: &MaiWorkspaceAccess,
+        processes: Arc<DockerProcessOwner>,
     ) -> Self {
         Self {
             runtime,
             lease,
-            workspace_root: workspace_root.into(),
-            captures: Arc::new(Mutex::new(HashMap::new())),
-            capture_files: Arc::new(CommandCaptureFiles::default()),
+            workspace_root: workspace.root().to_path_buf(),
+            boundary: workspace.scope(),
+            processes,
         }
     }
 
-    /// 本 generation 的容器 ID；租约已撤销时 fail closed，不重新按 agent 解析容器。
-    fn container_id(&self) -> Result<String> {
+    /// `receipt` 必须来自宿主当前 Thread 的原始 exec 任务，不能取自模型提供的 PID/路径。
+    pub(crate) fn invocation(self: &Arc<Self>, receipt: String) -> MaiCommandInvocation {
+        MaiCommandInvocation {
+            backend: self.clone(),
+            receipt,
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn input(self: &Arc<Self>) -> MaiCommandInput {
+        MaiCommandInput(self.clone())
+    }
+
+    async fn resolve_cwd(&self, cwd: Option<&Path>) -> Result<String> {
         ensure_lease_active(&self.lease)?;
-        Ok(self.lease.container_id().to_string())
-    }
-
-    fn workspace_path(&self, path: &Path) -> Result<PathBuf> {
-        resolve_workspace_path(&self.workspace_root, path)
-    }
-
-    async fn canonical_workspace_path(
-        &self,
-        candidate: &Path,
-        allow_workspace_escape: bool,
-    ) -> Result<PathBuf> {
-        let container_id = self.container_id()?;
-        let candidate = candidate.to_str().ok_or_else(|| {
-            RuntimeError::InvalidInput("exec cwd must be valid UTF-8".to_string())
-        })?;
-        let root = self.workspace_root.to_str().ok_or_else(|| {
-            RuntimeError::InvalidInput("workspace root must be valid UTF-8".to_string())
-        })?;
-        let command = if allow_workspace_escape {
-            format!(
-                "resolved=$(readlink -f -- {candidate}) || exit 2; printf '%s' \"$resolved\"",
-                candidate = shell_quote_word(candidate),
-            )
-        } else {
-            format!(
-                "resolved=$(readlink -f -- {candidate}) || exit 2; case \"$resolved\" in {root}|{root}/*) printf '%s' \"$resolved\" ;; *) exit 3 ;; esac",
-                candidate = shell_quote_word(candidate),
-                root = shell_quote_word(root),
-            )
+        let candidate = match self.boundary {
+            WorkspaceReadScope::Project => cwd.map_or_else(
+                || Ok(self.workspace_root.clone()),
+                |path| resolve_workspace_path(&self.workspace_root, path),
+            )?,
+            WorkspaceReadScope::Container => cwd.map_or_else(
+                || self.workspace_root.clone(),
+                |path| {
+                    if path.is_absolute() {
+                        path.to_owned()
+                    } else {
+                        self.workspace_root.join(path)
+                    }
+                },
+            ),
         };
-        let output = self
-            .runtime
-            .deps
-            .docker
-            .exec_shell(&container_id, &command, Some("/"), Some(10))
-            .await?;
-        if output.status != 0 || output.stdout.trim().is_empty() {
-            return Err(RuntimeError::InvalidInput(format!(
-                "exec cwd does not resolve to an existing directory inside {}",
-                self.workspace_root.display()
-            )));
+        let candidate = candidate
+            .to_str()
+            .ok_or_else(|| invalid("exec cwd 必须是 UTF-8"))?;
+        let output = self.runtime.deps.docker.exec_shell(
+            self.lease.container_id(),
+            &format!(
+                "resolved=$(readlink -f -- {path}) && test -d \"$resolved\" || exit 2; printf '%s' \"$resolved\"",
+                path = mai_docker::shell_quote_word(candidate),
+            ),
+            Some("/"), Some(10),
+        ).await?;
+        let resolved = PathBuf::from(output.stdout.trim());
+        if output.status != 0
+            || !resolved.is_absolute()
+            || matches!(self.boundary, WorkspaceReadScope::Project)
+                && !resolved.starts_with(&self.workspace_root)
+        {
+            return Err(invalid("exec cwd 不存在或超出冻结工作区"));
         }
-        Ok(PathBuf::from(output.stdout.trim()))
-    }
-
-    fn container_output_path(&self, model_file: &Path) -> Result<String> {
-        let path = self.workspace_root.join(model_file);
-        path.to_str().map(ToOwned::to_owned).ok_or_else(|| {
-            RuntimeError::InvalidInput("output path must be valid UTF-8".to_string())
-        })
+        Ok(resolved.to_string_lossy().into_owned())
     }
 }
 
-fn resolve_workspace_path(workspace_root: &Path, path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute()
-        && path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::Prefix(_) | Component::RootDir
-            )
-        })
-    {
-        return Err(RuntimeError::InvalidInput(format!(
-            "exec cwd must stay inside {}",
-            workspace_root.display()
-        )));
-    }
+impl ProcessExecutor for MaiCommandInvocation {
+    type Error = RuntimeError;
 
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        workspace_root.join(path)
-    };
-    if !candidate.starts_with(workspace_root)
-        || candidate
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(RuntimeError::InvalidInput(format!(
-            "exec cwd must stay inside {}",
-            workspace_root.display()
-        )));
+    async fn run(&self, mut request: ProcessRequest) -> Result<CommandOutputSnapshot> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(invalid("同一个 exec capability 不能执行两次"));
+        }
+        if request
+            .domain
+            .as_deref()
+            .is_some_and(|domain| domain != "workspace")
+        {
+            return Err(invalid("此 Agent 只提供 workspace 执行域"));
+        }
+        if request.cancellation.is_cancelled() {
+            return Err(RuntimeError::TurnCancelled);
+        }
+        ensure_lease_active(&self.backend.lease)?;
+        let admitted = tokio::time::Instant::now();
+        let cancellation = request.cancellation.child_token();
+        request.cancellation = cancellation.clone();
+        let guard = cancellation.clone().drop_guard();
+        let backend = self.backend.clone();
+        let receipt = self.receipt.clone();
+        // 登记先于路径解析与物理 spawn；换代不能漏掉任何已经受理的调用。
+        let mut task = self.backend.lease.spawn_tracked(async move {
+            let revoked = backend.lease.cancellation();
+            let operation = async {
+                if request.cancellation.is_cancelled() {
+                    return Err(RuntimeError::TurnCancelled);
+                }
+                request.cwd = Some(backend.resolve_cwd(request.cwd.as_deref()).await?.into());
+                let capture = super::command_capture::prepare(
+                    &backend.runtime,
+                    &backend.lease,
+                    &receipt,
+                    &request.command,
+                    &backend.workspace_root,
+                )
+                .await?;
+                let invocation = backend
+                    .processes
+                    .invocation(receipt, capture.paths.clone())?;
+                request.timeout = request
+                    .timeout
+                    .checked_sub(admitted.elapsed())
+                    .ok_or_else(|| invalid("命令在准备期间已超过截止时间，进程未启动"))?;
+                let snapshot = invocation.run(request).await.map_err(|error| {
+                    // Docker 的 Cancelled 错误仅用于启动前拒绝；运行后取消会返回已回收的观察值。
+                    if matches!(&error, mai_docker::DockerError::Cancelled) {
+                        return RuntimeError::TurnCancelled;
+                    }
+                    // Docker 没有产出最终观察时，禁止把换代清理视为成功。
+                    backend.lease.lifecycle().record_cleanup_failure(
+                        mai_references::ReferenceError::new(
+                            mai_protocol::ReferenceErrorCode::EnvironmentApplyFailed,
+                            format!("容器命令未能确认完成：{error}"),
+                        ),
+                    );
+                    RuntimeError::from(error)
+                })?;
+                capture
+                    .finish(&backend.runtime, &backend.lease, snapshot)
+                    .await
+            };
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => result,
+                _ = revoked.cancelled() => {
+                    cancellation.cancel();
+                    operation.await
+                },
+            }
+        })?;
+        let result = task.wait().await.map_err(invalid)?;
+        guard.disarm();
+        result
     }
-    Ok(candidate)
 }
 
+impl ProcessInput for MaiCommandInput {
+    type Target = DockerInputTarget;
+    type Error = RuntimeError;
+
+    fn resolve(&self, receipt: &str, terminal_eof: bool) -> Result<InputTarget<Self::Target>> {
+        ensure_lease_active(&self.0.lease)?;
+        self.0
+            .processes
+            .resolve(receipt, terminal_eof)
+            .map_err(Into::into)
+    }
+
+    async fn write(&self, request: InputRequest<Self::Target>) -> Result<CommandOutputSnapshot> {
+        ensure_lease_active(&self.0.lease)?;
+        self.0.processes.write(request).await.map_err(Into::into)
+    }
+}
+
+impl CommandCapabilities for Arc<MaiCommandBackend> {
+    type Executor = MaiCommandInvocation;
+    type Input = MaiCommandInput;
+    fn invocation(&self, receipt: String) -> Self::Executor {
+        MaiCommandBackend::invocation(self, receipt)
+    }
+    fn input(&self) -> Self::Input {
+        MaiCommandBackend::input(self)
+    }
+}
 impl std::fmt::Debug for MaiCommandBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MaiCommandBackend")
-            .field("agent_id", &self.lease.agent_id())
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MaiCommandBackend")
             .field("container_id", &self.lease.container_id())
             .field("generation", &self.lease.generation())
             .field("workspace_root", &self.workspace_root)
@@ -157,192 +223,30 @@ impl std::fmt::Debug for MaiCommandBackend {
     }
 }
 
-impl CommandBackend for MaiCommandBackend {
-    type Error = RuntimeError;
-
-    /// Mai 显式声明的单命令落盘上限（比 PL 默认值更宽），由本后端自己负责如实计费。
-    fn model_output_bytes_cap(&self) -> Option<u64> {
-        Some(32 * 1024)
+fn resolve_workspace_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    let candidate = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        root.join(path)
+    };
+    if !candidate.starts_with(root)
+        || candidate
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err(invalid("exec cwd 必须位于冻结工作区内"));
     }
-
-    fn capture_limit_bytes(&self) -> Option<u64> {
-        Some(MAI_COMMAND_CAPTURE_LIMIT_BYTES)
-    }
-
-    fn capture_ownership(&self) -> CommandCaptureOwnership {
-        CommandCaptureOwnership::Manager
-    }
-
-    fn capture_storage_cost(
-        &self,
-        target: &CommandOutputTarget,
-        stream: CommandCaptureStream,
-        chunk: &[u8],
-    ) -> u64 {
-        CommandCaptureFiles::storage_cost(target, stream, chunk)
-    }
-
-    async fn resolve_cwd(
-        &self,
-        cwd: Option<&Path>,
-        allow_workspace_escape: bool,
-    ) -> Result<String> {
-        let candidate = if allow_workspace_escape {
-            cwd.map_or_else(
-                || self.workspace_root.clone(),
-                |path| {
-                    if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        self.workspace_root.join(path)
-                    }
-                },
-            )
-        } else {
-            cwd.map_or_else(
-                || Ok(self.workspace_root.clone()),
-                |path| self.workspace_path(path),
-            )?
-        };
-        self.canonical_workspace_path(&candidate, allow_workspace_escape)
-            .await?
-            .to_str()
-            .map(str::to_string)
-            .ok_or_else(|| RuntimeError::InvalidInput("exec cwd must be valid UTF-8".to_string()))
-    }
-
-    async fn output_target(
-        &self,
-        session_id: &str,
-        tool_id: &str,
-        call_id: &str,
-        command: &str,
-    ) -> Result<CommandOutputTarget> {
-        let namespace = self.lease.agent_id().to_string();
-        let stdout_id = Uuid::new_v4().to_string();
-        let stderr_id = Uuid::new_v4().to_string();
-        let capture = MaiToolOutputCapture::prepare(
-            &self.runtime.artifact_files_root,
-            &namespace,
-            call_id,
-            &stdout_id,
-            &stderr_id,
-            command,
-        )
-        .await?;
-        let combined_id = Uuid::new_v4().to_string();
-        let capture_file = tool_output_artifact_file_path(
-            &self.runtime.artifact_files_root,
-            &namespace,
-            call_id,
-            &combined_id,
-            "output.log",
-        );
-        let model_file = command_output_model_path(session_id, tool_id);
-        let target = CommandOutputTarget::new(capture_file.clone(), model_file)
-            .with_stream_capture_files(capture.stdout_path(), capture.stderr_path());
-        self.captures
-            .lock()
-            .map_err(lock_error)?
-            .insert(capture_file, capture);
-        Ok(target)
-    }
-
-    async fn spawn(&self, request: CommandSpawnRequest) -> Result<ManagedCommand> {
-        super::command_process::spawn_generation_command(
-            self.runtime.deps.docker.clone(),
-            Arc::clone(&self.lease),
-            request,
-        )
-        .await
-    }
-
-    async fn prepare_output(
-        &self,
-        target: &CommandOutputTarget,
-        command: &str,
-        working_directory: &str,
-        capture_limit_bytes: u64,
-    ) -> Result<u64> {
-        self.capture_files
-            .prepare_output(target, command, working_directory, capture_limit_bytes)
-            .await
-    }
-
-    async fn append_output_chunk(
-        &self,
-        target: &CommandOutputTarget,
-        stream: CommandCaptureStream,
-        chunk: &[u8],
-    ) -> Result<u64> {
-        self.capture_files
-            .append_output_chunk(target, stream, chunk)
-            .await
-    }
-
-    async fn repair_output_chunk(
-        &self,
-        capture_file: &Path,
-        stream: CommandCaptureStream,
-        committed_len: u64,
-        chunk: &[u8],
-    ) -> Result<u64> {
-        self.capture_files
-            .repair_output_chunk(capture_file, stream, committed_len, chunk)
-            .await
-    }
-
-    async fn publish_output(&self, target: &CommandOutputTarget) -> Result<()> {
-        let container_id = self.container_id()?;
-        let output_path = self.container_output_path(target.model_file())?;
-        self.runtime
-            .deps
-            .docker
-            .copy_to_container(&container_id, target.capture_file(), &output_path)
-            .await?;
-        Ok(())
-    }
-
-    async fn collect_output_artifacts(
-        &self,
-        target: &CommandOutputTarget,
-        sizes: CommandOutputSizes,
-    ) -> Result<Vec<serde_json::Value>> {
-        let capture = self
-            .captures
-            .lock()
-            .map_err(lock_error)?
-            .remove(target.capture_file());
-        let Some(capture) = capture else {
-            return Ok(Vec::new());
-        };
-        let artifacts: Vec<ToolOutputArtifactInfo> = capture
-            .collect_artifacts(
-                self.lease.agent_id(),
-                MaiToolOutputStreamSizes {
-                    stdout_bytes: sizes.stdout_bytes,
-                    stderr_bytes: sizes.stderr_bytes,
-                },
-            )
-            .await?;
-        artifacts
-            .into_iter()
-            .map(|artifact| serde_json::to_value(artifact).map_err(runtime_invalid_input))
-            .collect()
-    }
+    Ok(candidate)
 }
 
-fn lock_error<T>(error: std::sync::PoisonError<T>) -> RuntimeError {
-    RuntimeError::InvalidInput(format!("exec backend state lock poisoned: {error}"))
-}
-
-fn runtime_invalid_input(error: impl std::fmt::Display) -> RuntimeError {
+fn invalid(error: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::InvalidInput(error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
 
     #[test]
     fn cwd_rejects_parent_escape_and_external_absolute_path() {
@@ -351,7 +255,7 @@ mod tests {
         assert!(resolve_workspace_path(root, Path::new("/etc")).is_err());
         assert_eq!(
             resolve_workspace_path(root, Path::new("src")).unwrap(),
-            PathBuf::from("/workspace/repo/src")
+            root.join("src")
         );
     }
 }

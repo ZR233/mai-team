@@ -1,6 +1,7 @@
 use mai_protocol::{
-    AgentRole, ProjectReviewDecision, ProjectReviewFailure, ProjectReviewOutcome,
-    ProjectReviewStatus,
+    AgentRole, BudgetLimitKind, ProjectReviewDecision, ProjectReviewFailure,
+    ProjectReviewFailureCategory, ProjectReviewOutcome, ProjectReviewStatus, RetryDisposition,
+    TurnState,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,10 +35,7 @@ pub(crate) mod selector;
 pub(crate) mod singleton;
 pub(crate) mod state;
 pub(crate) mod target;
-mod watchdog;
 pub(crate) mod worker;
-
-pub(crate) use watchdog::REVIEW_RUNNING_DEADLINE;
 
 #[cfg(test)]
 const PROJECT_REVIEW_IDLE_RETRY_SECS: u64 = 120;
@@ -329,7 +327,7 @@ pub(crate) fn project_review_error_is_retryable(error: &str) -> bool {
     false
 }
 
-/// 把一次等待 reviewer Thread 稳定的 canonical 结果投影成 review cycle 结果。
+/// 将 SDK 已提交的终态经 Mai Turn 投影转换为审查结果。
 ///
 /// 只有在最近一条已提交的终态 Turn 是 Completed 时才返回 `None`，表示还需要解析 reviewer 的最终
 /// JSON；Queued/Running 或不存在的 Turn 表示等待到的稳定状态没有可用的终态事实。
@@ -339,39 +337,39 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
     let Some(last_turn) = outcome.last_turn.as_ref() else {
         return Some(review_cycle_result_without_turn_outcome());
     };
-    let (error, failure) = match &last_turn.state {
-        pl_protocol::TurnState::Completed(_) => return None,
-        pl_protocol::TurnState::Queued(_) | pl_protocol::TurnState::Running(_) => {
+    let failure = match &last_turn.state {
+        TurnState::Completed(_) => return None,
+        TurnState::Queued(_) | TurnState::Running(_) => {
             return Some(review_cycle_result_without_turn_outcome());
         }
-        pl_protocol::TurnState::Cancelled(_) => (
-            "reviewer turn was cancelled".to_string(),
-            Some(ProjectReviewFailure {
-                category: mai_protocol::ProjectReviewFailureCategory::Internal,
-                code: Some("review_turn_cancelled".to_string()),
+        TurnState::Cancelled(_) => ProjectReviewFailure {
+            category: ProjectReviewFailureCategory::Internal,
+            code: Some("review_turn_cancelled".to_string()),
+            http_status: None,
+            message: "reviewer turn was cancelled".to_string(),
+            retry: RetryDisposition::Retryable {
+                retry_after_ms: None,
+            },
+        },
+        TurnState::Failed(state) => state.failure().clone().into(),
+        TurnState::BudgetLimited(state) => {
+            // 审查记录保留原有的预算名称，供 API 与已保存日志对照。
+            let budget = match state.limit.kind {
+                BudgetLimitKind::ModelStep => "modelStep",
+                BudgetLimitKind::ToolCall => "toolCall",
+                BudgetLimitKind::Wait => "wait",
+                BudgetLimitKind::WallClock => "wallClock",
+                BudgetLimitKind::AgentCount => "agentCount",
+                BudgetLimitKind::AgentDepth => "agentDepth",
+                BudgetLimitKind::Finalization => "finalization",
+            };
+            ProjectReviewFailure {
+                category: ProjectReviewFailureCategory::Timeout,
+                code: Some("review_turn_budget_limited".to_string()),
                 http_status: None,
-                message: "reviewer turn was cancelled".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
-                    retry_after_ms: None,
-                },
-            }),
-        ),
-        pl_protocol::TurnState::Failed(state) => (
-            state.failure().message.clone(),
-            Some(state.failure().clone().into()),
-        ),
-        pl_protocol::TurnState::BudgetLimited(state) => {
-            let error = format!("budget limited by {} budget", state.limit().kind.as_str());
-            (
-                error.clone(),
-                Some(ProjectReviewFailure {
-                    category: mai_protocol::ProjectReviewFailureCategory::Timeout,
-                    code: Some("review_turn_budget_limited".to_string()),
-                    http_status: None,
-                    message: error,
-                    retry: pl_protocol::RetryDisposition::Permanent,
-                }),
-            )
+                message: format!("budget limited by {budget} budget"),
+                retry: RetryDisposition::Permanent,
+            }
         }
     };
     Some(ProjectReviewCycleResult {
@@ -379,8 +377,8 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
         review_event: None,
         pr: None,
         summary: Some("Review could not be completed.".to_string()),
-        error: Some(error),
-        failure,
+        error: Some(failure.message.clone()),
+        failure: Some(failure),
     })
 }
 
@@ -433,58 +431,70 @@ fn github_api_path_without_query(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-pub(crate) fn validate_project_reviewer_github_api_target(
+pub(crate) fn resolve_project_reviewer_github_api_path(
     method: &str,
-    path: &str,
+    path: String,
     role: Option<&AgentRole>,
     owner: &str,
     repo: &str,
-) -> Result<()> {
+) -> Result<String> {
     if !matches!(role, Some(AgentRole::Reviewer)) {
-        return Ok(());
+        return Ok(path);
     }
-    let valid = is_base_repository_api_path(path, owner, repo)
-        || is_base_repository_scoped_search(method, path, owner, repo)?;
-    if !valid {
-        return Err(RuntimeError::InvalidInput(format!(
-            "reviewer GitHub API request must target the project base repository `{owner}/{repo}`"
-        )));
+    let path = match base_repository_api_suffix(&path, owner, repo) {
+        Some(suffix)
+            if method.eq_ignore_ascii_case("GET")
+                && is_project_search_endpoint(github_api_path_without_query(suffix)) =>
+        {
+            format!("/{suffix}")
+        }
+        Some(_) => return Ok(path),
+        None => path,
+    };
+    if let Some(path) = project_repository_search_path(method, &path, owner, repo)? {
+        return Ok(path);
     }
-    Ok(())
+    Err(RuntimeError::InvalidInput(format!(
+        "reviewer GitHub API request must target the project base repository `{owner}/{repo}`"
+    )))
 }
 
-fn is_base_repository_api_path(path: &str, owner: &str, repo: &str) -> bool {
-    let segments = github_api_path_without_query(path)
-        .split('/')
-        .collect::<Vec<_>>();
-    segments.len() >= 4
-        && segments[0].is_empty()
-        && segments[1] == "repos"
-        && decoded_path_segment(segments[2]).is_some_and(|value| value.eq_ignore_ascii_case(owner))
-        && decoded_path_segment(segments[3]).is_some_and(|value| value.eq_ignore_ascii_case(repo))
+fn base_repository_api_suffix<'a>(path: &'a str, owner: &str, repo: &str) -> Option<&'a str> {
+    let route = github_api_path_without_query(path);
+    let mut segments = route.strip_prefix("/repos/")?.splitn(3, '/');
+    let path_owner = decoded_path_segment(segments.next()?)?;
+    let path_repo = decoded_path_segment(segments.next()?)?;
+    let suffix = segments.next().unwrap_or_default();
+    (path_owner.eq_ignore_ascii_case(owner) && path_repo.eq_ignore_ascii_case(repo))
+        .then(|| &path[route.len() - suffix.len()..])
 }
 
-fn is_base_repository_scoped_search(
+fn is_project_search_endpoint(path: &str) -> bool {
+    matches!(path, "search/issues" | "search/code" | "search/commits")
+}
+
+fn project_repository_search_path(
     method: &str,
     path: &str,
     owner: &str,
     repo: &str,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if !method.eq_ignore_ascii_case("GET") {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((search_path, query_string)) = path.split_once('?') else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !matches!(
-        search_path,
-        "/search/issues" | "/search/code" | "/search/commits"
-    ) {
-        return Ok(false);
+    if !search_path
+        .strip_prefix('/')
+        .is_some_and(is_project_search_endpoint)
+    {
+        return Ok(None);
     }
 
+    let parameters = query_string.split('&').collect::<Vec<_>>();
     let mut search_queries = Vec::new();
-    for parameter in query_string.split('&') {
+    for (index, parameter) in parameters.iter().enumerate() {
         let Some((name, value)) = parameter.split_once('=') else {
             continue;
         };
@@ -497,13 +507,22 @@ fn is_base_repository_scoped_search(
                     .to_string(),
             ));
         }
-        if let Some(value) = decoded_query_component(value) {
-            search_queries.push(value);
-        }
+        let Some(decoded) = decoded_query_component(value) else {
+            return Ok(None);
+        };
+        search_queries.push((index, value, decoded));
     }
-    let [search_query] = search_queries.as_slice() else {
-        return Ok(false);
+    let [(index, encoded, search_query)] = search_queries.as_slice() else {
+        return Ok(None);
     };
+    // 仓库限定必须覆盖整个查询，包括显式提供限定的情况。
+    if search_query.trim().is_empty()
+        || search_query
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .any(|term| term.eq_ignore_ascii_case("OR"))
+    {
+        return Ok(None);
+    }
 
     let repository_qualifiers = search_query
         .split_whitespace()
@@ -513,8 +532,22 @@ fn is_base_repository_scoped_search(
         })
         .collect::<Vec<_>>();
     let expected_repository = format!("{owner}/{repo}");
-    Ok(matches!(repository_qualifiers.as_slice(), [repository]
-        if repository.eq_ignore_ascii_case(&expected_repository)))
+    match repository_qualifiers.as_slice() {
+        [repository] if repository.eq_ignore_ascii_case(&expected_repository) => {
+            Ok(Some(path.to_owned()))
+        }
+        [] => {
+            let scoped = format!(
+                "q=repo%3A{}%2F{}+{encoded}",
+                crate::github::github_path_segment(owner),
+                crate::github::github_path_segment(repo)
+            );
+            let mut parameters = parameters;
+            parameters[*index] = &scoped;
+            Ok(Some(format!("{search_path}?{}", parameters.join("&"))))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn decoded_query_component(value: &str) -> Option<String> {
@@ -585,18 +618,18 @@ mod tests {
 
     #[test]
     fn reviewer_github_paths_are_confined_to_base_repository() {
-        validate_project_reviewer_github_api_target(
+        resolve_project_reviewer_github_api_path(
             "GET",
-            "/repos/owner/base-repo/pulls/42",
+            "/repos/owner/base-repo/pulls/42".into(),
             Some(&AgentRole::Reviewer),
             "owner",
             "base-repo",
         )
         .expect("base repository path");
 
-        let error = validate_project_reviewer_github_api_target(
+        let error = resolve_project_reviewer_github_api_path(
             "GET",
-            "/repos/fork-owner/base-repo/pulls/42",
+            "/repos/fork-owner/base-repo/pulls/42".into(),
             Some(&AgentRole::Reviewer),
             "owner",
             "base-repo",
@@ -613,22 +646,54 @@ mod tests {
             "/search/code?q=repo%3AOWNER%2FBASE-REPO+symbol&per_page=100",
             "/search/commits?q=fix+repo%3Aowner%2Fbase-repo",
         ] {
-            validate_project_reviewer_github_api_target(
+            let resolved = resolve_project_reviewer_github_api_path(
                 "GET",
-                path,
+                path.into(),
                 Some(&AgentRole::Reviewer),
                 "owner",
                 "base-repo",
             )
             .expect("repository-scoped search");
+            assert_eq!(resolved, path);
+        }
+    }
+
+    #[test]
+    fn reviewer_search_uses_project_repository_when_query_omits_repo() {
+        let examples = [
+            (
+                "/search/issues?q=is%3Apr+is%3Aopen",
+                "/search/issues?q=repo%3Arcore%2Dos%2Ftgoskits+is%3Apr+is%3Aopen",
+            ),
+            (
+                "/search/code?per_page=15&q=main%20path%3Asrc&sort=indexed",
+                "/search/code?per_page=15&q=repo%3Arcore%2Dos%2Ftgoskits+main%20path%3Asrc&sort=indexed",
+            ),
+            (
+                "/search/commits?q=fix",
+                "/search/commits?q=repo%3Arcore%2Dos%2Ftgoskits+fix",
+            ),
+        ];
+        for (path, expected) in examples {
+            for path in [path.to_owned(), format!("/repos/Rcore-os/tgoskits{path}")] {
+                let resolved = resolve_project_reviewer_github_api_path(
+                    "GET",
+                    path,
+                    Some(&AgentRole::Reviewer),
+                    "rcore-os",
+                    "tgoskits",
+                )
+                .expect("search scoped by the project");
+                assert_eq!(resolved, expected);
+            }
         }
     }
 
     #[test]
     fn reviewer_searches_explain_percent_encoded_plus_separator() {
-        let error = validate_project_reviewer_github_api_target(
+        let error = resolve_project_reviewer_github_api_path(
             "GET",
-            "/search/issues?q=repo%3Arcore-os%2Ftgoskits%2Bis%3Apr%2Bis%3Aopen",
+            "/search/issues?q=repo%3Arcore-os%2Ftgoskits%2Bis%3Apr%2Bis%3Aopen".into(),
             Some(&AgentRole::Reviewer),
             "rcore-os",
             "tgoskits",
@@ -639,9 +704,22 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_searches_reject_unscoped_cross_repository_and_write_requests() {
+    fn reviewer_searches_reject_ambiguous_cross_repository_and_write_requests() {
         for (method, path) in [
-            ("GET", "/search/issues?q=type%3Apr+is%3Aopen"),
+            ("GET", "/search/issues?per_page=100"),
+            ("GET", "/search/issues?q="),
+            ("GET", "/search/issues?q=is%3Apr&q=is%3Aopen"),
+            ("GET", "/search/issues?q=is%3Apr+OR+(is%3Aissue)"),
+            ("GET", "/repos/fork-owner/base-repo/search/issues?q=fix"),
+            (
+                "GET",
+                "/repos/owner/base-repo/search/issues?q=repo%3Aother%2Frepo",
+            ),
+            ("GET", "/repos/owner/base-repo/search/issues"),
+            (
+                "GET",
+                "/repos/owner/base-repo/search/issues?q=repo%3Aowner%2Fbase-repo+fix+OR+is%3Aissue",
+            ),
             (
                 "GET",
                 "/search/issues?q=repo%3Afork-owner%2Fbase-repo+type%3Apr",
@@ -652,9 +730,9 @@ mod tests {
             ),
             ("POST", "/search/issues?q=repo%3Aowner%2Fbase-repo"),
         ] {
-            validate_project_reviewer_github_api_target(
+            resolve_project_reviewer_github_api_path(
                 method,
-                path,
+                path.into(),
                 Some(&AgentRole::Reviewer),
                 "owner",
                 "base-repo",
@@ -1061,12 +1139,12 @@ mod tests {
 
     #[test]
     fn failed_reviewer_turn_becomes_failure_result() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Failed(
+            mai_protocol::FailedTurnState::new(
                 None,
                 1,
-                pl_protocol::TurnFailure::permanent(
-                    pl_protocol::TurnFailureCategory::Internal,
+                mai_protocol::TurnFailure::permanent(
+                    mai_protocol::TurnFailureCategory::Internal,
                     "container command timed out",
                 ),
             ),
@@ -1086,18 +1164,18 @@ mod tests {
 
     #[test]
     fn overloaded_turn_failure_stays_structured_across_runtime_boundary() {
-        let failure = pl_protocol::TurnFailure {
-            category: pl_protocol::TurnFailureCategory::ProviderCapacity,
+        let failure = mai_protocol::TurnFailure {
+            category: mai_protocol::TurnFailureCategory::ProviderCapacity,
             provider_kind: None,
             code: Some("server_is_overloaded".to_string()),
-            http_status: None,
+            http_status: Some(529),
             message: "The server is overloaded".to_string(),
-            retry: pl_protocol::RetryDisposition::Retryable {
+            retry: mai_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(30_000),
             },
         };
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Failed(
-            pl_protocol::FailedTurnState::new(None, 1, failure),
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Failed(
+            mai_protocol::FailedTurnState::new(None, 1, failure),
         ));
 
         let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
@@ -1108,9 +1186,9 @@ mod tests {
             Some(ProjectReviewFailure {
                 category: mai_protocol::ProjectReviewFailureCategory::ProviderCapacity,
                 code: Some("server_is_overloaded".to_string()),
-                http_status: None,
+                http_status: Some(529),
                 message: "The server is overloaded".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: Some(30_000),
                 },
             })
@@ -1119,41 +1197,52 @@ mod tests {
 
     #[test]
     fn budget_limited_turn_does_not_resend_review_input() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::BudgetLimited(
-            pl_protocol::BudgetLimitedTurnState::new(
-                None,
-                1,
-                pl_protocol::BudgetLimitSnapshot {
-                    kind: pl_protocol::BudgetLimitKind::WallClock,
-                    usage: pl_protocol::BudgetUsage::default(),
-                },
-                pl_protocol::TurnRolloverOutcome::NotAttempted,
+        for (kind, message) in [
+            (
+                mai_protocol::BudgetLimitKind::ModelStep,
+                "budget limited by modelStep budget",
             ),
-        ));
+            (
+                mai_protocol::BudgetLimitKind::WallClock,
+                "budget limited by wallClock budget",
+            ),
+        ] {
+            let wait_outcome = test_wait_outcome(TurnState::BudgetLimited(
+                mai_protocol::BudgetLimitedTurnState::new(
+                    None,
+                    1,
+                    mai_protocol::BudgetLimitSnapshot {
+                        kind,
+                        usage: mai_protocol::BudgetUsage::default(),
+                    },
+                    mai_protocol::TurnRolloverOutcome::NotAttempted,
+                ),
+            ));
 
-        let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
-            .expect("budget-limited reviewer should report a terminal failure");
+            let result = project_review_cycle_result_for_wait_outcome(&wait_outcome)
+                .expect("budget-limited reviewer should report a terminal failure");
 
-        assert_eq!(
-            Some(ProjectReviewFailure {
-                category: mai_protocol::ProjectReviewFailureCategory::Timeout,
-                code: Some("review_turn_budget_limited".to_string()),
-                http_status: None,
-                message: "budget limited by wallClock budget".to_string(),
-                retry: pl_protocol::RetryDisposition::Permanent,
-            }),
-            result.failure
-        );
+            assert_eq!(
+                Some(ProjectReviewFailure {
+                    category: ProjectReviewFailureCategory::Timeout,
+                    code: Some("review_turn_budget_limited".to_string()),
+                    http_status: None,
+                    message: message.to_string(),
+                    retry: RetryDisposition::Permanent,
+                }),
+                result.failure
+            );
+        }
     }
 
     #[test]
     fn unexpected_cancelled_turn_is_a_structured_retryable_interruption() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Cancelled(
-            pl_protocol::CancelledTurnState::new(
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Cancelled(
+            mai_protocol::CancelledTurnState::new(
                 None,
                 1,
                 1,
-                pl_protocol::TurnCancellationCause::UserRequested,
+                mai_protocol::TurnCancellationCause::UserRequested,
             ),
         ));
 
@@ -1166,7 +1255,7 @@ mod tests {
                 code: Some("review_turn_cancelled".to_string()),
                 http_status: None,
                 message: "reviewer turn was cancelled".to_string(),
-                retry: pl_protocol::RetryDisposition::Retryable {
+                retry: mai_protocol::RetryDisposition::Retryable {
                     retry_after_ms: None,
                 },
             }),
@@ -1176,17 +1265,17 @@ mod tests {
 
     #[test]
     fn completed_reviewer_turn_does_not_skip_final_json_parsing() {
-        let wait_outcome = test_wait_outcome(pl_protocol::TurnState::Completed(
-            pl_protocol::CompletedTurnState::new(None, 1, pl_protocol::TurnCompletion::Normal),
+        let wait_outcome = test_wait_outcome(mai_protocol::TurnState::Completed(
+            mai_protocol::CompletedTurnState::new(None, 1, mai_protocol::TurnCompletion::Normal),
         ));
 
         assert!(project_review_cycle_result_for_wait_outcome(&wait_outcome).is_none());
     }
 
-    fn test_wait_outcome(state: pl_protocol::TurnState) -> ThreadWaitOutcome {
+    fn test_wait_outcome(state: mai_protocol::TurnState) -> ThreadWaitOutcome {
         let thread_id = "reviewer";
         ThreadWaitOutcome {
-            last_turn: Some(pl_protocol::Turn {
+            last_turn: Some(mai_protocol::Turn {
                 input_id: None,
                 id: "turn".to_string(),
                 thread_id: thread_id.to_string(),

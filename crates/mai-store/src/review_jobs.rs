@@ -18,6 +18,14 @@ use storage::*;
 /// Review Job 独立 SQLite 写连接等待全库 writer 锁的最长秒数。
 pub const REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS: u64 = 30;
 
+/// 提交意图在写事务内裁定，只有首次记录的调用可以发送请求。
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectReviewSubmissionAdmission {
+    Send,
+    Reconcile(ProjectReviewSubmissionIntent),
+    Submitted(ProjectReviewSubmissionReceipt),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectReviewJobEnqueueDisposition {
     Queued,
@@ -509,15 +517,13 @@ impl MaiStore {
                 transaction.commit()?;
                 return Ok(ProjectReviewCiPendingSkipResult::LostLease);
             }
+            // 已存在的 watch 保留其 head 和到期时间，包括限流冷却。
             transaction.execute(
                 "INSERT INTO project_review_ci_watches (
                     id, project_id, pr, head_sha, delivery_id, reason,
                     next_check_at, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                    next_check_at = excluded.next_check_at,
-                    updated_at = excluded.updated_at
-                 WHERE project_review_ci_watches.head_sha = excluded.head_sha",
+                 ON CONFLICT(id) DO NOTHING",
                 params![
                     format!("{}:{}", existing.project_id, existing.pr),
                     existing.project_id,
@@ -662,14 +668,17 @@ impl MaiStore {
 
     pub async fn record_project_review_submission_intent(
         &self,
+        project_id: ProjectId,
         intent: ProjectReviewSubmissionIntent,
-    ) -> Result<ProjectReviewJobSummary> {
+    ) -> Result<ProjectReviewSubmissionAdmission> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || record_submission_intent_on_path(&path, intent))
-            .await
-            .map_err(|error| {
-                StoreError::InvalidConfig(format!("review submission intent task failed: {error}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            record_submission_intent_on_path(&path, project_id, intent)
+        })
+        .await
+        .map_err(|error| {
+            StoreError::InvalidConfig(format!("review submission intent task failed: {error}"))
+        })?
     }
 
     pub async fn record_project_review_submission_receipt(
@@ -687,39 +696,44 @@ impl MaiStore {
         })?
     }
 
-    pub async fn record_project_review_submission_failure(
+    /// GitHub 确认拒绝此次提交后，让同一作业可以重新提交，保留诊断。
+    pub async fn record_project_review_submission_rejection(
         &self,
-        job_id: Uuid,
+        intent: ProjectReviewSubmissionIntent,
         failure: ProjectReviewFailure,
         updated_at: DateTime<Utc>,
-    ) -> Result<ProjectReviewJobSummary> {
+    ) -> Result<()> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let mut connection = open_review_job_connection(&path)?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let existing = load_job(&transaction, job_id)?
+            let existing = load_job(&transaction, intent.job_id)?
                 .ok_or_else(|| StoreError::InvalidConfig("review job not found".to_string()))?;
-            if existing.submission_intent_json.is_none()
+            let current = existing
+                .submission_intent_json
+                .as_deref()
+                .map(serde_json::from_str::<ProjectReviewSubmissionIntent>)
+                .transpose()?;
+            if current.as_ref() != Some(&intent)
                 || existing.submission_receipt_json.is_some()
+                || existing.status != ProjectReviewJobStatus::SubmissionPending.to_string()
             {
                 return Err(StoreError::InvalidConfig(
                     "review submission failure requires an unresolved intent".to_string(),
                 ));
             }
             transaction.execute(
-                "UPDATE project_review_jobs SET failure_json = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE project_review_jobs SET status = 'running', submission_intent_json = NULL, \
+                 failure_json = ?1, updated_at = ?2 WHERE id = ?3",
                 params![
                     serde_json::to_string(&failure)?,
                     updated_at.to_rfc3339(),
-                    job_id.to_string()
+                    intent.job_id.to_string()
                 ],
             )?;
-            let job = load_job(&transaction, job_id)?
-                .ok_or_else(|| StoreError::InvalidConfig("review job vanished".to_string()))?
-                .into_summary()?;
             transaction.commit()?;
-            Ok(job)
+            Ok(())
         })
         .await
         .map_err(|error| {
@@ -978,57 +992,36 @@ fn recover_jobs_on_path(path: &Path, now: DateTime<Utc>) -> Result<usize> {
 
 fn record_submission_intent_on_path(
     path: &Path,
+    project_id: ProjectId,
     intent: ProjectReviewSubmissionIntent,
-) -> Result<ProjectReviewJobSummary> {
+) -> Result<ProjectReviewSubmissionAdmission> {
     let mut connection = open_review_job_connection(path)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing = load_job(&transaction, intent.job_id)?
+        .filter(|job| job.project_id == project_id.to_string() && job.head_sha == intent.head_sha)
         .ok_or_else(|| StoreError::InvalidConfig("review job not found".to_string()))?;
-    if existing.submission_receipt_json.is_some() {
-        return Err(StoreError::InvalidConfig(
-            "review job already has a submission receipt".to_string(),
+    if let Some(receipt) = existing.submission_receipt_json.as_deref() {
+        return Ok(ProjectReviewSubmissionAdmission::Submitted(
+            serde_json::from_str(receipt)?,
         ));
     }
-    let persisted_intent = if let Some(existing_intent) = existing.submission_intent_json.as_deref()
-    {
-        let existing_intent =
-            serde_json::from_str::<ProjectReviewSubmissionIntent>(existing_intent)?;
-        let same_logical_submission = existing_intent.job_id == intent.job_id
-            && existing_intent.head_sha == intent.head_sha
-            && existing_intent.event == intent.event
-            && existing_intent.body_hash == intent.body_hash
-            && (existing_intent.comment_count == intent.comment_count
-                || (existing_intent.comment_count > 0 && intent.comment_count == 0));
-        if !same_logical_submission {
-            return Err(StoreError::InvalidConfig(
-                "review job already has a different unresolved submission intent".to_string(),
-            ));
-        }
-        existing_intent
-    } else {
-        intent.clone()
-    };
-    let next_status = if existing.status == ProjectReviewJobStatus::Reconciling.to_string() {
-        ProjectReviewJobStatus::Reconciling
-    } else {
-        ProjectReviewJobStatus::SubmissionPending
-    };
+    if let Some(pending) = existing.submission_intent_json.as_deref() {
+        return Ok(ProjectReviewSubmissionAdmission::Reconcile(
+            serde_json::from_str(pending)?,
+        ));
+    }
     transaction.execute(
-        "UPDATE project_review_jobs SET status = ?1, \
-         submission_intent_json = ?2, updated_at = ?3 WHERE id = ?4",
+        "UPDATE project_review_jobs SET status = 'submission_pending', \
+         submission_intent_json = ?1, failure_json = NULL, updated_at = ?2 WHERE id = ?3",
         params![
-            next_status.to_string(),
-            serde_json::to_string(&persisted_intent)?,
-            persisted_intent.created_at.to_rfc3339(),
-            persisted_intent.job_id.to_string()
+            serde_json::to_string(&intent)?,
+            intent.created_at.to_rfc3339(),
+            intent.job_id.to_string()
         ],
     )?;
-    let job = load_job(&transaction, intent.job_id)?
-        .ok_or_else(|| StoreError::InvalidConfig("review job vanished".to_string()))?
-        .into_summary()?;
     transaction.commit()?;
-    Ok(job)
+    Ok(ProjectReviewSubmissionAdmission::Send)
 }
 
 fn record_submission_receipt_on_path(

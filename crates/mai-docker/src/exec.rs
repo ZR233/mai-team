@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::{Output, Stdio};
 
-use pl_tool::shell::{ShellCommandTimeout, shell_command_with_timeout, shell_quote_word};
+use crate::shell::{ShellCommandTimeout, shell_command_with_timeout, shell_quote_word};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -10,18 +10,17 @@ use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::args::{HOST_NETWORK, validate_image};
-use crate::capture::{
-    CaptureSession, await_capture_task, capture_stream, captured_exec_process_id,
-    captured_exec_result, captured_exec_shell_args, terminate_captured_exec,
-};
+use crate::capture::{captured_exec_process_id, captured_exec_result};
 use crate::client::DockerClient;
 use crate::error::{DockerError, Result};
 use crate::mount::{ContainerVolumeMount, validate_volume_mounts};
 use crate::naming::MANAGED_LABEL;
+use crate::process::driver::{CaptureRequest, CaptureStorage, ShellMode, capture_command};
 
+#[cfg(test)]
+use crate::capture::captured_exec_shell_args;
 use crate::capture::{
-    ContainerTerminationOutcome, ExecCaptureFailure, ExecCaptureStream, ExecTerminationOutcome,
-    MAX_EXEC_CAPTURE_BYTES,
+    ContainerTerminationOutcome, ExecCaptureFailure, ExecTerminationOutcome, MAX_EXEC_CAPTURE_BYTES,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,173 +191,81 @@ impl DockerClient {
         cancellation_token: &CancellationToken,
         capture_limit_bytes: u64,
     ) -> Result<CapturedExecOutput> {
-        let shell_command = shell_command_with_timeout(
-            command,
-            ShellCommandTimeout::from_optional_seconds(opts.timeout_secs),
-        );
-        // 命令用固定生命周期启动器包住，容器内会留下 PID 台账：超限或取消时才能终止
-        // 容器内真实的进程组，而不是只丢下观察者继续说"已经停下了"。
         let process_id = captured_exec_process_id();
-        let pid_file = managed_exec_pid_file(&process_id)?;
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("exec");
-        if let Some(cwd) = opts.cwd {
-            cmd.args(["-w", cwd]);
-        }
-        for (key, value) in opts.env {
-            cmd.arg("-e").arg(key);
-            cmd.env(key, value);
-        }
-        cmd.arg(container_id);
-        cmd.arg("/bin/sh");
-        cmd.args(captured_exec_shell_args(&pid_file, &shell_command));
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let mut child = cmd.spawn()?;
-        let host_pid = child.id();
-        let stdout = child.stdout.take().ok_or_else(|| {
-            DockerError::CommandFailed("docker exec stdout pipe unavailable".to_string())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            DockerError::CommandFailed("docker exec stderr pipe unavailable".to_string())
-        })?;
-        // stdout 与 stderr 共享同一个落盘额度：计费在写盘之前，超限的字节不落盘。
-        let session = CaptureSession::new(capture_limit_bytes);
-        let stdout_task = capture_stream(
-            stdout,
-            capture.stdout_path.to_path_buf(),
-            capture.output_bytes_cap,
-            ExecCaptureStream::Stdout,
-            session.clone(),
-        );
-        let stderr_task = capture_stream(
-            stderr,
-            capture.stderr_path.to_path_buf(),
-            capture.output_bytes_cap,
-            ExecCaptureStream::Stderr,
-            session.clone(),
-        );
-        let capture_stopped = session.capture_stopped();
-
-        let wait =
-            wait_child_with_optional_timeout(&mut child, opts.timeout_secs, "docker exec command");
-        let selection = tokio::select! {
-            status = wait => CapturedExecSelection::Exited(status),
-            _ = cancellation_token.cancelled() => {
-                CapturedExecSelection::Cancelled
-            }
-            _ = capture_stopped.cancelled() => {
-                CapturedExecSelection::CaptureStopped
-            }
-        };
-
-        match selection {
-            CapturedExecSelection::Exited(status) => {
-                let status = match status {
-                    Ok(status) => status,
-                    Err(err) => {
-                        stdout_task.abort();
-                        stderr_task.abort();
-                        return Err(err);
-                    }
-                };
-                let stdout_capture = await_capture_task(stdout_task).await?;
-                let stderr_capture = await_capture_task(stderr_task).await?;
-                // 捕获故障优先于"命令自己退出了"：容量终止与保存故障都必须如实上报。
-                let failure = session.fault().map(|failure| {
-                    failure.with_termination(ExecTerminationOutcome {
-                        docker_exec_exited: true,
-                        container_termination: ContainerTerminationOutcome::NotNeeded,
-                    })
-                });
-                captured_exec_result(status, stdout_capture, stderr_capture, failure)
-            }
-            CapturedExecSelection::Cancelled => {
-                // 取消也必须真实停下：先终止容器内进程组，再终止宿主 docker 进程组并等待。
-                let _ = terminate_captured_exec(
-                    &self.binary,
-                    container_id,
-                    &pid_file,
-                    host_pid,
-                    &mut child,
-                )
-                .await;
-                stdout_task.abort();
-                stderr_task.abort();
+        let docker = self.clone();
+        let container_id = container_id.to_owned();
+        let command = command.to_owned();
+        let cwd = opts.cwd.map(str::to_owned);
+        let env = opts.env.to_vec();
+        let stdout = capture.stdout_path.to_owned();
+        let stderr = capture.stderr_path.to_owned();
+        let limit = capture.output_bytes_cap;
+        let duration = opts
+            .timeout_secs
+            .filter(|value| *value > 0)
+            .map(Duration::from_secs);
+        let cancellation = cancellation_token.clone();
+        let owner_cancellation = CancellationToken::new();
+        let guard = owner_cancellation.clone().drop_guard();
+        // 容器内部调用与工具调用使用同一驱动；丢弃等待者也不能丢弃真实清理责任。
+        let task = tokio::spawn(async move {
+            capture_command(
+                &docker,
+                &container_id,
+                CaptureRequest {
+                    process_id: &process_id,
+                    command: &command,
+                    cwd: cwd.as_deref(),
+                    env: &env,
+                    timeout: duration,
+                    cancellation: &cancellation,
+                    owner_cancellation: &owner_cancellation,
+                    stdout: &stdout,
+                    stderr: &stderr,
+                    model_limit: limit,
+                    capture_limit: capture_limit_bytes,
+                    shell: ShellMode::Login,
+                    storage: CaptureStorage::LocalOnly,
+                },
+                None,
+            )
+            .await
+        });
+        let completion = task
+            .await
+            .map_err(|error| DockerError::CommandFailed(error.to_string()))??;
+        guard.disarm();
+        match completion.reason {
+            Some(pl_tool_command::process::CommandTerminationReason::Cancelled) => {
                 Err(DockerError::Cancelled)
             }
-            CapturedExecSelection::CaptureStopped => {
-                let termination = terminate_captured_exec(
-                    &self.binary,
-                    container_id,
-                    &pid_file,
-                    host_pid,
-                    &mut child,
-                )
-                .await;
-                let stdout_capture = await_capture_task(stdout_task).await?;
-                let stderr_capture = await_capture_task(stderr_task).await?;
-                let failure = session
-                    .fault()
-                    .map(|failure| failure.with_termination(termination.outcome));
+            Some(pl_tool_command::process::CommandTerminationReason::TimedOut) => Err(
+                DockerError::CommandFailed("docker exec command timed out".into()),
+            ),
+            Some(pl_tool_command::process::CommandTerminationReason::OutputFailed) | None => {
+                let failure = completion.failure.map(|failure| {
+                    failure.with_termination(ExecTerminationOutcome {
+                        docker_exec_exited: true,
+                        container_termination: match completion.reason {
+                            Some(
+                                pl_tool_command::process::CommandTerminationReason::OutputFailed,
+                            ) => ContainerTerminationOutcome::Issued,
+                            Some(
+                                pl_tool_command::process::CommandTerminationReason::Cancelled
+                                | pl_tool_command::process::CommandTerminationReason::TimedOut,
+                            )
+                            | None => ContainerTerminationOutcome::NotNeeded,
+                        },
+                    })
+                });
                 captured_exec_result(
-                    termination.status.ok_or_else(|| {
-                        DockerError::CommandFailed(
-                            "output capture stopped but docker exec exit was not confirmed".into(),
-                        )
-                    })?,
-                    stdout_capture,
-                    stderr_capture,
+                    completion.status,
+                    completion.stdout,
+                    completion.stderr,
                     failure,
                 )
             }
         }
-    }
-
-    pub async fn exec_shell_env_with_cancel(
-        &self,
-        container_id: &str,
-        command: &str,
-        opts: &ShellExecOptions<'_>,
-        cancellation_token: &CancellationToken,
-    ) -> Result<ExecOutput> {
-        let shell_command = shell_command_with_timeout(
-            command,
-            ShellCommandTimeout::from_optional_seconds(opts.timeout_secs),
-        );
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("exec");
-        if let Some(cwd) = opts.cwd {
-            cmd.args(["-w", cwd]);
-        }
-        for (key, value) in opts.env {
-            cmd.arg("-e").arg(key);
-            cmd.env(key, value);
-        }
-        cmd.args([container_id, "/bin/sh", "-lc", &shell_command]);
-
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-        let mut child = cmd.spawn()?;
-        let output = collect_child_output_with_cancel(
-            &mut child,
-            opts.timeout_secs,
-            "docker exec command",
-            cancellation_token,
-        )
-        .await?;
-        Ok(ExecOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(output.stdout)?,
-            stderr: String::from_utf8(output.stderr)?,
-        })
     }
 
     pub async fn run_sidecar_shell_env(&self, params: &SidecarParams<'_>) -> Result<ExecOutput> {
@@ -572,13 +479,7 @@ trap 'rm -f "$pid_file"' 0
 "$@""#;
 
 /// 捕获路径的等待结果。
-enum CapturedExecSelection {
-    Exited(Result<std::process::ExitStatus>),
-    Cancelled,
-    CaptureStopped,
-}
-
-fn managed_exec_shell_args(pid_file: &str, command: &str) -> Vec<String> {
+pub(crate) fn managed_exec_shell_args(pid_file: &str, command: &str) -> Vec<String> {
     vec![
         "-c".to_string(),
         MANAGED_EXEC_LAUNCHER.to_string(),
@@ -667,7 +568,7 @@ fn terminate_spawned_exec_sync(host_pid: Option<u32>) {
     }
 }
 
-fn managed_exec_pid_file(process_id: &str) -> Result<String> {
+pub(crate) fn managed_exec_pid_file(process_id: &str) -> Result<String> {
     if process_id.is_empty()
         || !process_id
             .bytes()
@@ -695,11 +596,13 @@ pub(crate) fn managed_exec_kill_command(pid_file: &str) -> String {
   fi
   kill -KILL "$1" 2>/dev/null || ! kill -0 "$1" 2>/dev/null
 }}
-if test -r {pid_file}; then
-  pid=$(cat {pid_file}) || exit 1
-  stop_tree "$pid" || exit 1
-  rm -f {pid_file}
-fi"#
+if ! {{ IFS= read -r pid < {pid_file}; }} 2>/dev/null; then
+  # 原命令退出时会删除台账。读取与退出并行时按已结束处理，保留真实读取故障。
+  test ! -e {pid_file}
+  exit $?
+fi
+stop_tree "$pid" || exit 1
+rm -f {pid_file}"#
     )
 }
 
@@ -722,34 +625,6 @@ async fn wait_child_with_optional_timeout(
         },
         None => Ok(child.wait().await?),
     }
-}
-
-async fn collect_child_output_with_cancel(
-    child: &mut Child,
-    timeout_secs: Option<u64>,
-    description: &str,
-    cancellation_token: &CancellationToken,
-) -> Result<Output> {
-    let stdout = child.stdout.take().ok_or_else(|| {
-        DockerError::CommandFailed(format!("{description} stdout pipe unavailable"))
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        DockerError::CommandFailed(format!("{description} stderr pipe unavailable"))
-    })?;
-    let stdout_task = read_child_output_stream(stdout);
-    let stderr_task = read_child_output_stream(stderr);
-    let wait = wait_child_with_optional_timeout(child, timeout_secs, description);
-    let status = tokio::select! {
-        status = wait => status,
-        _ = cancellation_token.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(DockerError::Cancelled);
-        }
-    };
-    collect_child_output_after_status(status, stdout_task, stderr_task).await
 }
 
 async fn collect_child_output(
@@ -966,7 +841,7 @@ mod tests {
         // 主体命令持续输出（只用 shell 内建，不依赖 yes 等外部命令）；
         // 容器内终止命令（argv 里带 PID 台账检查）直接成功退出。
         let script = fake_docker_script(&format!(
-            "printf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n  *\"test -r /tmp/mai-capture-\"*) exit 0 ;;\nesac\nwhile :; do printf '0123456789abcdef'; done\n",
+            "printf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n  *\"stop_tree()\"*\"/tmp/mai-capture-\"*) exit 0 ;;\nesac\nwhile :; do printf '0123456789abcdef'; done\n",
             shell_quote_word(&calls.display().to_string())
         ));
         let client = DockerClient::new_with_binary("unused-image", script.to_string_lossy());
@@ -1023,7 +898,7 @@ mod tests {
         assert!(
             calls
                 .lines()
-                .any(|line| line.contains("test -r /tmp/mai-capture-")),
+                .any(|line| line.contains("IFS= read -r pid < /tmp/mai-capture-")),
             "必须向容器下发进程组终止命令：{calls}"
         );
     }
@@ -1036,7 +911,7 @@ mod tests {
         fs::create_dir_all(&stdout_path).expect("mkdir stdout path");
         let stderr_path = dir.join("stderr.txt");
         let script = fake_docker_script(
-            "case \"$*\" in\n  *\"test -r /tmp/mai-capture-\"*) exit 0 ;;\nesac\nexec sleep 30\n",
+            "case \"$*\" in\n  *\"stop_tree()\"*\"/tmp/mai-capture-\"*) exit 0 ;;\nesac\nexec sleep 30\n",
         );
         let client = DockerClient::new_with_binary("unused-image", script.to_string_lossy());
 

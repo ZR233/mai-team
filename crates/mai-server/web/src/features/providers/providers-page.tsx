@@ -4,7 +4,7 @@ import { useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { api, jsonBody } from "@/api/client"
-import type { PlProviderConfig, ProviderCatalog, ProviderInstance, ProvidersResponse, ProviderTestResponse } from "@/api/product-types"
+import type { CustomProviderModel, ProviderCatalog, ProviderInstance, ProvidersResponse, ProviderTestResponse } from "@/api/product-types"
 import { providerCatalogQuery, providersQuery, queryKeys } from "@/api/queries"
 import { EmptyState, ErrorState, LoadingState } from "@/components/page-state"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -21,18 +21,18 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea"
 import { WorkspaceHeader } from "@/components/workspace-header"
 
-type ProviderRequestPayload =
-  | {
-      id: string
-      source: "preset"
-      preset_id: string
-      name: string
-      base_url: string
-      bearer_token?: string
-      bearer_token_env?: string | null
-      http_headers?: Record<string, string>
-    }
-  | { id: string; source: "custom"; config: PlProviderConfig }
+type CredentialChange<T> = { op: "keep" | "clear" } | { op: "set"; value: T }
+type HeaderValues = Record<string, string>
+type CredentialChanges = {
+  bearer_token?: CredentialChange<string>
+  bearer_token_env?: CredentialChange<string>
+  http_headers?: CredentialChange<HeaderValues>
+  model_headers?: Record<string, CredentialChange<HeaderValues>>
+}
+type ProviderRequestPayload = { id: string; credentials?: CredentialChanges } & (
+  | { source: "preset"; preset_id: string; name: string; base_url: string }
+  | { source: "custom"; config: { name: string; base_url: string; protocol: string; catalog?: { models: CustomProviderModel[] } } }
+)
 
 export default function ProvidersPage() {
   const queryClient = useQueryClient()
@@ -49,7 +49,10 @@ export default function ProvidersPage() {
 
   const saveAll = async (nextProviders: ProviderRequestPayload[]) => {
     await api<ProvidersResponse>("/providers", { method: "PUT", ...jsonBody({ providers: nextProviders }) })
-    await queryClient.invalidateQueries({ queryKey: queryKeys.providers })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryKeys.providers }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.agentConfig }),
+    ])
   }
   const remove = async (index: number) => {
     const next = providers.data.providers.filter((_, candidate) => candidate !== index).map(providerRequest)
@@ -65,7 +68,7 @@ export default function ProvidersPage() {
     try {
       const result = await api<ProviderTestResponse>(`/providers/${encodeURIComponent(provider.id)}/test`, {
         method: "POST",
-        ...jsonBody({ model: provider.models[0]?.slug ?? null, reasoning_effort: null, deep: true }),
+        ...jsonBody({ model: null, reasoning_effort: null, deep: true }),
       })
       if (!result.ok) throw new Error(result.error || "Provider test failed")
       toast.success(`${provider.config.name} connected in ${result.latency_ms} ms`, {
@@ -83,20 +86,20 @@ export default function ProvidersPage() {
   return <div className="flex h-full min-h-0 flex-col bg-background">
     <WorkspaceHeader crumbs={[{ label: "Providers" }]} actions={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
     <div className="min-h-0 flex-1 overflow-auto"><div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 md:p-6">
-      <div><h2 className="text-base font-semibold">Provider instances</h2><p className="text-sm text-muted-foreground">Preset model, transport, capability, and request semantics come directly from PL.</p></div>
+      <div><h2 className="text-base font-semibold">Provider instances</h2><p className="text-sm text-muted-foreground">Manage account endpoints, credentials, and catalogs.</p></div>
       {providers.data.providers.length === 0
-        ? <EmptyState title="No providers configured" description="Create an instance from the PL catalog or provide a complete custom PL configuration." action={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
+        ? <EmptyState title="No providers configured" description="Create an account from a preset or define your own models." action={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
         : <>
         <div className="divide-y rounded-lg border md:hidden">{providers.data.providers.map((provider, index) => <div key={provider.id} className="space-y-2 p-3">
           <div className="flex items-center gap-3"><Avatar className="size-9 rounded-lg"><AvatarFallback className="rounded-lg">{provider.config.name.slice(0, 1).toUpperCase()}</AvatarFallback></Avatar><div className="min-w-0"><div className="text-sm font-medium">{provider.config.name}</div><div className="truncate text-xs text-muted-foreground">{provider.id} · {provider.config.base_url}</div></div></div>
-          <div className="flex items-center justify-between gap-2"><span className="min-w-0 truncate text-xs text-muted-foreground">{provider.models.length} models · {provider.models[0]?.binding.transport.protocol ?? "—"}</span><ProviderActions provider={provider} testing={testingId === provider.id} onInspect={() => setInspectingId(provider.id)} onTest={() => void testProvider(provider)} onEdit={() => setEditing(index)} onRemove={() => void remove(index)} /></div>
+          <div className="flex items-center justify-between gap-2"><span className="min-w-0 truncate text-xs text-muted-foreground">{provider.models.length} models · {provider.models[0]?.transport.protocol ?? "—"}</span><ProviderActions provider={provider} testing={testingId === provider.id} onInspect={() => setInspectingId(provider.id)} onTest={() => void testProvider(provider)} onEdit={() => setEditing(index)} onRemove={() => void remove(index)} /></div>
         </div>)}</div>
         <div className="hidden overflow-hidden rounded-lg border md:block"><Table><TableHeader><TableRow><TableHead>Provider</TableHead><TableHead>Transport</TableHead><TableHead className="hidden lg:table-cell">Models</TableHead><TableHead className="w-40 text-right">Actions</TableHead></TableRow></TableHeader><TableBody>{providers.data.providers.map((provider, index) => {
           const primaryModel = provider.models[0]
           return <TableRow key={provider.id}>
             <TableCell><div className="flex items-center gap-3"><Avatar className="size-9 rounded-lg"><AvatarFallback className="rounded-lg">{provider.config.name.slice(0, 1).toUpperCase()}</AvatarFallback></Avatar><div className="min-w-0"><span className="font-medium">{provider.config.name}</span><div className="max-w-72 truncate text-xs text-muted-foreground">{provider.id} · {provider.config.base_url}</div></div></div></TableCell>
-            <TableCell><span className="text-sm">{primaryModel?.binding.transport.protocol ?? "—"}</span><span className="block text-xs text-muted-foreground">{primaryModel?.binding.transport.default_connection_mode ?? "—"}</span></TableCell>
-            <TableCell className="hidden lg:table-cell"><span className="font-medium">{primaryModel?.slug ?? "—"}</span>{provider.models.length > 1 && <span className="ml-1 text-xs text-muted-foreground">+{provider.models.length - 1}</span>}</TableCell>
+            <TableCell><span className="text-sm">{primaryModel?.transport.protocol ?? "—"}</span><span className="block text-xs text-muted-foreground">{primaryModel?.transport.default_connection_mode ?? "—"}</span></TableCell>
+            <TableCell className="hidden lg:table-cell"><span className="font-medium">{primaryModel?.id ?? "—"}</span>{provider.models.length > 1 && <span className="ml-1 text-xs text-muted-foreground">+{provider.models.length - 1}</span>}</TableCell>
             <TableCell><ProviderActions provider={provider} testing={testingId === provider.id} onInspect={() => setInspectingId(provider.id)} onTest={() => void testProvider(provider)} onEdit={() => setEditing(index)} onRemove={() => void remove(index)} /></TableCell>
           </TableRow>
         })}</TableBody></Table></div></>}
@@ -121,23 +124,23 @@ function ProviderModels({ provider, onClose }: { provider: ProviderInstance | nu
   if (!provider) return null
   return <Sheet open onOpenChange={(open: boolean) => { if (!open) onClose() }}>
     <SheetContent className="w-full gap-0 sm:max-w-2xl">
-      <SheetHeader><SheetTitle>{provider.config.name} models</SheetTitle><SheetDescription>Effective model profiles and capabilities supplied by PL. {provider.models.length} models available.</SheetDescription></SheetHeader>
+      <SheetHeader><SheetTitle>{provider.config.name} models</SheetTitle><SheetDescription>Resolved model profiles and capabilities. {provider.models.length} models available.</SheetDescription></SheetHeader>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-5">
-        {provider.models.length === 0 && <EmptyState title="No models available" description="Check the PL provider catalog or custom model configuration." />}
-        {provider.models.map((model) => <section key={model.slug} className="space-y-3 rounded-lg border p-4">
-          <div><h3 className="text-sm font-semibold">{model.display_name}</h3><p className="font-mono text-xs text-muted-foreground">{model.slug}</p>{model.description && <p className="mt-1 text-xs text-muted-foreground">{model.description}</p>}</div>
+        {provider.models.length === 0 && <EmptyState title="No models available" description="Check the account catalog or custom model declarations." />}
+        {provider.models.map((model) => <section key={model.id} className="space-y-3 rounded-lg border p-4">
+          <div><h3 className="text-sm font-semibold">{model.display_name}</h3><p className="font-mono text-xs text-muted-foreground">{model.id}</p>{model.description && <p className="mt-1 text-xs text-muted-foreground">{model.description}</p>}</div>
           <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-            <ModelFact label="API" value={model.binding.transport.protocol} />
-            <ModelFact label="Connection" value={model.binding.transport.default_connection_mode} />
+            <ModelFact label="API" value={model.transport.protocol} />
+            <ModelFact label="Connection" value={model.transport.default_connection_mode} />
             <ModelFact label="Context" value={model.context_window?.toLocaleString() ?? "—"} />
             <ModelFact label="Max output" value={model.max_output_tokens?.toLocaleString() ?? "—"} />
           </dl>
           <div className="flex flex-wrap gap-1.5 text-xs text-muted-foreground">
-            <span>Input: {model.capabilities.input.map((input) => input.modality).join(", ") || "—"}</span>
+            <span>Input: {model.capabilities.input.join(", ") || "—"}</span>
             <span>· Output: {model.capabilities.output.join(", ") || "—"}</span>
             {model.capabilities.reasoning && <span>· Reasoning</span>}
             {model.capabilities.web_search && <span>· Web search</span>}
-            {model.capabilities.tools.function_calling && <span>· Tools</span>}
+            {model.capabilities.function_calling && <span>· Tools</span>}
           </div>
         </section>)}
       </div>
@@ -162,9 +165,12 @@ interface ProviderForm {
   bearerToken: string
   clearBearerToken: boolean
   bearerTokenEnv: string
+  clearEnv: boolean
   headersText: string
   clearHeaders: boolean
-  customConfig: string
+  protocol: string
+  customModels: string
+  modelHeadersText: string
 }
 
 function ProviderEditor({ catalog, response, index, onClose, onSave }: {
@@ -180,55 +186,40 @@ function ProviderEditor({ catalog, response, index, onClose, onSave }: {
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
   const preset = catalog.presets.find((candidate) => candidate.id === form.presetId)
+  const update = (fields: Partial<ProviderForm>) => setForm((current) => ({ ...current, ...fields }))
 
   const chooseSource = (value: string) => {
-    if (value === "custom") {
-      setForm((current) => ({ ...current, source: "custom", presetId: "", customConfig: current.source === "custom" ? current.customConfig : customTemplate(current) }))
-      return
-    }
     const next = catalog.presets.find((candidate) => candidate.id === value)
-    if (!next) return
-    setForm((current) => ({
-      ...current,
-      source: "preset",
-      id: uniqueProviderId(next.id, response.providers, index),
-      presetId: next.id,
-      name: next.display_name,
-      baseUrl: next.base_url,
-      bearerTokenEnv: next.credential?.env_var || "",
-      bearerToken: "",
-      clearBearerToken: false,
-      headersText: "",
-      clearHeaders: false,
-    }))
+    update({ ...emptyCredentialFields, source: next ? "preset" : "custom", presetId: next?.id ?? "", customModels: "",
+      id: existing?.id ?? uniqueProviderId(next?.id ?? "custom", response.providers, index),
+      name: next?.display_name ?? "Custom provider", baseUrl: next?.base_url ?? form.baseUrl,
+      protocol: next?.protocol ?? form.protocol, bearerTokenEnv: next?.credential.env_var ?? "" })
   }
 
   const submit = async () => {
     setError("")
-    if (!form.id.trim()) return setError("Provider ID is required.")
-    let provider: ProviderRequestPayload
-    if (form.source === "preset") {
-      if (!form.presetId || !form.name.trim() || !form.baseUrl.trim()) return setError("Preset, name, and base URL are required.")
-      const headers = parseHeaders(form.headersText)
-      if (headers.error) return setError(headers.error)
-      provider = {
-        id: form.id.trim(),
-        source: "preset",
-        preset_id: form.presetId,
-        name: form.name.trim(),
-        base_url: form.baseUrl.trim(),
-        ...(form.clearBearerToken ? { bearer_token: "" } : form.bearerToken ? { bearer_token: form.bearerToken } : {}),
-        bearer_token_env: form.bearerTokenEnv || null,
-        ...(form.clearHeaders ? { http_headers: {} } : headers.value ? { http_headers: headers.value } : {}),
-      }
-    } else {
-      const config = parseProviderConfig(form.customConfig)
-      if (config.error) return setError(config.error)
-      provider = { id: form.id.trim(), source: "custom", config: config.value as PlProviderConfig }
-    }
+    if (!form.id.trim() || !form.name.trim() || !form.baseUrl.trim()) return setError("ID, display name, and base URL are required.")
     setSaving(true)
     try {
-      await onSave(provider)
+      const headers = form.headersText.trim() && !form.clearHeaders ? parseHeaders(JSON.parse(form.headersText)) : undefined
+      const modelHeaders = form.modelHeadersText.trim() ? parseModelHeaderChanges(JSON.parse(form.modelHeadersText)) : undefined
+      const credentials: CredentialChanges = {
+        bearer_token: credentialChange(form.clearBearerToken, form.bearerToken || undefined),
+        bearer_token_env: credentialChange(form.clearEnv, form.bearerTokenEnv.trim() || undefined),
+        http_headers: credentialChange(form.clearHeaders, headers),
+        model_headers: modelHeaders,
+      }
+      const shared = { id: form.id.trim(), credentials }
+      const name = form.name.trim()
+      const base_url = form.baseUrl.trim()
+      if (form.source === "preset") {
+        await onSave({ ...shared, source: "preset", preset_id: form.presetId, name, base_url })
+      } else {
+        if (!form.protocol.trim()) throw new Error("Protocol is required.")
+        const models = form.customModels.trim() ? parseModels(JSON.parse(form.customModels)) : undefined
+        if (!existing && !models?.length) throw new Error("Declare at least one custom model.")
+        await onSave({ ...shared, source: "custom", config: { name, base_url, protocol: form.protocol.trim(), ...(models && { catalog: { models } }) } })
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -238,97 +229,85 @@ function ProviderEditor({ catalog, response, index, onClose, onSave }: {
 
   return <Sheet open onOpenChange={(open: boolean) => { if (!open) onClose() }}>
     <SheetContent className="w-full gap-0 sm:max-w-2xl">
-      <SheetHeader><SheetTitle>{existing ? `Edit ${existing.config.name}` : "Add provider"}</SheetTitle><SheetDescription>Preset semantics are immutable PL catalog values. Custom providers use a complete PL ProviderConfig document.</SheetDescription></SheetHeader>
+      <SheetHeader><SheetTitle>{existing ? `Edit ${existing.config.name}` : "Add provider"}</SheetTitle><SheetDescription>Configure the account endpoint and credentials.</SheetDescription></SheetHeader>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2"><FieldGroup className="grid sm:grid-cols-2">
-        <Field><FieldLabel>Source</FieldLabel><Select value={form.source === "preset" ? form.presetId : "custom"} onValueChange={chooseSource}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{catalog.presets.map((item) => <SelectItem key={item.id} value={item.id}>{item.display_name}</SelectItem>)}<SelectItem value="custom">Custom PL configuration</SelectItem></SelectGroup></SelectContent></Select></Field>
-        <Field><FieldLabel htmlFor="provider-id">Provider ID</FieldLabel><Input id="provider-id" value={form.id} onChange={(event) => setForm({ ...form, id: event.target.value })} /></Field>
-        {form.source === "preset" ? <>
-          <Field><FieldLabel htmlFor="provider-name">Display name</FieldLabel><Input id="provider-name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></Field>
-          <Field><FieldLabel htmlFor="provider-url">Base URL override</FieldLabel><Input id="provider-url" value={form.baseUrl} onChange={(event) => setForm({ ...form, baseUrl: event.target.value })} /></Field>
-          <Field><FieldLabel htmlFor="provider-api-key">{preset?.credential?.label || "API key"}</FieldLabel><Input id="provider-api-key" type="password" value={form.bearerToken} disabled={form.clearBearerToken} onChange={(event) => setForm({ ...form, bearerToken: event.target.value })} placeholder={existing?.has_api_key ? "Leave blank to keep existing" : "Optional when env is set"} /><FieldDescription>Write-only; blank keeps the saved token.</FieldDescription></Field>
-          <Field><FieldLabel htmlFor="provider-api-env">Credential environment</FieldLabel><Input id="provider-api-env" value={form.bearerTokenEnv} onChange={(event) => setForm({ ...form, bearerTokenEnv: event.target.value })} /></Field>
-          <Field className="sm:col-span-2" orientation="horizontal"><Checkbox id="clear-token" checked={form.clearBearerToken} onCheckedChange={(checked: boolean | "indeterminate") => setForm({ ...form, clearBearerToken: checked === true, bearerToken: checked === true ? "" : form.bearerToken })} /><FieldLabel htmlFor="clear-token">Clear saved API key</FieldLabel></Field>
-          <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-headers">HTTP headers (write-only JSON)</FieldLabel><Textarea id="provider-headers" className="min-h-24 font-mono text-xs" value={form.headersText} disabled={form.clearHeaders} onChange={(event) => setForm({ ...form, headersText: event.target.value })} placeholder={existing?.has_http_headers ? "Leave blank to keep existing headers" : '{"x-provider-feature":"value"}'} /></Field>
-          <Field className="sm:col-span-2" orientation="horizontal"><Checkbox id="clear-headers" checked={form.clearHeaders} onCheckedChange={(checked: boolean | "indeterminate") => setForm({ ...form, clearHeaders: checked === true, headersText: checked === true ? "" : form.headersText })} /><FieldLabel htmlFor="clear-headers">Clear saved headers</FieldLabel></Field>
-        </> : <Field className="sm:col-span-2"><FieldLabel htmlFor="custom-provider-config">PL ProviderConfig JSON</FieldLabel><Textarea id="custom-provider-config" className="min-h-96 font-mono text-xs" value={form.customConfig} onChange={(event) => setForm({ ...form, customConfig: event.target.value })} /><FieldDescription>The server passes this object directly to PL validation. Include bearer_token or http_headers here only when setting or clearing them.</FieldDescription></Field>}
+        <Field><FieldLabel>Source</FieldLabel><Select value={form.source === "preset" ? form.presetId : "custom"} onValueChange={chooseSource}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{form.presetId && !preset && <SelectItem value={form.presetId}>{form.presetId}</SelectItem>}{catalog.presets.map((item) => <SelectItem key={item.id} value={item.id}>{item.display_name}</SelectItem>)}<SelectItem value="custom">Custom account</SelectItem></SelectGroup></SelectContent></Select></Field>
+        <Field><FieldLabel htmlFor="provider-id">Provider ID</FieldLabel><Input id="provider-id" value={form.id} disabled={existing !== null} onChange={(event) => update({ id: event.target.value })} /></Field>
+        <Field><FieldLabel htmlFor="provider-name">Display name</FieldLabel><Input id="provider-name" value={form.name} onChange={(event) => update({ name: event.target.value })} /></Field>
+        <Field><FieldLabel htmlFor="provider-url">Base URL override</FieldLabel><Input id="provider-url" value={form.baseUrl} onChange={(event) => update({ baseUrl: event.target.value, ...(!existing && preset && form.bearerTokenEnv === preset.credential.env_var && event.target.value !== preset.base_url && { bearerTokenEnv: "" }) })} /></Field>
+        {form.source === "custom" && <>
+          <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-protocol">Protocol</FieldLabel><Input id="provider-protocol" list="provider-protocols" value={form.protocol} onChange={(event) => update({ protocol: event.target.value })} /><datalist id="provider-protocols">{[...new Set(catalog.presets.map((item) => item.protocol))].map((protocol) => <option key={protocol} value={protocol} />)}</datalist></Field>
+          <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-custom-models">Custom model declarations (JSON)</FieldLabel><Textarea id="provider-custom-models" className="min-h-28 font-mono text-xs" placeholder={'[{"id":"my-model"}]'} value={form.customModels} onChange={(event) => update({ customModels: event.target.value })} /><FieldDescription>Submit the full custom model list to replace it. Leave blank to keep existing declarations. Models accept optional metadata and options objects.</FieldDescription></Field>
+        </>}
+        <Field><FieldLabel htmlFor="provider-api-key">{preset?.credential.label || "API key"}</FieldLabel><Input id="provider-api-key" type="password" value={form.bearerToken} disabled={form.clearBearerToken} onChange={(event) => update({ bearerToken: event.target.value })} placeholder={existing?.has_api_key ? "Credential available" : undefined} /></Field>
+        <Field><FieldLabel htmlFor="provider-api-env">Credential environment</FieldLabel><Input id="provider-api-env" value={form.bearerTokenEnv} disabled={form.clearEnv} onChange={(event) => update({ bearerTokenEnv: event.target.value })} placeholder={existing?.has_bearer_token_env ? "Reference saved" : undefined} /></Field>
+        <Field orientation="horizontal"><Checkbox id="clear-token" checked={form.clearBearerToken} onCheckedChange={(checked: boolean | "indeterminate") => update({ clearBearerToken: checked === true })} /><FieldLabel htmlFor="clear-token">Clear saved API key</FieldLabel></Field>
+        <Field orientation="horizontal"><Checkbox id="clear-env" checked={form.clearEnv} onCheckedChange={(checked: boolean | "indeterminate") => update({ clearEnv: checked === true })} /><FieldLabel htmlFor="clear-env">Clear saved environment reference</FieldLabel></Field>
+        <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-headers">HTTP headers (write-only JSON)</FieldLabel><Textarea id="provider-headers" className="min-h-24 font-mono text-xs" value={form.headersText} disabled={form.clearHeaders} onChange={(event) => update({ headersText: event.target.value })} placeholder={existing?.has_http_headers ? "Headers saved" : '{"x-provider-feature":"value"}'} /></Field>
+        <Field className="sm:col-span-2" orientation="horizontal"><Checkbox id="clear-headers" checked={form.clearHeaders} onCheckedChange={(checked: boolean | "indeterminate") => update({ clearHeaders: checked === true })} /><FieldLabel htmlFor="clear-headers">Clear saved headers</FieldLabel></Field>
+        <Field className="sm:col-span-2"><FieldLabel htmlFor="model-headers">Model header changes (write-only JSON)</FieldLabel><Textarea id="model-headers" className="min-h-24 font-mono text-xs" value={form.modelHeadersText} onChange={(event) => update({ modelHeadersText: event.target.value })} placeholder={'{"my-model":{"op":"clear"}}'} /><FieldDescription>{existing?.models_with_headers?.length ? `Headers saved for ${existing.models_with_headers.join(", ")}. ` : ""}Use set or clear operations for manually declared models.</FieldDescription></Field>
       </FieldGroup>{error && <Alert variant="destructive" className="mt-4"><AlertDescription>{error}</AlertDescription></Alert>}</div>
       <SheetFooter className="border-t"><Button variant="outline" onClick={onClose}>Cancel</Button><Button disabled={saving} onClick={() => void submit()}>{saving ? <Spinner data-icon="inline-start" /> : existing ? <Check data-icon="inline-start" /> : <Plus data-icon="inline-start" />}{saving ? "Saving…" : "Save provider"}</Button></SheetFooter>
     </SheetContent>
   </Sheet>
 }
 
+const emptyCredentialFields = {
+  bearerToken: "", clearBearerToken: false, bearerTokenEnv: "", clearEnv: false,
+  headersText: "", clearHeaders: false, modelHeadersText: "",
+}
+
 function formFromProvider(catalog: ProviderCatalog, response: ProvidersResponse, provider: ProviderInstance | null, index: number | "new"): ProviderForm {
-  if (!provider) {
-    const preset = catalog.presets[0]
-    return {
-      source: preset ? "preset" : "custom",
-      id: preset ? uniqueProviderId(preset.id, response.providers, index) : "custom",
-      presetId: preset?.id || "",
-      name: preset?.display_name || "Custom Provider",
-      baseUrl: preset?.base_url || "",
-      bearerToken: "",
-      clearBearerToken: false,
-      bearerTokenEnv: preset?.credential?.env_var || "",
-      headersText: "",
-      clearHeaders: false,
-      customConfig: "{}",
-    }
-  }
-  const presetId = provider.config.preset || ""
+  const preset = provider ? undefined : catalog.presets[0]
+  const presetId = provider?.config.preset ?? preset?.id ?? ""
   return {
+    ...emptyCredentialFields,
     source: presetId ? "preset" : "custom",
-    id: provider.id,
+    id: provider?.id ?? uniqueProviderId(presetId || "custom", response.providers, index),
     presetId,
-    name: provider.config.name,
-    baseUrl: provider.config.base_url,
-    bearerToken: "",
-    clearBearerToken: false,
-    bearerTokenEnv: provider.config.bearer_token_env || "",
-    headersText: "",
-    clearHeaders: false,
-    customConfig: JSON.stringify(provider.config, null, 2),
+    name: provider?.config.name ?? preset?.display_name ?? "Custom provider",
+    baseUrl: provider?.config.base_url ?? preset?.base_url ?? "",
+    bearerTokenEnv: preset?.credential.env_var ?? "",
+    protocol: provider?.config.protocol ?? preset?.protocol ?? "open_ai_compatible",
+    customModels: "",
   }
 }
 
-function providerRequest(provider: ProviderInstance): ProviderRequestPayload {
-  if (provider.config.preset) {
-    return {
-      id: provider.id,
-      source: "preset",
-      preset_id: provider.config.preset,
-      name: provider.config.name,
-      base_url: provider.config.base_url,
-      bearer_token_env: provider.config.bearer_token_env,
-    }
-  }
-  return { id: provider.id, source: "custom", config: provider.config }
+function providerRequest({ id, config }: ProviderInstance): ProviderRequestPayload {
+  const { name, base_url, preset, protocol } = config
+  return preset ? { id, source: "preset", preset_id: preset, name, base_url } : { id, source: "custom", config: { name, base_url, protocol } }
 }
 
-function customTemplate(form: ProviderForm) {
-  return JSON.stringify({ name: form.name || "Custom Provider", base_url: form.baseUrl, capabilities: { source: "preset_defaults" }, catalog: { source: "explicit", models: [] } }, null, 2)
+function credentialChange<T>(clear: boolean, value?: T): CredentialChange<T> | undefined {
+  if (clear) return { op: "clear" }
+  if (value !== undefined) return { op: "set", value }
 }
 
-function parseProviderConfig(value: string): { value?: PlProviderConfig; error?: string } {
-  try {
-    const parsed = JSON.parse(value) as unknown
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") return { error: "PL ProviderConfig JSON must be an object." }
-    return { value: parsed as PlProviderConfig }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "Invalid PL ProviderConfig JSON" }
-  }
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function parseHeaders(value: string): { value?: Record<string, string>; error?: string } {
-  if (!value.trim()) return {}
-  try {
-    const parsed = JSON.parse(value) as unknown
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") return { error: "HTTP headers JSON must be an object." }
-    const entries = Object.entries(parsed)
-    if (entries.some(([name, header]) => !name.trim() || typeof header !== "string")) return { error: "HTTP header names must be non-empty and values must be strings." }
-    return { value: Object.fromEntries(entries) as Record<string, string> }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "Invalid HTTP headers JSON" }
+function parseHeaders(value: unknown): HeaderValues {
+  if (!isObject(value) || !Object.keys(value).length || Object.values(value).some((header) => typeof header !== "string")) {
+    throw new Error("Headers must be a non-empty JSON object with string values.")
   }
+  return value as HeaderValues
+}
+
+function parseModelHeaderChanges(value: unknown): Record<string, CredentialChange<HeaderValues>> {
+  if (!isObject(value)) throw new Error("Enter a JSON object keyed by model ID.")
+  return Object.fromEntries(Object.entries(value).map(([id, change]) => {
+    if (isObject(change) && change.op === "set") return [id, { op: "set", value: parseHeaders(change.value) }]
+    if (isObject(change) && change.op === "clear") return [id, { op: "clear" }]
+    throw new Error("Each model header change must use a set or clear operation.")
+  }))
+}
+
+function parseModels(value: unknown): CustomProviderModel[] {
+  if (!Array.isArray(value) || value.some((model) => !isObject(model) || typeof model.id !== "string" || !model.id.trim())) {
+    throw new Error("Enter a JSON array of models with an ID for each entry.")
+  }
+  return value as CustomProviderModel[]
 }
 
 function uniqueProviderId(base: string, providers: ProviderInstance[], editing: number | "new") {

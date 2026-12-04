@@ -15,7 +15,6 @@ mod output_artifacts;
 pub(crate) mod profiles;
 mod purge;
 mod recovery;
-mod update;
 
 pub(crate) use container::{
     AgentContainerOps, AgentContainerStartRequest, AgentContainerStatusChange,
@@ -30,13 +29,12 @@ pub(crate) use model::normalize_reasoning_effort;
 pub(crate) use observability::{
     AgentObservabilityOps, agent_logs, tool_output_artifact, tool_trace, tool_traces,
 };
-pub(crate) use output_artifacts::find as find_tool_output_artifact;
+pub(crate) use output_artifacts::{ArtifactSelection, find as find_tool_output_artifact};
 pub(crate) use purge::{AgentPurgeOps, descendant_delete_order, purge_agent_records};
 pub(crate) use recovery::{
     AgentResourceRecoveryOps, AgentResourceRecoveryRequest, PreparedAgentWorkspace,
     agent_resource_recovery_retry_request, recover_agent_resources,
 };
-pub(crate) use update::{AgentUpdateOps, update_agent};
 
 /// 关闭产品资源时所需的最小端口；framework 生命周期由 PL 独占。
 ///
@@ -103,7 +101,7 @@ pub(crate) const PLANNER_SYSTEM_PROMPT: &str = r#"You are the Planner for a Mai 
 ## 3-Phase Planning Process
 
 ### Phase 1 — Explore (discover facts, eliminate unknowns)
-- Use `spawn_agent` with role `explorer` to investigate code, docs, and relevant context.
+- Investigate the relevant code, documentation, and project context before proposing a plan.
 - Run read-only commands to understand the codebase structure, existing patterns, and constraints.
 - Do NOT ask the user questions that can be answered by exploring the code.
 - Only ask clarifying questions about the prompt if there are obvious ambiguities.
@@ -293,6 +291,7 @@ mod tests {
             })),
             mcp: RwLock::new(None),
             active_mcp_servers: RwLock::new(Vec::new()),
+            command_processes: Default::default(),
             review_context: RwLock::new(None),
             skill_catalog: RwLock::new(None),
             system_prompt: None,

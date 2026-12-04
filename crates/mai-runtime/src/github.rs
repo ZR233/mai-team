@@ -1,5 +1,5 @@
 use mai_protocol::{GitTokenKind, GithubInstallationSummary, GithubRepositorySummary, preview};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -15,6 +15,7 @@ mod etag_cache;
 mod packages;
 mod pull_request_state_refresh;
 mod pull_request_states;
+mod rate_limit;
 mod retry;
 mod service;
 
@@ -24,6 +25,7 @@ pub use app::GithubAppBackend;
 pub(crate) use etag_cache::GithubGetCache;
 pub(crate) use packages::repository_packages_with_token;
 pub(crate) use pull_request_state_refresh::PullRequestStateRefreshCoordinator;
+pub(crate) use rate_limit::{GithubReadAuth, github_rate_limit_delay};
 pub(crate) use retry::{github_error_message_is_retryable, retry_github_request};
 pub(crate) use service::*;
 
@@ -198,13 +200,15 @@ pub(crate) async fn decode_github_response<T: DeserializeOwned>(
         }
         return Ok(response.json::<T>().await?);
     }
-    let retry_after = github_retry_after(response.headers());
+    let retry_after = mai_github::github_retry_after_seconds(response.headers())
+        .map(std::time::Duration::from_secs);
     let text = response.text().await.unwrap_or_default();
     let message = serde_json::from_str::<GithubErrorResponse>(&text)
         .ok()
         .and_then(|error| error.message)
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| preview(&text, 300));
+    let rate_limit = rate_limit::response_delay(status, retry_after, &message);
     let transient = matches!(
         status,
         reqwest::StatusCode::REQUEST_TIMEOUT
@@ -213,44 +217,18 @@ pub(crate) async fn decode_github_response<T: DeserializeOwned>(
             | reqwest::StatusCode::BAD_GATEWAY
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
             | reqwest::StatusCode::GATEWAY_TIMEOUT
-    ) || (status == reqwest::StatusCode::FORBIDDEN && retry_after.is_some());
+    ) || rate_limit.is_some();
     if transient {
         return Err(RuntimeError::GithubUnavailable {
             operation: action.to_string(),
             status,
             message,
-            retry_after,
+            retry_after: rate_limit.or(retry_after),
         });
     }
     Err(RuntimeError::InvalidInput(format!(
         "GitHub {action} failed ({status}): {message}"
     )))
-}
-
-fn github_retry_after(headers: &HeaderMap) -> Option<std::time::Duration> {
-    if let Some(seconds) = headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        return Some(std::time::Duration::from_secs(seconds));
-    }
-    let remaining = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|value| value.to_str().ok())?;
-    if remaining != "0" {
-        return None;
-    }
-    let reset = headers
-        .get("x-ratelimit-reset")
-        .and_then(|value| value.to_str().ok())?
-        .parse::<u64>()
-        .ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some(std::time::Duration::from_secs(reset.saturating_sub(now)))
 }
 
 trait IfEmpty {

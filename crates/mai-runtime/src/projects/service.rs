@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::github::{VerifiedGithubRepository, github_clone_url};
-use crate::state::{ProjectRecord, RuntimeState};
+use crate::state::{AgentRecord, ProjectRecord, RuntimeState};
 use crate::{Result, RuntimeError};
 use mai_protocol::{
     AgentId, AgentModelPreference, AgentRole, AgentSummary, CreateProjectRequest,
@@ -133,7 +133,14 @@ pub(crate) async fn get_project(
 ) -> Result<ProjectDetail> {
     let project = project(state, project_id).await?;
     let summary = project.summary.read().await.clone();
-    let agents = project_agents(state, project_id).await;
+    let agents = {
+        let agents = state.agents.read().await;
+        project_agent_summaries(
+            agents.values().filter(|agent| agent.is_registered()),
+            project_id,
+        )
+        .await
+    };
     let status = if summary.status == ProjectStatus::Ready {
         "ready"
     } else {
@@ -294,8 +301,15 @@ pub(crate) async fn project_agents(
     project_id: ProjectId,
 ) -> Vec<AgentSummary> {
     let agents = state.agents.read().await;
+    project_agent_summaries(agents.values(), project_id).await
+}
+
+async fn project_agent_summaries<'a>(
+    agents: impl Iterator<Item = &'a Arc<AgentRecord>>,
+    project_id: ProjectId,
+) -> Vec<AgentSummary> {
     let mut summaries = Vec::new();
-    for agent in agents.values() {
+    for agent in agents {
         let summary = agent.summary.read().await.clone();
         if summary.project_id == Some(project_id) {
             summaries.push(summary);

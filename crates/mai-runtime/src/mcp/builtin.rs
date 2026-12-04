@@ -1,19 +1,11 @@
 //! mai 产品内置 MCP server 目录与可用性计算。
 //!
-//! PL 只提供连接配置值对象、校验与运行时；内置目录、凭据选择与产品开关属于 mai
-//! 策略，因此在此维护固定的 Zhipu Coding Plan 四个 server，并复用
-//! `pl_tool::mcp::config` 的数据类型与校验，不引用产品外部模块。
-
 use std::collections::BTreeMap;
 
-use pl_model::config::{AgentModelConfig, ProviderConfig};
-use pl_protocol::{PureError, Result};
-use pl_tool::approval::ToolEffect;
-use pl_tool::mcp::config::{
-    EffectiveMcpServerConfig, McpServerConfig, McpServerMutationPolicy, McpServerSourceKind,
-    McpServerStatusKind, McpServerTransport,
-};
+use any_agent::model::{AccountConfig, AgentModelConfig};
+use mai_protocol::{McpServerConfig, McpServerTransport};
 
+use super::config::{EffectiveMcpServer, McpAvailability};
 use crate::config::MaiBuiltinMcpServerState;
 
 /// mai 固定的内置 MCP server 定义。
@@ -23,8 +15,6 @@ struct BuiltinMcpServerDefinition {
     url: Option<&'static str>,
     command: Option<&'static str>,
     args: &'static [&'static str],
-    source_detail: &'static str,
-    tool_effect: Option<ToolEffect>,
     env: &'static [(&'static str, &'static str)],
     credential_env_var: Option<&'static str>,
     startup_timeout_secs: Option<u64>,
@@ -44,8 +34,6 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
         url: Some("https://open.bigmodel.cn/api/mcp/web_search_prime/mcp"),
         command: None,
         args: &[],
-        source_detail: "Zhipu Coding Plan",
-        tool_effect: Some(ToolEffect::Read),
         env: &[],
         credential_env_var: None,
         startup_timeout_secs: None,
@@ -57,8 +45,6 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
         url: Some("https://open.bigmodel.cn/api/mcp/web_reader/mcp"),
         command: None,
         args: &[],
-        source_detail: "Zhipu Coding Plan",
-        tool_effect: Some(ToolEffect::Read),
         env: &[],
         credential_env_var: None,
         startup_timeout_secs: None,
@@ -70,8 +56,6 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
         url: Some("https://open.bigmodel.cn/api/mcp/zread/mcp"),
         command: None,
         args: &[],
-        source_detail: "Zhipu Coding Plan",
-        tool_effect: Some(ToolEffect::Read),
         env: &[],
         credential_env_var: None,
         startup_timeout_secs: None,
@@ -83,8 +67,6 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
         url: None,
         command: Some("npx"),
         args: &["-y", "@z_ai/mcp-server"],
-        source_detail: "Zhipu Coding Plan",
-        tool_effect: Some(ToolEffect::Read),
         env: &[
             ("Z_AI_MODE", "ZHIPU"),
             // npm server 默认 32768，会显著放大简单图片冒烟的延迟和上下文。
@@ -99,113 +81,47 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
     },
 ];
 
-/// 判断 id 是否属于 mai 固定的内置 MCP server。
-pub(super) fn is_builtin_server_id(server_id: &str) -> bool {
-    BUILTIN_MCP_SERVERS
-        .iter()
-        .any(|definition| definition.id == server_id)
-}
-
-/// 校验用户自建 MCP server：id 不得占用内置名，配置需通过 PL 校验。
-pub(super) fn validate_user_servers(servers: &BTreeMap<String, McpServerConfig>) -> Result<()> {
-    for (server_id, server) in servers {
-        if is_builtin_server_id(server_id) {
-            return Err(PureError::ConfigError(format!(
-                "mcp server id '{server_id}' is reserved for a built-in server"
-            )));
-        }
-        server.validate(server_id)?;
-    }
-    Ok(())
-}
-
-/// 合并用户 server 与内置 server，计算产品可见的有效配置与状态。
+/// 用产品开关和当前账户凭据计算内置服务器的连接状态。
 pub(super) fn effective_servers(
-    user_servers: &BTreeMap<String, McpServerConfig>,
     builtin_states: &BTreeMap<String, MaiBuiltinMcpServerState>,
     models: &AgentModelConfig,
-) -> BTreeMap<String, EffectiveMcpServerConfig> {
-    let mut servers = BTreeMap::new();
-    for (server_id, server) in user_servers {
-        let status_kind = if server.enabled {
-            McpServerStatusKind::Enabled
-        } else {
-            McpServerStatusKind::Disabled
-        };
-        servers.insert(
-            server_id.clone(),
-            EffectiveMcpServerConfig {
-                id: server_id.clone(),
-                config: server.clone(),
-                source_kind: McpServerSourceKind::User,
-                source_label: "User".to_string(),
-                source_detail: None,
-                status_kind,
-                status_message: None,
-                mutation_policy: McpServerMutationPolicy::UserEditable,
-                bearer_token: None,
-                tool_effect: None,
-            },
-        );
-    }
-
+) -> BTreeMap<String, EffectiveMcpServer> {
     let token = resolve_zhipu_token(models);
-    for definition in BUILTIN_MCP_SERVERS {
-        let enabled = builtin_states
-            .get(definition.id)
-            .is_none_or(|state| state.enabled);
-        let status_kind = if !enabled {
-            McpServerStatusKind::Disabled
-        } else if token.is_some() {
-            McpServerStatusKind::Enabled
-        } else {
-            McpServerStatusKind::MissingCredential
-        };
-        servers.insert(
-            definition.id.to_string(),
-            EffectiveMcpServerConfig {
-                id: definition.id.to_string(),
-                config: definition.config(token.as_deref()),
-                source_kind: McpServerSourceKind::BuiltIn,
-                source_label: "Built-in".to_string(),
-                source_detail: Some(definition.source_detail.to_string()),
-                status_kind,
-                status_message: status_message(status_kind),
-                mutation_policy: McpServerMutationPolicy::LockedIdentity,
-                bearer_token: token.clone(),
-                tool_effect: definition.tool_effect,
-            },
-        );
-    }
-    servers
-}
-
-fn status_message(status_kind: McpServerStatusKind) -> Option<String> {
-    match status_kind {
-        McpServerStatusKind::Enabled => {
-            Some("Using the configured Zhipu Coding Plan or Zhipu provider token".to_string())
-        }
-        McpServerStatusKind::MissingCredential => Some(
-            "Configure a Zhipu Coding Plan or Zhipu provider token to enable this server"
-                .to_string(),
-        ),
-        McpServerStatusKind::Disabled => None,
-    }
+    BUILTIN_MCP_SERVERS
+        .iter()
+        .map(|definition| {
+            let enabled = builtin_states
+                .get(definition.id)
+                .is_none_or(|state| state.enabled);
+            let availability = if !enabled {
+                McpAvailability::Disabled
+            } else if token.is_some() {
+                McpAvailability::Ready
+            } else {
+                McpAvailability::MissingCredential
+            };
+            let config = definition.config(token.as_deref());
+            (
+                definition.id.to_owned(),
+                EffectiveMcpServer::new(definition.id, config, "builtIn", availability),
+            )
+        })
+        .collect()
 }
 
 /// 按 preset 优先、端点兜底的顺序选择唯一的 Zhipu 凭据。
 fn resolve_zhipu_token(models: &AgentModelConfig) -> Option<String> {
     models
-        .providers
+        .accounts
         .values()
         .filter(|provider| {
             provider
-                .preset_id()
+                .template_id()
                 .is_some_and(|preset| ZHIPU_PRESET_IDS.contains(&preset.as_str()))
         })
-        .find_map(ProviderConfig::resolved_bearer_token)
+        .find_map(AccountConfig::resolved_bearer_token)
         .or_else(|| {
-            models.providers.values().find_map(|provider| {
+            models.accounts.values().find_map(|provider| {
                 let matches_endpoint = reqwest::Url::parse(&provider.base_url)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_string))
@@ -235,12 +151,12 @@ impl BuiltinMcpServerDefinition {
             env,
             cwd: None,
             url: self.url.map(ToOwned::to_owned),
-            bearer_token_env_var: None,
+            bearer_token: token.map(ToOwned::to_owned),
             headers: BTreeMap::new(),
             startup_timeout_secs: self.startup_timeout_secs,
             tool_timeout_secs: self.tool_timeout_secs,
             enabled_tools: None,
-            disabled_tools: Vec::new(),
+            ..Default::default()
         }
     }
 }

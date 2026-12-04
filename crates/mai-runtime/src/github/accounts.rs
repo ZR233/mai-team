@@ -28,6 +28,7 @@ pub(crate) struct VerifiedGithubRepository {
 pub(crate) struct GitAccountToken {
     pub(crate) token: String,
     pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) installation_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -321,6 +322,7 @@ impl GitAccountService {
             return Ok(GitAccountToken {
                 token: response.token,
                 expires_at: Some(response.expires_at),
+                installation_id: Some(installation_id),
             });
         }
         let token = self
@@ -332,6 +334,7 @@ impl GitAccountService {
         Ok(GitAccountToken {
             token,
             expires_at: None,
+            installation_id: None,
         })
     }
 }

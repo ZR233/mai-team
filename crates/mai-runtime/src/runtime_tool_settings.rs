@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 
+use any_agent::model::{AgentRoleId, ResolvedModelRoute, WebSearchContextSize};
 use futures::stream::{FuturesUnordered, StreamExt};
 use mai_protocol::{
     BuiltinMcpServersRequest, McpServerAggregate, McpServerConfig, McpServerDescriptor,
     McpServerPublicConfig, McpServerScope, McpServerSecretClearRequest, McpServersConfigRequest,
     McpServersResponse, WebSearchLocationSettings, WebSearchSettings, WebSearchSettingsResponse,
 };
-use pl_model::config::AgentRoleId;
-use pl_model::config::ResolvedModelRoute;
-use pl_protocol::WebSearchContextSize;
-use pl_protocol::search::{WebSearchConfig, WebSearchLocation, WebSearchMode};
-use pl_tool::mcp::config::{McpServerSourceKind, McpServerStatusKind};
+
+mod search;
+use crate::mcp::McpAvailability;
+pub(crate) use search::SearchBinding;
+pub use search::WebSearchConfig;
+use search::{WebSearchLocation, WebSearchMode, plan_search};
 
 use crate::{AgentRuntime, Result, RuntimeError, config, mcp};
 
@@ -25,15 +27,16 @@ impl AgentRuntime {
         let config = self.mai_config.read().await.clone();
         let mut roles = BTreeMap::new();
         for role in ["planner", "explorer", "executor", "reviewer"] {
-            let role_id = AgentRoleId::new(role)?;
-            let route = config.models.resolve(&role_id)?;
-            let plans = product_web_search_plans(&config, &route)?;
-            let resolution = if plans.openai.resolution.path.is_some() {
-                &plans.openai.resolution
-            } else {
-                &plans.deepseek.resolution
-            };
-            roles.insert(role.to_string(), resolution.descriptor());
+            let role_id = AgentRoleId::new(role)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            let route = config
+                .models
+                .resolve(&role_id)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            roles.insert(
+                role.to_string(),
+                plan_search(&config.models, &route, &config.web_search)?.descriptor,
+            );
         }
         Ok(WebSearchSettingsResponse {
             config: web_search_to_api(&config.web_search),
@@ -53,6 +56,7 @@ impl AgentRuntime {
             config::save(&self.deps.store, &next).await?;
             *config = next;
         }
+        self.refresh_resident_tools().await?;
         self.web_search_settings().await
     }
 
@@ -65,22 +69,16 @@ impl AgentRuntime {
             .into_iter()
             .map(|(id, server)| {
                 let public = user_servers.get(&id).map(public_mcp_config);
-                let availability = match server.status_kind {
-                    McpServerStatusKind::Enabled => "configured",
-                    McpServerStatusKind::Disabled => "disabled",
-                    McpServerStatusKind::MissingCredential => "missingCredential",
+                let availability = match server.availability {
+                    McpAvailability::Ready => "configured",
+                    McpAvailability::Disabled => "disabled",
+                    McpAvailability::MissingCredential => "missingCredential",
                 };
                 (
                     id,
                     McpServerAggregate {
-                        descriptor: McpServerDescriptor {
-                            id: server.id,
-                            source: server.source_kind.as_str().to_string(),
-                            transport: server.config.transport.as_str().to_string(),
-                            endpoint: server.config.endpoint_summary(),
-                            built_in: server.source_kind == McpServerSourceKind::BuiltIn,
-                        },
-                        enabled: server.status_kind == McpServerStatusKind::Enabled,
+                        descriptor: server.descriptor,
+                        enabled: server.availability == McpAvailability::Ready,
                         availability: availability.to_string(),
                         ready_agents: 0,
                         failed_agents: 0,
@@ -106,7 +104,7 @@ impl AgentRuntime {
             let Some(runtime) = agent.mcp.read().await.clone() else {
                 continue;
             };
-            for health in runtime.handle().health_snapshot().await?.servers {
+            for health in runtime.health().await {
                 let item = aggregate
                     .entry(health.server.id.clone())
                     .or_insert_with(|| empty_aggregate(health.server.clone()));
@@ -243,25 +241,16 @@ impl AgentRuntime {
         while let Some(result) = reconciles.next().await {
             result?;
         }
-        Ok(())
+        self.refresh_resident_tools().await
     }
 }
 
-/// 规划 Mai 产品实际可用的搜索路径。
-///
-/// DeepSeek 官方 Responses API 会忽略 builtin `web_search`；Mai 因此关闭该 hosted 候选，让
-/// DeepSeek 模型通过 PL 的 function tool 使用已配置的 standalone 搜索 backend。
-pub(crate) fn product_web_search_plans(
+/// 依据已解析的 SDK 模型路由装配 Thread 搜索能力。
+pub(crate) fn search_binding(
     config: &config::MaiConfig,
     route: &ResolvedModelRoute,
-) -> Result<pl_tool::search::WebSearchPlans> {
-    pl_tool::search::plan_web_searches(
-        &config.models,
-        route,
-        &config.web_search,
-        /* deepseek_enabled */ false,
-    )
-    .map_err(RuntimeError::Model)
+) -> Result<SearchBinding> {
+    plan_search(&config.models, route, &config.web_search)?.bind(&config.web_search)
 }
 
 fn visible_user_servers(
@@ -453,47 +442,9 @@ fn context_size_name(size: WebSearchContextSize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use pl_model::config::{ProviderId, builtin_provider_catalog};
     use pretty_assertions::assert_eq;
 
     use super::*;
-
-    #[test]
-    fn deepseek_route_uses_pl_standalone_search_backend() {
-        let mut config = config::MaiConfig::default();
-        config
-            .models
-            .providers
-            .get_mut(&ProviderId::new("deepseek").unwrap())
-            .unwrap()
-            .bearer_token = Some("deepseek-secret".to_string());
-        let openai = builtin_provider_catalog()
-            .unwrap()
-            .presets
-            .into_iter()
-            .find(|preset| preset.id.as_str() == "openai")
-            .unwrap();
-        let mut provider = openai.provider;
-        provider.bearer_token = Some("openai-secret".to_string());
-        let openai_id = ProviderId::new("openai").unwrap();
-        config.models.providers.insert(openai_id.clone(), provider);
-        let route = config
-            .models
-            .resolve(&AgentRoleId::new("reviewer").unwrap())
-            .unwrap();
-
-        let plans = product_web_search_plans(&config, &route).unwrap();
-
-        assert_eq!(
-            plans.openai.resolution.path,
-            Some(pl_tool::search::WebSearchPath::Standalone)
-        );
-        assert_eq!(plans.openai.resolution.provider_id, Some(openai_id));
-        assert_eq!(
-            plans.deepseek.resolution.availability,
-            pl_tool::search::WebSearchAvailability::Disabled
-        );
-    }
 
     #[test]
     fn write_only_secrets_are_preserved_or_explicitly_cleared() {

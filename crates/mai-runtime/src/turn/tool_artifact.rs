@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use mai_protocol::{AgentId, ToolOutputArtifactInfo};
 
+use crate::agents::ArtifactSelection;
 use crate::turn::product_tool_schemas::definitions::{ReadToolArtifactInput, ToolArtifactRange};
 use crate::{AgentRuntime, Result, RuntimeError};
 
@@ -18,8 +19,12 @@ pub(super) async fn read(
     input: ReadToolArtifactInput,
 ) -> Result<serde_json::Value> {
     validate_range(&input)?;
+    let selection = input
+        .artifact_id
+        .as_deref()
+        .map_or(ArtifactSelection::OnlyGithub, ArtifactSelection::ById);
     let (artifact, path) = runtime
-        .tool_output_artifact(agent_id, input.call_id.clone(), input.artifact_id.clone())
+        .tool_output_artifact(agent_id, &input.call_id, selection)
         .await?;
     match input.range {
         ToolArtifactRange::Lines => read_lines(artifact, path, input).await,
@@ -85,7 +90,7 @@ async fn read_lines(
             "startLine": start_line,
             "endLine": end_line,
             "nextStartLine": has_more.then_some(end_line + 1),
-            "contentHash": pl_core::context::content_hash(text.as_bytes()),
+            "contentHash": any_agent::context::content_hash(text.as_bytes()),
             "text": text,
         }))
     })
@@ -116,7 +121,7 @@ async fn read_bytes(
             "endByteExclusive": end_byte,
             "nextStartByte": (end_byte < total_bytes).then_some(end_byte),
             "totalBytes": total_bytes,
-            "contentHash": pl_core::context::content_hash(&bytes),
+            "contentHash": any_agent::context::content_hash(&bytes),
             "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
         }))
     })
@@ -147,7 +152,7 @@ mod tests {
     fn input() -> ReadToolArtifactInput {
         ReadToolArtifactInput {
             call_id: "call-1".to_string(),
-            artifact_id: "artifact-1".to_string(),
+            artifact_id: Some("artifact-1".to_string()),
             range: ToolArtifactRange::Lines,
             offset: None,
             limit: None,

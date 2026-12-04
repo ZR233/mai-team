@@ -1,284 +1,573 @@
-use super::*;
-use pl_core::{
-    context::OpaquePayload,
-    persistence::{SqliteSessionOptions, SqliteSessionStore},
+mod save_gate;
+
+use std::{fs, path::Path, sync::Arc, time::Duration};
+
+use any_agent::{
+    Agent, WakePolicy,
+    context::{ContextContent, OpaquePayload, ResourceReference},
+    model::InferenceBillingRecord,
+    thread::{
+        HistoryExport, ThreadEffectBatch, ThreadSnapshot, ToolDelivery, ToolDeliveryTarget,
+        ToolOutcome, TurnRecord, TurnState,
+        cold::OutputRepair,
+        current::RuntimeEpoch,
+        inbox::ThreadMessage,
+        task::{TaskRecord, TaskStatus},
+    },
+    tool::ToolOutput,
+};
+use pretty_assertions::assert_eq;
+use rusqlite::Connection;
+use tokio::{sync::oneshot, time::timeout};
+use uuid::Uuid as AgentId;
+
+use crate::{
+    BillingQuery, HistoryQuery, SessionLease, SessionStoreError, SessionStores, archive,
+    layout::{LAYOUT, Paths},
 };
 
+fn paths(root: &Path, id: AgentId) -> Paths {
+    Paths {
+        id,
+        layout: root.join(LAYOUT),
+    }
+}
+
+async fn start(stores: &SessionStores, id: AgentId) -> (SessionLease, Agent) {
+    let lease = stores.open(id).await.unwrap();
+    assert!(lease.load_state().await.unwrap().is_none());
+    let agent = Agent::start_without_model(id.to_string()).unwrap();
+    lease.attach(agent.host()).await.unwrap();
+    (lease, agent)
+}
+
+async fn send(agent: &Agent, id: &str) {
+    let message = ThreadMessage {
+        id: id.to_owned(),
+        source_id: "sender".into(),
+        kind: Default::default(),
+        payload: OpaquePayload::text(id),
+        context: Vec::new(),
+    };
+    agent
+        .deliver_message(message, WakePolicy::StoreOnly)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
-async fn completed_history_query_releases_the_database_lease() {
+async fn restores_one_owner_and_pages_original_commits_across_epochs() {
     let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let agent_id = AgentId::new_v4();
-    history
-        .effects(
-            agent_id,
-            ThreadEffectQuery {
-                before_sequence: None,
+    let stores = SessionStores::new(root.path().to_owned());
+    let separate_directory = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let (opened, raced) = tokio::join!(stores.open(id), stores.open(id));
+    let lease = match (opened, raced) {
+        (Ok(lease), Err(SessionStoreError::Busy(busy)))
+        | (Err(SessionStoreError::Busy(busy)), Ok(lease)) => {
+            assert_eq!(busy, id);
+            lease
+        }
+        other => panic!("预期一个独占写端，实际 {other:?}"),
+    };
+    let agent = Agent::start_without_model(id.to_string()).unwrap();
+    lease.attach(agent.host()).await.unwrap();
+    assert!(
+        matches!(separate_directory.open(id).await, Err(SessionStoreError::Busy(busy)) if busy == id)
+    );
+    let first = lease.save_current().await.unwrap();
+    send(&agent, "one").await;
+    let next = lease.save_current().await.unwrap();
+    assert_eq!(first.runtime_epoch, next.runtime_epoch);
+    assert!(next.revision > first.revision);
+    lease.close().await.unwrap();
+    let durable_before = stores
+        .history(id, HistoryQuery::default())
+        .await
+        .unwrap()
+        .durable_through;
+
+    let restored = separate_directory.open(id).await.unwrap();
+    assert_eq!(restored.history_base(), durable_before);
+    let current = restored.load_state().await.unwrap().unwrap().into_current();
+    assert_eq!(
+        current
+            .state
+            .inbox
+            .iter()
+            .map(|entry| entry.message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["one"]
+    );
+    let resumed = Agent::restore_without_model(current.into()).unwrap();
+    restored.attach(resumed.host()).await.unwrap();
+    let epoch = resumed.host().runtime_epoch();
+    assert_ne!(epoch, first.runtime_epoch);
+    assert!(matches!(
+        stores.open(id).await,
+        Err(SessionStoreError::Busy(_))
+    ));
+    send(&resumed, "two").await;
+    restored.flush_history().await.unwrap();
+    let after = stores
+        .history(
+            id,
+            HistoryQuery {
+                after: durable_before,
+                through: None,
                 limit: 1,
             },
         )
         .await
         .unwrap();
+    let event = &after.events[0];
+    assert_eq!(
+        (
+            event.cursor,
+            event.runtime_epoch,
+            event.export.effect.sequence
+        ),
+        (durable_before + 1, epoch, 1)
+    );
+    assert_eq!(event.export.effect.inbox[0].message.id, "two");
+    restored.close().await.unwrap();
 
-    // 已完成的历史查询不能继续占用数据库的跨进程独占租约。
-    let reopened = SqliteSessionStore::open(SqliteSessionOptions {
-        path: root
-            .path()
-            .join(agent_id.to_string())
-            .join("history.sqlite"),
+    let mut query = HistoryQuery {
+        limit: 1,
+        ..HistoryQuery::default()
+    };
+    let mut cursors = Vec::new();
+    let mut messages = Vec::new();
+    let reader = stores.read(id).await.unwrap();
+    let durable_through = loop {
+        let page = reader.history(query).await.unwrap();
+        let light = reader.history_effects(query).await.unwrap();
+        assert_eq!(
+            (light.durable_through, light.next_after, light.events.len()),
+            (page.durable_through, page.next_after, page.events.len()),
+        );
+        for (light, full) in light.events.into_iter().zip(page.events) {
+            assert_eq!(
+                (
+                    light.cursor,
+                    light.runtime_epoch,
+                    serde_json::to_value(&light.effect).unwrap(),
+                ),
+                (
+                    full.cursor,
+                    full.runtime_epoch,
+                    serde_json::to_value(&full.export.effect).unwrap(),
+                ),
+            );
+            cursors.push(light.cursor);
+            messages.extend(
+                light
+                    .effect
+                    .inbox
+                    .iter()
+                    .map(|entry| entry.message.id.clone()),
+            );
+        }
+        let Some(after) = page.next_after else {
+            break page.durable_through;
+        };
+        query.after = after;
+        query.through = Some(page.durable_through);
+    };
+    assert_eq!(cursors, (1..=durable_through).collect::<Vec<_>>());
+    assert_eq!(messages, ["one", "two"]);
+}
+
+#[tokio::test]
+async fn cancelled_cold_query_keeps_its_lease_until_sqlite_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = Arc::new(SessionStores::new(root.path().to_owned()));
+    let id = AgentId::new_v4();
+    let (lease, agent) = start(&stores, id).await;
+    send(&agent, "archived").await;
+    lease.close().await.unwrap();
+
+    let reader = stores.read(id).await.unwrap();
+    let (started, issued) = oneshot::channel();
+    let (finish, blocked) = std::sync::mpsc::channel();
+    let query = tokio::spawn(async move {
+        reader
+            .run(move |paths| {
+                let db = Connection::open_with_flags(
+                    paths.archive(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                db.execute_batch("BEGIN; SELECT count(*) FROM events;")?;
+                started.send(()).unwrap();
+                // 测试发出释放信号或失败后丢弃发送端，再结束 SQLite 读事务。
+                let _ = blocked.recv();
+                drop(db);
+                Ok(())
+            })
+            .await
+    });
+    issued.await.unwrap();
+    query.abort();
+    assert!(query.await.unwrap_err().is_cancelled());
+
+    let deleting = Arc::clone(&stores);
+    let mut deletion = tokio::spawn(async move { deleting.delete(id).await });
+    assert!(
+        timeout(Duration::from_millis(30), &mut deletion)
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(15), async {
+        let other = stores.open(AgentId::new_v4()).await.unwrap();
+        other.close().await.unwrap();
     })
     .await
-    .expect("历史查询返回后必须已经释放数据库租约");
-    reopened.shutdown().await.unwrap();
-    assert!(history.shutdown().await.is_empty());
-}
-
-#[tokio::test]
-async fn concurrent_readers_share_one_writer_until_the_last_release() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let readers = futures::future::try_join_all((0..8).map(|_| history.open(id)))
-        .await
-        .unwrap();
-    let options = SqliteSessionOptions {
-        path: root.path().join(id.to_string()).join("history.sqlite"),
-    };
-    let last = readers.last().unwrap().clone();
-    for reader in readers {
-        reader.release().await.unwrap();
-    }
-    assert!(SqliteSessionStore::open(options.clone()).await.is_err());
-    last.release().await.unwrap();
-    let reopened = SqliteSessionStore::open(options).await.unwrap();
-    reopened.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn history_query_keeps_the_resident_writer_writable() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let writer = history.open(id).await.unwrap();
-    history
-        .effects(
-            id,
-            ThreadEffectQuery {
-                before_sequence: None,
-                limit: 1,
-            },
-        )
-        .await
-        .unwrap();
-    writer
-        .register_resource(
-            &id.to_string(),
-            "after-query",
-            OpaquePayload::text("durable"),
-        )
-        .unwrap();
-    writer.flush().await.unwrap();
-    writer.release().await.unwrap();
-    let reader = history.open(id).await.unwrap();
+    .expect("另一个会话应能在被取消的读事务持有租约时打开和关闭");
+    finish.send(()).unwrap();
     assert!(
-        !reader
-            .replay_entries(&id.to_string(), None)
+        timeout(Duration::from_secs(15), deletion)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+    assert!(!paths(root.path(), id).agent().exists());
+}
+
+#[tokio::test]
+async fn shutdown_rejects_admission_and_drains_read_and_write_obligations() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = Arc::new(SessionStores::new(root.path().to_owned()));
+    let id = AgentId::new_v4();
+    let (_writer, agent) = start(&stores, id).await;
+    send(&agent, "persist-on-shutdown").await;
+    let reader = stores.read(id).await.unwrap();
+    let shutdown = Arc::clone(&stores);
+    let mut shutdown = tokio::spawn(async move { shutdown.shutdown().await });
+    assert!(
+        timeout(Duration::from_millis(30), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        stores.open(AgentId::new_v4()).await,
+        Err(SessionStoreError::Stopped)
+    ));
+    reader.release();
+    assert!(
+        timeout(Duration::from_secs(15), shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let reopened = SessionStores::new(root.path().to_owned());
+    let lease = reopened.open(id).await.unwrap();
+    let current = lease.load_state().await.unwrap().unwrap().into_current();
+    assert_eq!(current.state.inbox[0].message.id, "persist-on-shutdown");
+    lease.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_write_fault_preserves_owner_and_current_receipt_then_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let (lease, agent) = start(&stores, id).await;
+    let db = Connection::open(paths(root.path(), id).archive()).unwrap();
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    send(&agent, "held-by-writer").await;
+    assert!(matches!(
+        lease.flush_history().await,
+        Err(SessionStoreError::Write(_))
+    ));
+    let receipt = lease.save_current().await.unwrap();
+    assert_eq!(receipt.runtime_epoch, agent.host().runtime_epoch());
+    assert!(matches!(
+        lease.close().await,
+        Err(SessionStoreError::Write(_))
+    ));
+    assert!(matches!(
+        stores.open(id).await,
+        Err(SessionStoreError::Busy(_))
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    drop(db);
+    lease.close().await.unwrap();
+    let history = stores.history(id, HistoryQuery::default()).await.unwrap();
+    let messages: Vec<_> = history
+        .events
+        .iter()
+        .flat_map(|entry| entry.export.effect.inbox.iter())
+        .map(|entry| entry.message.id.as_str())
+        .collect();
+    assert_eq!(messages, ["held-by-writer"]);
+    let lease = stores.open(id).await.unwrap();
+    assert!(lease.load_state().await.unwrap().is_some());
+    lease.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn current_file_fault_does_not_acknowledge_or_block_history() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let (lease, agent) = start(&stores, id).await;
+    let path = paths(root.path(), id).current();
+    let original = path.with_extension("previous");
+    fs::rename(&path, &original).unwrap();
+    fs::create_dir(&path).unwrap();
+    send(&agent, "committed-history").await;
+    assert!(matches!(
+        lease.save_current().await,
+        Err(SessionStoreError::Io(_))
+    ));
+    lease.flush_history().await.unwrap();
+    let history = stores.history(id, HistoryQuery::default()).await.unwrap();
+    assert_eq!(
+        history.events[0].export.effect.inbox[0].message.id,
+        "committed-history"
+    );
+    assert!(matches!(lease.close().await, Err(SessionStoreError::Io(_))));
+    assert!(matches!(
+        stores.open(id).await,
+        Err(SessionStoreError::Busy(_))
+    ));
+    fs::remove_dir(&path).unwrap();
+    lease.close().await.unwrap();
+    let recovered = stores.open(id).await.unwrap();
+    let state = recovered
+        .load_state()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_current();
+    assert_eq!(state.state.inbox[0].message.id, "committed-history");
+    recovered.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_new_state_and_unrelated_sqlite_are_rejected_without_touching_legacy() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let legacy = root.path().join(id.to_string());
+    fs::create_dir(&legacy).unwrap();
+    let old = legacy.join("history.sqlite");
+    fs::write(&old, b"old session backup sentinel").unwrap();
+    assert!(
+        stores
+            .history(id, HistoryQuery::default())
+            .await
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert!(!root.path().join(LAYOUT).exists());
+    let (lease, _) = start(&stores, id).await;
+    lease.close().await.unwrap();
+    let new_paths = paths(root.path(), id);
+    fs::write(new_paths.current(), b"not current JSON").unwrap();
+    let lease = stores.open(id).await.unwrap();
+    assert!(matches!(
+        lease.load_state().await,
+        Err(SessionStoreError::Current(_))
+    ));
+    lease.close().await.unwrap();
+    fs::remove_file(new_paths.archive()).unwrap();
+    let db = Connection::open(new_paths.archive()).unwrap();
+    db.execute_batch("CREATE TABLE unrelated (payload TEXT)")
+        .unwrap();
+    drop(db);
+    assert!(matches!(
+        stores.open(id).await,
+        Err(SessionStoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        stores.history(id, HistoryQuery::default()).await,
+        Err(SessionStoreError::Invalid(_))
+    ));
+    assert!(stores.delete(id).await.unwrap());
+    assert_eq!(fs::read(old).unwrap(), b"old session backup sentinel");
+}
+
+#[tokio::test]
+async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_billing() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let paths = paths(root.path(), id);
+    let lock = paths.writer().unwrap();
+    archive::initialize(&paths).unwrap();
+    let epoch = RuntimeEpoch::new();
+    let task = TaskRecord {
+        id: "task:original".into(),
+        parent_call_id: None,
+        invocation: None,
+        call_id: "original".into(),
+        tool_id: "exec".into(),
+        turn_id: "turn".into(),
+        revision: 2,
+        status: TaskStatus::Succeeded,
+        cancel_requested: false,
+        acknowledgement: None,
+        started_sequence: Some(1),
+    };
+    let delivery = ToolDelivery {
+        target: ToolDeliveryTarget::CallResult,
+        call_id: task.call_id.clone(),
+        tool_id: task.tool_id.clone(),
+        output: ToolOutput::text("preview".into()),
+        delivered_context: Vec::new(),
+        outcome: ToolOutcome::Succeeded,
+        cancellation_cause: None,
+    };
+    let turn = TurnRecord {
+        turn_id: task.turn_id.clone(),
+        state: TurnState::Cancelled,
+        input_id: Some("input".into()),
+        model_steps: 1,
+        elapsed_ms: Some(42),
+    };
+    let reference = ResourceReference::new(
+        "full-output".into(),
+        format!("sha256:{}", "0".repeat(64)),
+        25,
+        "text/plain".into(),
+    )
+    .unwrap();
+    let receipt = serde_json::json!({
+        "inferenceId": "sub-attempt:3:aux:0", "accountId": "frozen-account", "modelId": "frozen-model",
+        "attempt": {
+            "logicalRequestId": "original-request", "coreAttemptId": "aux",
+            "generation": 0, "stage": "stream", "outcome": "cancelled", "usageIsTerminal": false
+        },
+        "accounting": { "usage": {}, "pricing": { "kind": "noCharge" } }, "recordedAt": 42,
+    });
+    let settlement = any_agent::model::ApiCallEvent {
+        turn_id: Some(turn.turn_id.clone()),
+        attempt_id: "aux".into(),
+        generation: 0,
+        payload: OpaquePayload::new(
+            "pl.model.sub-attempt-settlement",
+            2,
+            serde_json::json!({
+                "turnId": turn.turn_id, "attemptId": "aux", "logicalRequestId": "original-request",
+                "generation": 0, "retry": 0, "billing": receipt,
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    };
+    let receipt: InferenceBillingRecord = serde_json::from_value(receipt).unwrap();
+    let commit = HistoryExport {
+        effect: Arc::new(ThreadEffectBatch {
+            thread_id: id.to_string(),
+            sequence: 1,
+            tasks: vec![task.clone()].into(),
+            deliveries: vec![delivery].into(),
+            auxiliary_settlements: vec![settlement].into(),
+            turn: Some(turn.clone()),
+            ..Default::default()
+        }),
+        state: ThreadSnapshot {
+            commit_sequence: 1,
+            ..Default::default()
+        },
+        output_claim: None,
+    };
+    let fault = Connection::open(paths.archive()).unwrap();
+    fault.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(archive::append(&paths, epoch, 0, &commit).is_err());
+    assert_eq!(
+        stores.billing(id).await.unwrap().as_slice(),
+        std::slice::from_ref(&receipt)
+    );
+    fault.execute_batch("ROLLBACK").unwrap();
+    drop(fault);
+    archive::append(&paths, epoch, 0, &commit).unwrap();
+    let repair = HistoryExport {
+        effect: Arc::new(ThreadEffectBatch {
+            thread_id: id.to_string(),
+            sequence: 2,
+            delivery_repairs: vec![OutputRepair {
+                call_id: task.call_id.clone(),
+                reference: reference.clone(),
+            }]
+            .into(),
+            ..Default::default()
+        }),
+        state: ThreadSnapshot {
+            commit_sequence: 2,
+            ..Default::default()
+        },
+        output_claim: None,
+    };
+    archive::append(&paths, epoch, 0, &repair).unwrap();
+    drop(lock);
+
+    let result = stores.tool_task(id, &task.call_id).await.unwrap().unwrap();
+    assert_eq!(result.task, task);
+    assert_eq!(
+        result.delivery.unwrap().delivered_context,
+        [ContextContent::Resource {
+            reference: reference.clone()
+        }]
+    );
+    assert_eq!(
+        stores
+            .tool_resource(id, &task.id, reference.id())
+            .await
+            .unwrap(),
+        Some(reference)
+    );
+    assert_eq!(
+        stores.latest_completed_turn(id).await.unwrap(),
+        Some(turn.clone())
+    );
+    assert_eq!(
+        stores.completed_turn(id, &turn.turn_id).await.unwrap(),
+        Some(turn.clone())
+    );
+    assert!(stores.delete(id).await.unwrap());
+    assert_eq!(
+        stores.billing(id).await.unwrap().as_slice(),
+        std::slice::from_ref(&receipt)
+    );
+    assert_eq!(
+        stores.billing_page(BillingQuery::default()).await.unwrap(),
+        [crate::BillingEntry {
+            cursor: 1,
+            agent_id: id,
+            turn_id: Some(turn.turn_id),
+            record: receipt
+        }]
+    );
+    assert_eq!(
+        stores
+            .billing_before(crate::BillingBefore {
+                agent_id: id,
+                input_id: "input".into(),
+                before: None,
+                limit: 1,
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.cursor)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert!(
+        stores
+            .billing_before(crate::BillingBefore {
+                agent_id: id,
+                input_id: "in".into(),
+                before: None,
+                limit: 1,
+            })
             .await
             .unwrap()
             .is_empty()
     );
-    reader.release().await.unwrap();
-}
-
-#[tokio::test]
-async fn corrupt_history_is_reported_and_its_reader_still_releases_the_lease() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let writer = history.open(id).await.unwrap();
-    writer
-        .register_resource(
-            &id.to_string(),
-            "thread-commit.00000000000000000001",
-            pl_core::thread::ThreadEffectBatch {
-                thread_id: id.to_string(),
-                sequence: 1,
-                ..Default::default()
-            }
-            .encode()
-            .unwrap(),
-        )
-        .unwrap();
-    writer.flush().await.unwrap();
-    let path = root.path().join(id.to_string()).join("history.sqlite");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    let original: String = db
-        .query_row("SELECT payload_hash FROM session_entries", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    db.execute("UPDATE session_entries SET payload_hash='corrupt-hash'", [])
-        .unwrap();
-    assert!(
-        history
-            .effects(
-                id,
-                ThreadEffectQuery {
-                    before_sequence: None,
-                    limit: 1
-                }
-            )
-            .await
-            .is_err()
-    );
-    db.execute("UPDATE session_entries SET payload_hash=?1", [&original])
-        .unwrap();
-    drop(db);
-    writer.release().await.unwrap();
-    let reopened = SqliteSessionStore::open(SqliteSessionOptions { path })
-        .await
-        .unwrap();
-    reopened.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn retention_delete_waits_for_the_existing_reader() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let reader = history.open(id).await.unwrap();
-    reader
-        .register_resource(&id.to_string(), "retained", OpaquePayload::text("history"))
-        .unwrap();
-    reader.flush().await.unwrap();
-    let deletion = history.delete(id);
-    tokio::pin!(deletion);
-    assert!(futures::poll!(deletion.as_mut()).is_pending());
-    reader.release().await.unwrap();
-    assert!(deletion.await.unwrap());
-}
-
-#[tokio::test]
-async fn cancelled_reader_hands_its_release_to_the_directory() {
-    let root = tempfile::tempdir().unwrap();
-    let history = Arc::new(SessionStores::new(root.path().to_owned()));
-    let id = AgentId::new_v4();
-    let (ready, received) = tokio::sync::oneshot::channel();
-    let owner = Arc::clone(&history);
-    let query = tokio::spawn(async move {
-        let lease = owner.open(id).await.unwrap();
-        ready.send(()).unwrap();
-        std::future::pending::<()>().await;
-        drop(lease);
-    });
-    received.await.unwrap();
-    query.abort();
-    assert!(query.await.unwrap_err().is_cancelled());
-    history.close_idle(id).await.unwrap();
-    let reopened = SqliteSessionStore::open(SqliteSessionOptions {
-        path: root.path().join(id.to_string()).join("history.sqlite"),
-    })
-    .await
-    .unwrap();
-    reopened.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn shutdown_closes_admission_and_releases_its_directory_owners() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let reader = history.open(id).await.unwrap();
-    assert!(history.shutdown().await.is_empty());
-    assert!(matches!(
-        history.open(id).await,
-        Err(SessionStoreError::Stopped)
-    ));
-    reader.release().await.unwrap();
-    assert!(history.shutdown().await.is_empty());
-    let reopened = SqliteSessionStore::open(SqliteSessionOptions {
-        path: root.path().join(id.to_string()).join("history.sqlite"),
-    })
-    .await
-    .unwrap();
-    reopened.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn successive_retired_queries_release_every_database_lease_and_keep_history_files() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    for _ in 0..32 {
-        let id = AgentId::new_v4();
-        history
-            .effects(
-                id,
-                ThreadEffectQuery {
-                    before_sequence: None,
-                    limit: 1,
-                },
-            )
-            .await
-            .unwrap();
-        let path = root.path().join(id.to_string()).join("history.sqlite");
-        assert!(path.is_file());
-        let reopened = SqliteSessionStore::open(SqliteSessionOptions { path })
-            .await
-            .unwrap();
-        reopened.shutdown().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn failed_release_retains_the_owner_and_original_write_until_the_same_writer_recovers() {
-    let root = tempfile::tempdir().unwrap();
-    let history = SessionStores::new(root.path().to_owned());
-    let id = AgentId::new_v4();
-    let writer = history.open(id).await.unwrap();
-    let options = SqliteSessionOptions {
-        path: root.path().join(id.to_string()).join("history.sqlite"),
-    };
-    let db = rusqlite::Connection::open(&options.path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER reject_history BEFORE INSERT ON session_entries
-         BEGIN SELECT RAISE(FAIL, 'injected writer failure'); END;",
-    )
-    .unwrap();
-    writer
-        .register_resource(&id.to_string(), "retained", OpaquePayload::text("accepted"))
-        .unwrap();
-    assert!(writer.flush().await.is_err());
-    assert!(matches!(
-        writer.release().await,
-        Err(SessionStoreError::MaintenanceShutdown(_))
-    ));
-    assert!(SqliteSessionStore::open(options.clone()).await.is_err());
-
-    // 一个会话的失败不得持有全局目录锁，阻断其它 Agent 的历史查询。
-    history
-        .effects(
-            AgentId::new_v4(),
-            ThreadEffectQuery {
-                before_sequence: None,
-                limit: 1,
-            },
-        )
-        .await
-        .unwrap();
-    db.execute_batch("DROP TRIGGER reject_history;").unwrap();
-    drop(db);
-    history.close_idle(id).await.unwrap();
-    let reopened = SqliteSessionStore::open(options).await.unwrap();
-    let entries = reopened
-        .replay_entries(&id.to_string(), None)
-        .await
-        .unwrap();
-    pretty_assertions::assert_eq!(
-        entries
-            .into_iter()
-            .map(|entry| (entry.id, entry.payload))
-            .collect::<Vec<_>>(),
-        vec![("pl.resource.retained".to_owned(), "accepted".to_owned())],
-    );
-    reopened.shutdown().await.unwrap();
 }

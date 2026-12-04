@@ -106,39 +106,22 @@ impl AgentRuntime {
             .resolve_role_provider_selection(AgentRole::Planner, None, None)
             .await?;
         let instructions = "Generate a concise task title of 3-8 words that captures the essence of the user's request. Output only the title text, nothing else. Do not use quotes or punctuation at the end.";
-        let client = pl_model::runtime::ModelTurnClient::from_route(&selection)?;
-        let input = vec![pl_model::completion::ModelContextItem::from(
-            pl_model::completion::Message {
-                role: pl_model::completion::MessageRole::User,
-                content: pl_model::completion::MessageContent::text(message),
-                presentation: Default::default(),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_result: None,
-                metadata: Default::default(),
-            },
-        )];
-        let request = pl_model::runtime::ModelTurnRequest::from_route(&selection)
-            .with_instructions(instructions);
-        let title = client
-            .complete_text(
-                &input,
-                request,
-                pl_model::runtime::ModelTurnOptions::default()
-                    .with_cancellation(CancellationToken::new()),
-            )
+        let agent = any_agent::Agent::builder(any_agent::ModelTarget::from_route(selection))
+            .system_prompt(instructions)
+            .build()
             .await
-            .map_err(|error| RuntimeError::Model(error.into()))?;
-        let title = title.trim().to_string();
+            .map_err(|error| any_agent::model::PureError::LlmError(error.to_string()))?;
+        let completed = agent.prompt(message).await;
+        let closed = agent.close().await;
+        let title = completed
+            .map_err(|error| any_agent::model::PureError::LlmError(error.to_string()))?
+            .text;
+        closed?;
+        let title = title.trim();
         if title.is_empty() {
             return Ok("New Task".to_string());
         }
-        let title = if title.len() > 100 {
-            title.chars().take(100).collect()
-        } else {
-            title
-        };
-        Ok(title)
+        Ok(title.chars().take(100).collect())
     }
 
     pub(super) async fn update_task_title(
@@ -225,10 +208,7 @@ impl AgentRuntime {
                 next_before_sequence: None,
             });
         };
-        if let Some(resident) = self.resident_thread(agent_id) {
-            self.await_agent_durable(agent_id, resident.handle.snapshot().commit_sequence)
-                .await?;
-        }
+        // 用存储已确认的序号分页，运行中的后续结算会在写入后出现在下一次读取中。
         self.session_history
             .billing(agent_id, &turn_id, before_sequence, limit)
             .await

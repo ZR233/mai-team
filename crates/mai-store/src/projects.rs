@@ -170,6 +170,38 @@ impl MaiStore {
         })?
     }
 
+    /// 加载项目当前仍处于执行状态的 Review Run，供生命周期修复和取消使用。
+    ///
+    /// 此查询不分页，且只返回未结束的 `Syncing` 或 `Running` Run；不要用历史展示列表替代。
+    pub async fn load_active_project_review_runs(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectReviewRunSummary>> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = open_review_job_connection(&path)?;
+            let mut statement = connection.prepare(
+                "SELECT id, project_id, job_id, attempt_index, reviewer_agent_id, turn_id, \
+                 started_at, finished_at, status, outcome, review_event, pr, summary, error, \
+                 failure_json, usage_json, history_status, history_archive_id, \
+                 history_archived_at \
+                 FROM project_review_runs \
+                 WHERE project_id = ?1 AND finished_at IS NULL \
+                   AND status IN ('syncing', 'running') \
+                 ORDER BY started_at DESC, id DESC",
+            )?;
+            let rows = statement.query_map(
+                params![project_id.to_string()],
+                project_review_run_summary_record,
+            )?;
+            rows.map(|row| row?.into_summary()).collect()
+        })
+        .await
+        .map_err(|error| {
+            StoreError::InvalidConfig(format!("active review run query task failed: {error}"))
+        })?
+    }
+
     pub async fn load_project_review_run(
         &self,
         project_id: ProjectId,

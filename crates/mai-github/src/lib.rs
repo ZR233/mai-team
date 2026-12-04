@@ -5,7 +5,7 @@ mod endpoint;
 mod reader;
 
 pub use endpoint::{ActionsLogFormat, ActionsLogTarget};
-pub use reader::{ActionsLogError, read_actions_log};
+pub use reader::{ActionsLogError, github_retry_after_seconds, read_actions_log};
 
 /// 单次日志下载、ZIP 展开后的文本分别使用的硬上限。
 pub const MAX_ACTIONS_LOG_BYTES: usize = 64 * 1024 * 1024;

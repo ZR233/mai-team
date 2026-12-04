@@ -1,0 +1,577 @@
+{
+  "billing": {
+    "accounting": {
+      "priceSnapshot": null,
+      "pricing": {
+        "kind": "unpriced",
+        "reason": "missingUsage"
+      },
+      "requestStartedAt": null,
+      "usage": {
+        "cacheReadTokens": null,
+        "cacheWriteTokens": null,
+        "inputTokens": 60,
+        "outputTokens": null,
+        "reasoningTokens": null,
+        "totalTokens": null
+      }
+    },
+    "inferenceId": "inference-1",
+    "model": "sample-model",
+    "provider": "sample-provider",
+    "purpose": "review",
+    "recordedAt": 110,
+    "timing": {
+      "decodeMillis": 120,
+      "totalMillis": 220,
+      "ttftMillis": 100
+    }
+  },
+  "snapshot": {
+    "activeTurn": {
+      "id": "turn-1",
+      "inputId": "input-1",
+      "revision": 8,
+      "state": {
+        "data": {
+          "phase": "runningTool",
+          "startedAt": 100
+        },
+        "kind": "running"
+      },
+      "threadId": "thread-1",
+      "updatedAt": 105
+    },
+    "interactions": [
+      {
+        "content": {
+          "data": {
+            "questions": [
+              {
+                "header": "Choice",
+                "id": "choice-1",
+                "isOther": false,
+                "isSecret": false,
+                "options": [
+                  {
+                    "description": "Proceed",
+                    "label": "Yes"
+                  }
+                ],
+                "question": "Continue?"
+              }
+            ],
+            "state": {
+              "data": {
+                "operationId": "operation-1"
+              },
+              "kind": "pending"
+            }
+          },
+          "kind": "userInput"
+        },
+        "createdAt": 104,
+        "interactionId": "interaction-1",
+        "revision": 1,
+        "scope": {
+          "purpose": {
+            "kind": "general"
+          },
+          "threadId": "thread-1",
+          "turnId": "turn-1"
+        },
+        "updatedAt": 105
+      }
+    ],
+    "revision": 8,
+    "runtime": {
+      "activeLspServers": [],
+      "activeMcpServers": [
+        "sample-server"
+      ],
+      "activeSkills": [],
+      "modelRoute": {
+        "available": true,
+        "model": "sample-model",
+        "providerId": "sample-provider",
+        "revision": 2
+      },
+      "threadId": "thread-1",
+      "turnCompletionTokens": 0,
+      "turnDecodeMillis": 0,
+      "updatedAt": 105,
+      "usage": {
+        "cacheUsage": {
+          "cacheReadTokens": 0,
+          "hasIncompleteUsage": false,
+          "inputTokens": 0
+        },
+        "cacheWriteTokens": 0,
+        "cachedPromptTokens": 5,
+        "completionTokens": 4,
+        "estimatedCosts": [
+          {
+            "amount": 0.032,
+            "currency": "USD"
+          }
+        ],
+        "hasIncompleteUsage": false,
+        "hasUnpricedUsage": false,
+        "inferenceCount": 0,
+        "latestContextTokens": 19,
+        "model": "sample-model",
+        "promptTokens": 15,
+        "reasoningTokens": 0,
+        "totalTokens": 19,
+        "updatedAt": 105
+      }
+    },
+    "schemaVersion": 14,
+    "storage": {
+      "acceptedSequence": 8,
+      "canResume": false,
+      "durableSequence": 7,
+      "execution": "paused",
+      "fault": "writeFailed",
+      "faultGeneration": 2,
+      "pressurePaused": true,
+      "resumeRequired": true
+    },
+    "thread": {
+      "agentPath": "sample",
+      "archived": false,
+      "createdAt": 100,
+      "id": "thread-1",
+      "mode": "mode.task",
+      "parentThreadId": "root-1",
+      "projectId": "project-1",
+      "role": "executor",
+      "rootThreadId": "root-1",
+      "status": "waitingInteraction",
+      "title": "Sample",
+      "updatedAt": 105,
+      "workspaceMode": "worktree",
+      "workspacePath": "/project/repo"
+    }
+  },
+  "sse": [
+    {
+      "snapshot": {
+        "activeTurn": {
+          "id": "turn-1",
+          "inputId": "input-1",
+          "revision": 8,
+          "state": {
+            "data": {
+              "phase": "runningTool",
+              "startedAt": 100
+            },
+            "kind": "running"
+          },
+          "threadId": "thread-1",
+          "updatedAt": 105
+        },
+        "interactions": [
+          {
+            "content": {
+              "data": {
+                "questions": [
+                  {
+                    "header": "Choice",
+                    "id": "choice-1",
+                    "isOther": false,
+                    "isSecret": false,
+                    "options": [
+                      {
+                        "description": "Proceed",
+                        "label": "Yes"
+                      }
+                    ],
+                    "question": "Continue?"
+                  }
+                ],
+                "state": {
+                  "data": {
+                    "operationId": "operation-1"
+                  },
+                  "kind": "pending"
+                }
+              },
+              "kind": "userInput"
+            },
+            "createdAt": 104,
+            "interactionId": "interaction-1",
+            "revision": 1,
+            "scope": {
+              "purpose": {
+                "kind": "general"
+              },
+              "threadId": "thread-1",
+              "turnId": "turn-1"
+            },
+            "updatedAt": 105
+          }
+        ],
+        "revision": 8,
+        "runtime": {
+          "activeLspServers": [],
+          "activeMcpServers": [
+            "sample-server"
+          ],
+          "activeSkills": [],
+          "modelRoute": {
+            "available": true,
+            "model": "sample-model",
+            "providerId": "sample-provider",
+            "revision": 2
+          },
+          "threadId": "thread-1",
+          "turnCompletionTokens": 0,
+          "turnDecodeMillis": 0,
+          "updatedAt": 105,
+          "usage": {
+            "cacheUsage": {
+              "cacheReadTokens": 0,
+              "hasIncompleteUsage": false,
+              "inputTokens": 0
+            },
+            "cacheWriteTokens": 0,
+            "cachedPromptTokens": 5,
+            "completionTokens": 4,
+            "estimatedCosts": [
+              {
+                "amount": 0.032,
+                "currency": "USD"
+              }
+            ],
+            "hasIncompleteUsage": false,
+            "hasUnpricedUsage": false,
+            "inferenceCount": 0,
+            "latestContextTokens": 19,
+            "model": "sample-model",
+            "promptTokens": 15,
+            "reasoningTokens": 0,
+            "totalTokens": 19,
+            "updatedAt": 105
+          }
+        },
+        "schemaVersion": 14,
+        "storage": {
+          "acceptedSequence": 8,
+          "canResume": false,
+          "durableSequence": 7,
+          "execution": "paused",
+          "fault": "writeFailed",
+          "faultGeneration": 2,
+          "pressurePaused": true,
+          "resumeRequired": true
+        },
+        "thread": {
+          "agentPath": "sample",
+          "archived": false,
+          "createdAt": 100,
+          "id": "thread-1",
+          "mode": "mode.task",
+          "parentThreadId": "root-1",
+          "projectId": "project-1",
+          "role": "executor",
+          "rootThreadId": "root-1",
+          "status": "waitingInteraction",
+          "title": "Sample",
+          "updatedAt": 105,
+          "workspaceMode": "worktree",
+          "workspacePath": "/project/repo"
+        }
+      },
+      "type": "snapshot"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "turn": {
+            "id": "turn-1",
+            "inputId": "input-1",
+            "revision": 9,
+            "state": {
+              "data": {
+                "completedAt": 110,
+                "failure": {
+                  "category": "providerCapacity",
+                  "code": "RATE_LIMIT",
+                  "httpStatus": 429,
+                  "message": "Synthetic capacity error",
+                  "providerKind": "capacity",
+                  "retry": {
+                    "kind": "retryable",
+                    "retry_after_ms": 1500
+                  }
+                },
+                "startedAt": 100
+              },
+              "kind": "failed"
+            },
+            "threadId": "thread-1",
+            "updatedAt": 110
+          },
+          "type": "turnCompleted"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "interaction": {
+            "content": {
+              "data": {
+                "questions": [
+                  {
+                    "header": "Choice",
+                    "id": "choice-1",
+                    "isOther": false,
+                    "isSecret": false,
+                    "options": [
+                      {
+                        "description": "Proceed",
+                        "label": "Yes"
+                      }
+                    ],
+                    "question": "Continue?"
+                  }
+                ],
+                "state": {
+                  "data": {
+                    "operationId": "operation-1"
+                  },
+                  "kind": "pending"
+                }
+              },
+              "kind": "userInput"
+            },
+            "createdAt": 104,
+            "interactionId": "interaction-1",
+            "revision": 1,
+            "scope": {
+              "purpose": {
+                "kind": "general"
+              },
+              "threadId": "thread-1",
+              "turnId": "turn-1"
+            },
+            "updatedAt": 105
+          },
+          "type": "interactionChanged"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "runtime": {
+            "activeLspServers": [],
+            "activeMcpServers": [
+              "sample-server"
+            ],
+            "activeSkills": [],
+            "modelRoute": {
+              "available": true,
+              "model": "sample-model",
+              "providerId": "sample-provider",
+              "revision": 2
+            },
+            "threadId": "thread-1",
+            "turnCompletionTokens": 0,
+            "turnDecodeMillis": 0,
+            "updatedAt": 105,
+            "usage": {
+              "cacheUsage": {
+                "cacheReadTokens": 0,
+                "hasIncompleteUsage": false,
+                "inputTokens": 0
+              },
+              "cacheWriteTokens": 0,
+              "cachedPromptTokens": 5,
+              "completionTokens": 4,
+              "estimatedCosts": [
+                {
+                  "amount": 0.032,
+                  "currency": "USD"
+                }
+              ],
+              "hasIncompleteUsage": false,
+              "hasUnpricedUsage": false,
+              "inferenceCount": 0,
+              "latestContextTokens": 19,
+              "model": "sample-model",
+              "promptTokens": 15,
+              "reasoningTokens": 0,
+              "totalTokens": 19,
+              "updatedAt": 105
+            }
+          },
+          "type": "threadRuntimeUpdated"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "activity": null,
+          "type": "activityChanged"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "storage": null,
+          "type": "storageChanged"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    },
+    {
+      "notification": {
+        "baseRevision": 8,
+        "emittedAt": 110,
+        "epoch": 1,
+        "notification": {
+          "dropped": 2,
+          "type": "lagged"
+        },
+        "revision": 9,
+        "threadId": "thread-1"
+      },
+      "type": "notification"
+    }
+  ],
+  "turnPage": {
+    "nextCursor": "sample-cursor",
+    "turns": [
+      {
+        "contextDisposition": "rolledBack",
+        "items": [
+          {
+            "createdAt": 100,
+            "id": "item-1",
+            "ordinal": 0,
+            "revision": 2,
+            "state": {
+              "data": {
+                "channel": "user",
+                "lifecycle": {
+                  "data": {
+                    "completedAt": 102
+                  },
+                  "kind": "completed"
+                },
+                "text": "Sample question"
+              },
+              "kind": "text"
+            },
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "updatedAt": 102
+          },
+          {
+            "createdAt": 103,
+            "id": "item-2",
+            "ordinal": 1,
+            "revision": 6,
+            "state": {
+              "data": {
+                "invocation": {
+                  "arguments": "{\"path\":\"example.txt\"}",
+                  "name": "read_file",
+                  "toolCallId": "tool-1"
+                },
+                "state": {
+                  "data": {
+                    "completedAt": 104,
+                    "output": {
+                      "exitCode": 0,
+                      "result": "Sample output"
+                    }
+                  },
+                  "kind": "succeeded"
+                }
+              },
+              "kind": "tool"
+            },
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "updatedAt": 104
+          }
+        ],
+        "turn": {
+          "id": "turn-1",
+          "inputId": "input-1",
+          "revision": 9,
+          "state": {
+            "data": {
+              "completedAt": 110,
+              "failure": {
+                "category": "providerCapacity",
+                "code": "RATE_LIMIT",
+                "httpStatus": 429,
+                "message": "Synthetic capacity error",
+                "providerKind": "capacity",
+                "retry": {
+                  "kind": "retryable",
+                  "retry_after_ms": 1500
+                }
+              },
+              "startedAt": 100
+            },
+            "kind": "failed"
+          },
+          "threadId": "thread-1",
+          "updatedAt": 110
+        }
+      }
+    ]
+  },
+  "usage": {
+    "cacheMissTokens": 0,
+    "cacheWriteTokens": 0,
+    "cachedPromptTokens": 0,
+    "completionTokens": 0,
+    "hasIncompleteUsage": false,
+    "hasUnpricedUsage": false,
+    "inferenceCount": 0,
+    "latestContextTokens": 0,
+    "model": "",
+    "promptTokens": 0,
+    "reasoningTokens": 0,
+    "totalTokens": 0,
+    "updatedAt": 0
+  }
+}

@@ -1,39 +1,19 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-use pl_protocol::AgentWorkspaceAssignmentSnapshot;
-
-/// 创建产品 Agent 记录时一并冻结的协作身份。
-///
-/// 普通创建路径使用角色的产品 Profile；协作 `spawn_agent` 用它覆盖角色 Profile，
-/// 并冻结 child 的工作区边界，使后续恢复不再依赖当时的配置。
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AgentCreationIdentity {
-    /// child 冻结的产品 Profile id。
-    pub(crate) profile_id: Option<String>,
-    /// child 冻结的工作区边界收据。
-    pub(crate) workspace: Option<AgentWorkspaceAssignmentSnapshot>,
-}
-
-/// 一次完整的产品 Agent 创建请求。
-///
-/// 普通创建路径的 `identity` 为空；协作 `spawn_agent` 把 child 冻结的 Profile 与工作区边界一并
-/// 交给创建事务，避免创建后再补写产品事实。
-pub(crate) struct AgentCreationRequest {
-    pub(crate) agent_id: AgentId,
-    pub(crate) request: CreateAgentRequest,
-    pub(crate) container_source: agents::ContainerSource,
-    pub(crate) task_id: Option<TaskId>,
-    pub(crate) project_id: Option<ProjectId>,
-    pub(crate) role: Option<AgentRole>,
-    pub(crate) identity: AgentCreationIdentity,
-}
+#[cfg(all(test, unix))]
+mod registration_tests;
 
 impl AgentRuntime {
     pub async fn create_agent(
         self: &Arc<Self>,
         request: CreateAgentRequest,
     ) -> Result<AgentSummary> {
+        if request.parent_id.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "parent_id is reserved for Mai task workspace handoffs".into(),
+            ));
+        }
         self.create_agent_with_container_source(
             request,
             agents::ContainerSource::FreshImage,
@@ -73,18 +53,6 @@ impl AgentRuntime {
         self.finish_agent_registration(resource, registered).await
     }
 
-    /// 注册一个已经准备好产品资源的协作 child。
-    ///
-    /// child 的 Profile 指令由自身装配，初始任务通过 PL inbox 投递。注册失败时整棵创建
-    /// 被回滚，不会留下半成品 child。
-    pub(super) async fn register_prepared_child_agent(
-        self: &Arc<Self>,
-        mut resource: runtime_agent_creation::PreparedAgentResource,
-    ) -> Result<AgentSummary> {
-        let registered = self.register_prepared_child_thread(&mut resource).await;
-        self.finish_agent_registration(resource, registered).await
-    }
-
     /// 统一收尾：注册成功后提交创建租约并公布事件，失败则回滚全部产品资源。
     ///
     /// `commit` 之前还有一道非阻塞的父退役检查：注册可能跨越"删除采样确认 → 提交"的窗口，
@@ -94,7 +62,7 @@ impl AgentRuntime {
     async fn finish_agent_registration(
         self: &Arc<Self>,
         resource: runtime_agent_creation::PreparedAgentResource,
-        registered: Result<thread_kernel::ResidentThread>,
+        registered: Result<agent_registry::ResidentAgent>,
     ) -> Result<AgentSummary> {
         match registered {
             Ok(_) => {
@@ -132,6 +100,7 @@ impl AgentRuntime {
         }
     }
 
+    /// 创建记录时同时发布 Review 身份与冻结上下文，失败时由资源所有者回滚。
     pub(super) async fn create_agent_resource_with_container_source(
         self: &Arc<Self>,
         agent_id: AgentId,
@@ -141,44 +110,12 @@ impl AgentRuntime {
         project_id: Option<ProjectId>,
         role: Option<AgentRole>,
     ) -> Result<runtime_agent_creation::PreparedAgentResource> {
-        self.create_agent_resource(AgentCreationRequest {
-            agent_id,
-            request,
-            container_source,
-            task_id,
-            project_id,
-            role,
-            identity: AgentCreationIdentity::default(),
-        })
-        .await
-    }
-
-    /// 创建产品 Agent 记录与容器资源，并把冻结的 Profile 身份与工作区边界写入产品事实。
-    ///
-    /// 身份写入与容器准备同属一次创建事务：任一步失败都会走已有的创建回滚，不留下只写了一半
-    /// 产品事实的 Agent。
-    pub(super) async fn create_agent_resource(
-        self: &Arc<Self>,
-        creation: AgentCreationRequest,
-    ) -> Result<runtime_agent_creation::PreparedAgentResource> {
-        let AgentCreationRequest {
-            agent_id,
-            request,
-            container_source,
-            task_id,
-            project_id,
-            role,
-            identity,
-        } = creation;
-        // 发布记录前同时冻结 Review 身份与上下文；容器、文件工具和 Thread 装配都依赖它。
         let review_context = container_source.review_context();
-        let profile_id = identity.profile_id.unwrap_or_else(|| {
-            if review_context.is_some() {
-                "project-reviewer".to_string()
-            } else {
-                role.unwrap_or_default().to_string()
-            }
-        });
+        let profile_id = if review_context.is_some() {
+            "project-reviewer".to_string()
+        } else {
+            role.unwrap_or_default().to_string()
+        };
         let created = agents::create_agent_record(
             self.as_ref(),
             request,
@@ -189,7 +126,7 @@ impl AgentRuntime {
                 role,
                 review_context,
                 profile_id,
-                workspace: identity.workspace,
+                workspace: None,
             },
         )
         .await?;
@@ -363,8 +300,23 @@ impl AgentRuntime {
         })
     }
 
+    /// 生命周期和清理使用的完整 Agent 列表，包含注册中的记录。
     pub async fn list_agents(&self) -> Vec<AgentSummary> {
         let agents = self.state.agents.read().await.values().cloned().collect();
+        agents::list_agents(agents).await
+    }
+
+    /// 对外列出已完成 canonical Thread 注册的 Agent。
+    pub async fn list_registered_agents(&self) -> Vec<AgentSummary> {
+        let agents = self
+            .state
+            .agents
+            .read()
+            .await
+            .values()
+            .filter(|agent| agent.is_registered())
+            .cloned()
+            .collect();
         agents::list_agents(agents).await
     }
 

@@ -30,11 +30,19 @@ impl ThreadEventStreamService {
     pub(crate) async fn stream(
         &self,
         thread_id: String,
+        after: Option<u64>,
     ) -> Result<EventStream, mai_runtime::RuntimeError> {
-        let subscription = self.runtime.subscribe_thread(thread_id).await?;
+        let subscription = match after {
+            Some(cursor) => {
+                self.runtime
+                    .subscribe_thread_after(thread_id, cursor)
+                    .await?
+            }
+            None => self.runtime.subscribe_thread(thread_id).await?,
+        };
         let updates = futures::stream::unfold(subscription, |mut subscription| async move {
             subscription.recv().await.map(|update| {
-                let event = thread_sse_update(update);
+                let event = thread_sse_update(update, subscription.delivered_durable_cursor());
                 (Ok(event), subscription)
             })
         });
@@ -47,7 +55,7 @@ pub(crate) struct EventStreamService {
     runtime: Arc<mai_runtime::AgentRuntime>,
 }
 
-fn thread_sse_update(update: ThreadSubscriptionUpdate) -> Event {
+fn thread_sse_update(update: ThreadSubscriptionUpdate, durable_cursor: Option<u64>) -> Event {
     let event_name = match &update {
         ThreadSubscriptionUpdate::Snapshot { .. } => "snapshot",
         ThreadSubscriptionUpdate::Notification { .. } => "notification",
@@ -57,9 +65,10 @@ fn thread_sse_update(update: ThreadSubscriptionUpdate) -> Event {
         ThreadSubscriptionUpdate::Notification { notification } => Some(notification.revision),
     };
     let event = Event::default().event(event_name);
-    let event = match revision {
-        Some(revision) => event.id(revision.to_string()),
-        None => event,
+    let event = match (durable_cursor, revision) {
+        (Some(cursor), _) => event.id(format!("history:{cursor}")),
+        (None, Some(revision)) => event.id(revision.to_string()),
+        (None, None) => event,
     };
     event.json_data(update).unwrap_or_else(|error| {
         tracing::error!(error = %error, "failed to serialize Thread SSE update");

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::MaiSkillsConfig;
+use crate::shell_quote_word;
 use crate::skills::SkillCatalogService;
 use mai_protocol::{ProjectId, SkillScope, SkillsListResponse};
 use mai_store::MaiStore;
-use pl_tool::shell::shell_quote_word;
 use tokio::sync::RwLock;
 
 use crate::projects::mcp::PROJECT_WORKSPACE_PATH;
@@ -55,9 +55,7 @@ pub(crate) async fn list_from_cache(
 ) -> Result<SkillsListResponse> {
     let _guard = lock.read().await;
     let config = store.load_skills_config().await?;
-    let project_cache = cache_dir(cache_root, project_id);
-    let catalog =
-        SkillCatalogService::with_roots(project_cache, roots_for_project(cache_root, project_id));
+    let catalog = SkillCatalogService::with_roots(roots_for_project(cache_root, project_id));
     let mut response = catalog.list(&config, policy).await?;
     apply_project_source_paths(cache_root, project_id, &mut response);
     Ok(response)

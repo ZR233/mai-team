@@ -25,7 +25,7 @@ pub(super) async fn assert_rg_no_match(
     let probe = Probe::new(
         probe_id.clone(),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!(
                     "rg --no-config -n -F -- '{marker}' {private_target}"

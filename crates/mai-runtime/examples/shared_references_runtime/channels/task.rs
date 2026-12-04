@@ -149,7 +149,7 @@ pub async fn wait_for_task(
         .as_ref()
         .and_then(|target| target.get("toolId"))
         .and_then(Value::as_str)
-        .map(|tool| tool == "exec")
+        .map(|tool| tool == "exec_command")
         .unwrap_or(false);
     Ok(TaskWaitFacts {
         probe_id,
@@ -190,7 +190,7 @@ pub async fn wait_and_query(
         .as_ref()
         .and_then(|target| target.get("toolId"))
         .and_then(Value::as_str)
-        .map(|tool| tool == "exec")
+        .map(|tool| tool == "exec_command")
         .unwrap_or(false);
     let wait = TaskWaitFacts {
         status,

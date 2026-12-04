@@ -314,98 +314,77 @@ export interface ProviderTransportProfile {
 }
 
 export interface ProviderModel {
-  slug: string
-  display_name: string
-  description?: string | null
-  context_window?: number | null
-  max_context_window?: number | null
-  max_output_tokens?: number | null
-  parameters?: Array<{ name: string; label?: string | null; candidates: string[]; wire?: Record<string, unknown> }>
-  binding: {
-    transport: ProviderTransportProfile
-    request: Record<string, unknown>
-  }
-  capabilities: {
-    input: Array<{ modality: string }>
-    output: string[]
-    streaming: boolean
-    temperature: boolean
-    reasoning: boolean
-    web_search: boolean
-    tools: {
-      function_calling: boolean
-      parallel_tool_calls: boolean
-      custom_tools: boolean
-      freeform_tools: boolean
-      programmatic_tool_calling: boolean
-    }
-  }
-  pricing: { kind: string }
-  [key: string]: unknown
-}
-
-export interface PlProviderConfig {
-  preset?: string | null
-  name: string
-  base_url: string
-  bearer_token?: string | null
-  bearer_token_env?: string | null
-  http_headers?: Record<string, string> | null
-  tool_wire_policy?: string
-  apply_patch_tool_type?: string | null
-  capabilities: Record<string, unknown>
-  catalog: Record<string, unknown>
-  [key: string]: unknown
-}
-
-export interface ProviderInstance {
-  id: string
-  config: PlProviderConfig
-  models: ProviderModel[]
-  has_api_key: boolean
-  has_http_headers: boolean
-}
-
-export interface ProviderPreset {
-  pricing_enabled: boolean
-  id: string
-  display_name: string
-  description?: string | null
-  base_url: string
-  suggested_model: string
-  model_catalog_id: string
-  icon_key?: string | null
-  credential: { label: string; env_var?: string | null }
-  service_capabilities: {
-    web_search: { hosted_responses: boolean; hosted_dialect: string; standalone: string | null }
-    prompt_cache_dialect: string
-    responses_programmatic_tool_calling: boolean
-  }
-  [key: string]: unknown
-}
-
-export interface CatalogModelDescriptor {
   id: string
   display_name: string
   description: string | null
   context_window: number | null
   max_context_window: number | null
   max_output_tokens: number | null
-  transport: {
-    protocol: string
-    connection_modes: Array<{ id: string; display_name: string }>
-    default_connection_mode: string
+  transport: ProviderTransportProfile
+  max_output_token_field: "omit" | "max_output_tokens" | "max_completion_tokens" | "max_tokens" | null
+  capabilities: {
+    input: string[]
+    output: string[]
+    streaming: boolean
+    temperature: boolean
+    reasoning: boolean
+    web_search: boolean
+    function_calling: boolean
+    parallel_tool_calls: boolean
+    custom_tools: boolean
+    freeform_tools: boolean
   }
-  capabilities: Record<string, unknown>
-  reasoning: Record<string, unknown> | null
+  reasoning: { label: string | null; default: string | null; candidates: string[] } | null
+  enabled: boolean
+  selectable_for_text: boolean
   pricing: Record<string, unknown> | null
+}
+
+export interface CustomProviderModel {
+  id: string
+  metadata?: Record<string, unknown>
+  options?: Record<string, unknown>
+}
+
+export interface ProviderInstance {
+  id: string
+  config: {
+    preset: string | null
+    name: string
+    base_url: string
+    protocol: string
+    authentication: "api_key" | "chat_gpt"
+  }
+  models: ProviderModel[]
+  has_api_key: boolean
+  has_bearer_token_env: boolean
+  has_http_headers: boolean
+  models_with_headers: string[]
+}
+
+export interface ProviderPreset {
+  id: string
+  display_name: string
+  description: string | null
+  base_url: string
+  suggested_model: string
+  model_catalog_id: string
+  icon_key: string | null
+  protocol: string
+  supports_model_discovery: boolean
+  credential: { label: string; env_var: string | null }
+  service_capabilities: {
+    web_search: { hosted_responses: boolean; hosted_dialect: string; standalone: string | null }
+    prompt_cache_dialect: string
+    responses_programmatic_tool_calling: boolean
+  }
 }
 
 export interface ProviderCatalog {
   schema_version: number
   revision: string
   presets: ProviderPreset[]
-  model_catalogs: Record<string, { id: string; models: CatalogModelDescriptor[] }>
+  model_catalogs: Record<string, { id: string; models: ProviderModel[] }>
 }
 
 export interface ProvidersResponse {
@@ -438,15 +417,27 @@ export interface AgentModelPreference {
   effort?: string | null
 }
 
+export interface ResolvedAgentModelPreference {
+  provider_id: string
+  provider_name: string
+  transport: ProviderTransportProfile
+  model: string
+  model_name: string
+  reasoning_effort: string | null
+  context_tokens: number | null
+  max_context_tokens: number | null
+  output_tokens: number | null
+}
+
 export interface AgentConfigResponse {
   planner?: AgentModelPreference | null
   explorer?: AgentModelPreference | null
   executor?: AgentModelPreference | null
   reviewer?: AgentModelPreference | null
-  effective_planner?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_explorer?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_executor?: AgentModelPreference & { provider_name: string; model_name?: string | null }
-  effective_reviewer?: AgentModelPreference & { provider_name: string; model_name?: string | null }
+  effective_planner?: ResolvedAgentModelPreference | null
+  effective_explorer?: ResolvedAgentModelPreference | null
+  effective_executor?: ResolvedAgentModelPreference | null
+  effective_reviewer?: ResolvedAgentModelPreference | null
   validation_error?: string | null
 }
 

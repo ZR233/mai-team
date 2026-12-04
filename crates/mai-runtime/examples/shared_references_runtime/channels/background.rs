@@ -43,12 +43,14 @@ pub async fn case(
     let bg_probe = Probe::new(
         format!("channels-bg-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!(
                     "sh -c 'echo {marker}-start; read line; printf \"%s\\n\" \"{marker}-got:$line\" > {stdin_side_effect}; echo {marker}-got:$line; sleep 20; echo {marker}-end'"
                 ),
                 "timeoutSeconds": 120,
+                "background": true,
+                "interactive": true,
             }),
         )],
     );
@@ -201,7 +203,7 @@ pub async fn case(
     let side_probe = Probe::new(
         format!("channels-stdin-side-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({ "command": format!("sleep 2; cat {stdin_side_effect}") }),
         )],
     );
@@ -292,7 +294,7 @@ pub async fn case(
     let lease_probe = Probe::new(
         format!("channels-old-lease-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({"command": format!("sh -c 'while :; do sleep 1; done' {marker}-lease"), "timeoutSeconds": 600}),
         )],
     );
@@ -450,7 +452,7 @@ pub async fn case(
     let alive_probe = Probe::new(
         format!("channels-restart-alive-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({ "command": format!("echo {marker}-alive") }),
         )],
     );

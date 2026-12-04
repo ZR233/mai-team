@@ -61,7 +61,7 @@ async fn assert_timeout(
     let probe = Probe::new(
         format!("channels-timeout-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!("echo {marker}; sleep 30"),
                 "timeoutSeconds": 2,
@@ -135,7 +135,7 @@ async fn assert_truncation(
     let probe = Probe::new(
         format!("channels-truncate-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!(
                     "sleep 2; printf '%s\\n' '{head}'; head -c {precise} /dev/zero | tr '\\0' 'b'; printf '\\n%s\\n' '{tail}'"
@@ -258,7 +258,7 @@ async fn assert_capture_limit(
     let probe = Probe::new(
         format!("channels-oversize-{tag}"),
         vec![ProbeCall::new(
-            "exec",
+            "exec_command",
             json!({
                 "command": format!(
                     "head -c {OVERSIZE_BYTES} /dev/zero | tr '\\0' 'c'; printf '\\n%s\\n' '{marker}'"
