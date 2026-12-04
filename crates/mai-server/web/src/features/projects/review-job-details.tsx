@@ -2,20 +2,19 @@ import { useInfiniteQuery, useQuery, type UseQueryResult } from "@tanstack/react
 import { ChevronDown, CircleAlert, ExternalLink, RefreshCw } from "lucide-react"
 import { useEffect, useState } from "react"
 
-import type { PullRequestReviewHistoryItem, PullRequestReviewHistoryPage, PullRequestReviewSummary, ReviewInferenceBilling, ReviewJobDetail, ReviewRunDetail, ReviewRunSummary } from "@/api/product-types"
+import type { PullRequestReviewHistoryItem, PullRequestReviewHistoryPage, PullRequestReviewSummary, ReviewInferenceBilling, ReviewJobDetail, ReviewRunSummary } from "@/api/product-types"
 import { projectPullRequestReviewHistoryQuery, projectReviewJobQuery, projectReviewRunBillingQuery, projectReviewRunQuery } from "@/api/queries"
 import { PagePagination } from "@/components/page-pagination"
 import { ErrorState, LoadingState } from "@/components/page-state"
 import { StatusBadge } from "@/components/status"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Drawer, DrawerContent, DrawerDescription, DrawerFooter, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
+import { Drawer, DrawerContent, DrawerFooter, DrawerHeader, DrawerTitle } from "@/components/ui/drawer"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
 
@@ -82,9 +81,8 @@ export function ReviewJobDetails({ projectId, repository, review, onClose, onRer
     retryDetail={() => void detail.refetch()}
   /></>
   const actions = <ReviewDetailActions pr={review?.pr} repository={repository} reviewable={reviewable} onRereview={onRereview} pending={pending} />
-  const description = review ? `${review.history_count} retained history ${review.history_count === 1 ? "record" : "records"}` : ""
-  if (mobile) return <Drawer open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><DrawerContent className="max-h-[92svh]! overflow-hidden"><DrawerHeader className="shrink-0"><DrawerTitle>Pull request review · PR #{review?.pr ?? "—"}</DrawerTitle><DrawerDescription>{description}</DrawerDescription></DrawerHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><DrawerFooter className="shrink-0 border-t bg-background">{actions}</DrawerFooter></DrawerContent></Drawer>
-  return <Sheet open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><SheetContent className="w-full! sm:max-w-2xl!"><SheetHeader><SheetTitle>Pull request review · PR #{review?.pr ?? "—"}</SheetTitle><SheetDescription>{description}</SheetDescription></SheetHeader><ScrollArea className="min-h-0 flex-1 px-4">{content}</ScrollArea><SheetFooter>{actions}</SheetFooter></SheetContent></Sheet>
+  if (mobile) return <Drawer open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><DrawerContent aria-describedby={undefined} className="max-h-[92svh]! overflow-hidden"><DrawerHeader className="shrink-0"><DrawerTitle>Pull request review · PR #{review?.pr ?? "—"}</DrawerTitle></DrawerHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><DrawerFooter className="shrink-0 border-t bg-background">{actions}</DrawerFooter></DrawerContent></Drawer>
+  return <Sheet open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><SheetContent aria-describedby={undefined} className="w-full! sm:max-w-2xl!"><SheetHeader><SheetTitle>Pull request review · PR #{review?.pr ?? "—"}</SheetTitle></SheetHeader><ScrollArea className="min-h-0 flex-1 px-4">{content}</ScrollArea><SheetFooter>{actions}</SheetFooter></SheetContent></Sheet>
 }
 
 interface ReviewDetailsContentProps {
@@ -133,20 +131,22 @@ function historyLabel(item: PullRequestReviewHistoryItem) {
 
 function ReviewRecordContent({ projectId, item, detail, detailLoading, detailError, retryDetail }: { projectId: string; item: PullRequestReviewHistoryItem; detail?: ReviewJobDetail; detailLoading: boolean; detailError: unknown; retryDetail(): void }) {
   const [metadataOpen, setMetadataOpen] = useState(false)
-  const job = item.job
+  // 详情和历史来自独立缓存；已交付的 GitHub 回执不随其中一份缺字段而消失。
+  const latest = detail && detail.updated_at >= item.job.updated_at ? detail : item.job
+  const job = { ...latest, submission_receipt: latest.submission_receipt ?? item.job.submission_receipt ?? detail?.submission_receipt }
   const attempted = job.attempt_count > 0
   const attemptsMissing = Boolean(attempted && detail && (detail.attempts?.length ?? 0) === 0)
   const reviewStartedAt = detail?.attempts?.[0]?.started_at
   const usage = projectReviewUsage(detail?.attempts ?? [])
   return <div className="flex flex-col gap-4">
-    <div className="flex flex-wrap items-center gap-2"><StatusBadge status={job.status} /><ReviewOutcome job={job} /><EnvironmentWarningBadge job={job} />{job.status === "retry_waiting" && <Badge variant="outline">Retry scheduled</Badge>}</div>
+    <div className="flex flex-wrap items-center gap-2"><StatusBadge status={job.status} /><ReviewOutcome job={job} /><EnvironmentWarningBadge job={job} /></div>
     <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border sm:grid-cols-4"><Metric label="Attempts" value={`${job.attempt_count}/${job.max_attempts}`} /><Metric label="Created" value={formatReviewDate(job.created_at)} /><Metric label="Duration" value={reviewStartedAt ? formatReviewDuration(reviewStartedAt, job.finished_at) : "—"} /><Metric label="Next attempt" value={job.next_attempt_at ? formatReviewDate(job.next_attempt_at) : "—"} /></dl>
     {attempted && !attemptsMissing && <ReviewUsageSummary usage={usage.total} active={reviewJobIsActive(job)} />}
-    {!attempted && <Alert><CircleAlert /><AlertTitle>此记录未启动 Agent 会话</AlertTitle><AlertDescription>{job.skip_reason ? reviewSkipReasonLabel(job.skip_reason) : job.reason || "The review ended before an execution attempt was created."}</AlertDescription></Alert>}
+    {!attempted && !reviewJobIsActive(job) && <Alert><CircleAlert /><AlertTitle>此记录未启动 Agent 会话</AlertTitle><AlertDescription>{job.skip_reason ? reviewSkipReasonLabel(job.skip_reason) : job.reason || "The review ended before an execution attempt was created."}</AlertDescription></Alert>}
     {attemptsMissing && <Alert variant="destructive"><CircleAlert /><AlertTitle>Review history is incomplete</AlertTitle><AlertDescription>This Job recorded {job.attempt_count} {job.attempt_count === 1 ? "attempt" : "attempts"}, but no retained Attempt data was found.</AlertDescription></Alert>}
     {job.failure && <Alert variant="destructive"><CircleAlert /><AlertTitle>{job.status === "retry_waiting" ? "Attempt failed; retry pending" : "Review failed"}</AlertTitle><AlertDescription><span className="block">{job.failure.message}</span><span className="mt-1 block text-xs opacity-80">{job.failure.category}{job.failure.code ? ` · ${job.failure.code}` : ""}{job.failure.http_status ? ` · HTTP ${job.failure.http_status}` : ""}</span></AlertDescription></Alert>}
     {job.environment_warning && <Alert className="border-amber-500/50 bg-amber-500/5 text-amber-950 dark:text-amber-100"><CircleAlert /><AlertTitle>Latest image refresh failed</AlertTitle><AlertDescription><span className="block">{job.environment_warning.message}</span><span className="mt-1 block text-xs opacity-80">{job.environment_warning.image} · cached {shortSha(job.environment_warning.cached_image_id)} · {formatReviewDate(job.environment_warning.observed_at)}</span></AlertDescription></Alert>}
-    {job.submission_intent && !job.submission_receipt && <section className="rounded-lg border bg-muted/35 p-3"><h3 className="text-sm font-medium">GitHub submission pending</h3><p className="mt-1 text-xs text-muted-foreground">The server is reconciling one {job.submission_intent.event.replaceAll("_", " ")} review at head {shortSha(job.submission_intent.head_sha)} with {job.submission_intent.comment_count} inline comments.</p></section>}
+    {job.submission_intent && !job.submission_receipt && <section className="rounded-lg border bg-muted/35 p-3"><h3 className="text-sm font-medium">GitHub submission pending</h3><p className="mt-1 text-xs text-muted-foreground">{job.submission_intent.event.replaceAll("_", " ")} · {shortSha(job.submission_intent.head_sha)} · {job.submission_intent.comment_count} inline comments</p></section>}
     {job.submission_receipt && <section className="rounded-lg border bg-muted/35 p-3"><div className="flex items-center justify-between gap-3"><div><h3 className="text-sm font-medium">GitHub receipt</h3><p className="text-xs text-muted-foreground">Review #{job.submission_receipt.github_review_id} · {formatReviewDate(job.submission_receipt.submitted_at)}</p></div>{job.submission_receipt.html_url && <Button asChild variant="outline" size="sm"><a href={job.submission_receipt.html_url} target="_blank" rel="noreferrer"><ExternalLink data-icon="inline-start" /> Open</a></Button>}</div></section>}
     {attempted && (detailLoading ? <LoadingState rows={4} /> : detailError ? <ErrorState error={detailError} retry={retryDetail} /> : detail && !attemptsMissing ? <Attempts projectId={projectId} attempts={detail.attempts} usageByAttemptId={usage.attempts} /> : null)}
     <Collapsible open={metadataOpen} onOpenChange={setMetadataOpen} className="rounded-lg border"><CollapsibleTrigger asChild><Button variant="ghost" className="w-full justify-between rounded-lg px-3" aria-label={`${metadataOpen ? "Hide" : "Show"} technical details`}>Technical details<ChevronDown className={cn("size-4 transition-transform motion-reduce:transition-none", metadataOpen && "rotate-180")} /></Button></CollapsibleTrigger><CollapsibleContent className="border-t"><dl className="divide-y"><DetailRow label="Job" value={job.id} mono /><DetailRow label="Head SHA" value={job.head_sha} mono /><DetailRow label="Reviewer" value={job.reviewer_agent_id || "—"} mono /><DetailRow label="Source" value={job.source} /></dl></CollapsibleContent></Collapsible>
@@ -158,10 +158,7 @@ function Attempts({ projectId, attempts, usageByAttemptId }: { projectId: string
   const selectedAttempt = attempts.find((attempt) => attempt.id === selected?.id) ?? latestReviewAttempt(attempts)
   return (
     <section className="flex flex-col gap-4">
-      <div className="flex flex-col gap-1">
-        <h3 className="text-sm font-medium">Attempts</h3>
-        <p className="text-xs text-muted-foreground">Each attempt is one Agent turn; retry waiting remains part of the same review.</p>
-      </div>
+      <h3 className="text-sm font-medium">Attempts</h3>
       {attempts.length === 0
         ? <p className="rounded-lg border p-3 text-sm text-muted-foreground">No attempt has started yet.</p>
         : <div className="flex flex-wrap gap-2" role="group" aria-label="Review attempts">
@@ -193,18 +190,28 @@ function Attempts({ projectId, attempts, usageByAttemptId }: { projectId: string
 
 function ReviewAttemptActivity({ projectId, attempt }: { projectId: string; attempt: ReviewRunSummary | null }) {
   const detail = useQuery(projectReviewRunQuery(projectId, attempt?.id))
-  const billing = useInfiniteQuery(projectReviewRunBillingQuery(projectId, attempt?.id ?? null, Boolean(attempt?.reviewer_agent_id && attempt?.turn_id), Boolean(attempt && ["running", "syncing"].includes(attempt.status))))
+  const reviewerId = detail.data?.reviewer_agent_id ?? attempt?.reviewer_agent_id
+  const inputId = detail.data?.input_id ?? attempt?.input_id
+  const storedTurnId = detail.data?.turn_id ?? attempt?.turn_id
+  // 旧归档可能把 input_id 保存在 turn_id；仅有该旧值时让计费端点按 run 解析。
+  const resolvedTurnId = detail.data?.history?.turn.id ?? (inputId ? storedTurnId : undefined)
+  const billingEnabled = Boolean(reviewerId && (inputId || storedTurnId || resolvedTurnId))
+  const billing = useInfiniteQuery(projectReviewRunBillingQuery(projectId, {
+    runId: attempt?.id,
+    enabled: billingEnabled,
+    active: ["running", "syncing"].includes(detail.data?.status ?? attempt?.status ?? ""),
+  }))
   if (!attempt) return null
   if (detail.isLoading) return <LoadingState rows={3} />
   if (detail.error) return <ErrorState error={detail.error} retry={() => void detail.refetch()} />
-  const activity = detail.data ? buildReviewActivity(detail.data as ReviewRunDetail) : null
-  const billingRecords = billing.data?.pages.flatMap((page) => page.records) ?? []
-  return <section aria-label="Attempt activity" className="flex flex-col gap-4 border-t pt-4"><div className="flex flex-col gap-1"><h4 className="text-sm font-medium">Attempt activity</h4>{activity && <ReviewActivityList activity={activity} />}</div><ReviewBillingDetails billing={billingRecords} loading={billing.isLoading} error={billing.error} hasNext={Boolean(billing.hasNextPage)} loadNext={() => void billing.fetchNextPage()} loadingNext={billing.isFetchingNextPage} /></section>
+  const activity = detail.data ? buildReviewActivity(detail.data) : null
+  const billingRecords = billing.data?.pages.flatMap((page) => page.records.filter((record) => !resolvedTurnId || record.turnId === resolvedTurnId)) ?? []
+  return <section aria-label="Attempt activity" className="flex flex-col gap-4 border-t pt-4"><div className="flex flex-col gap-1"><h4 className="text-sm font-medium">Attempt activity</h4>{activity && <ReviewActivityList activity={activity} />}</div>{billingEnabled && <ReviewBillingDetails billing={billingRecords} loading={billing.isLoading} error={billing.error} hasNext={Boolean(billing.hasNextPage)} loadNext={() => void billing.fetchNextPage()} loadingNext={billing.isFetchingNextPage} />}</section>
 }
 
 function ReviewBillingDetails({ billing, loading, error, hasNext, loadNext, loadingNext }: { billing: ReviewInferenceBilling[]; loading: boolean; error: Error | null; hasNext: boolean; loadNext(): void; loadingNext: boolean }) {
   if (!billing.length && !loading && !error && !hasNext) return null
-  return <section aria-label="Model call diagnostics" className="rounded-lg border bg-muted/20 p-3"><div className="flex items-center justify-between gap-3"><div><h4 className="text-sm font-medium">Model call diagnostics</h4><p className="text-xs text-muted-foreground">PL-reported prompt cache and model receipt facts.</p></div>{hasNext && <Button type="button" variant="outline" size="sm" onClick={loadNext} disabled={loadingNext}>{loadingNext ? "Loading…" : "Load older"}</Button>}</div>{loading && <p className="mt-3 text-xs text-muted-foreground">Loading model calls…</p>}{error && <p className="mt-3 text-xs text-destructive">Unable to load model call diagnostics: {error.message}</p>}{billing.length > 0 && <div className="mt-3 flex flex-col gap-2">{billing.map((record) => <BillingRow key={`${record.effectSequence}-${record.attemptId}`} record={record} />)}</div>}</section>
+  return <section aria-label="Model call diagnostics" className="rounded-lg border bg-muted/20 p-3"><div className="flex items-center justify-between gap-3"><h4 className="text-sm font-medium">Model call diagnostics</h4>{hasNext && <Button type="button" variant="outline" size="sm" onClick={loadNext} disabled={loadingNext}>{loadingNext ? "Loading…" : "Load older"}</Button>}</div>{loading && <p className="mt-3 text-xs text-muted-foreground">Loading model calls…</p>}{error && <p className="mt-3 text-xs text-destructive">Unable to load model call diagnostics: {error.message}</p>}{billing.length > 0 && <div className="mt-3 flex flex-col gap-2">{billing.map((record) => <BillingRow key={`${record.effectSequence}-${record.attemptId}`} record={record} />)}</div>}</section>
 }
 
 function BillingRow({ record }: { record: ReviewInferenceBilling }) {

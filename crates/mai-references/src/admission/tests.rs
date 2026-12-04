@@ -17,6 +17,16 @@ use tokio::{
     time::{Duration, timeout},
 };
 
+async fn install_controls(host: &AgentHost) {
+    host.register_tools(vec![
+        any_agent::control::discover_tools::register().unwrap(),
+        any_agent::control::task_control::register().unwrap(),
+        pl_tool::lua::LuaTool::new().registration().unwrap(),
+    ])
+    .await
+    .unwrap();
+}
+
 struct ProbeModel(mpsc::UnboundedSender<()>);
 
 impl ModelSession for ProbeModel {
@@ -47,6 +57,7 @@ async fn owner_attach_restores_pending_revision_and_preserves_independent_reason
         DynModelSession::new(ProbeModel(calls)),
     )
     .expect("初始化 SDK");
+    install_controls(&host).await;
     let admission = AgentAdmission::default();
     admission.block(4);
     admission.attach_sdk(&host).await.expect("恢复参考准入原因");
@@ -121,6 +132,7 @@ impl Model for OpeningModel {
 #[tokio::test]
 async fn stop_held_execution_cancels_preparing_without_discarding_or_pausing_input() {
     let host = AgentHost::start_current("references-preparing".into(), None).expect("初始化 SDK");
+    install_controls(&host).await;
     let admission = AgentAdmission::default();
     admission.attach_sdk(&host).await.expect("接入 SDK owner");
     let ready = Arc::new(Notify::new());

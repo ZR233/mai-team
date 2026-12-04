@@ -18,7 +18,7 @@ use super::target::ProjectReviewRequest;
 use crate::runtime_agent_api::ThreadWaitOutcome;
 use crate::{Result, RuntimeError};
 
-const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "The previous response did not include the required final JSON object, so the project review scheduler could not record the result. Continue from the existing review state. If the GitHub review has already been submitted, do not submit a duplicate review. If it has not been submitted yet, submit it now using the available GitHub API tool. Then reply with only one JSON object matching this schema exactly and no surrounding text: {\"outcome\":\"review_submitted|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"short result\",\"error\":null|\"failure reason\"}";
+const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "上一条回复未包含要求的最终 JSON 对象，项目审查调度器因此无法记录结果。请基于当前审查状态继续：如果 GitHub 审查已经提交，请勿重复提交；如果尚未提交，请立即通过可用的 GitHub API 工具提交。随后仅回复一个严格符合以下结构的 JSON 对象，不要附带任何额外文本：{\"outcome\":\"review_submitted|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"简短结果说明\",\"error\":null|\"失败原因\"}";
 const REVIEWER_FINAL_JSON_REPAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const REVIEWER_TURN_CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -66,12 +66,12 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         run_id: Uuid,
     ) -> impl Future<Output = Result<Option<ProjectReviewRunDetail>>> + Send;
 
-    fn update_project_review_run_turn(
+    fn bind_project_review_run_input(
         &self,
         project_id: ProjectId,
         run_id: Uuid,
         reviewer_agent_id: AgentId,
-        turn_id: TurnId,
+        input_id: mai_protocol::InputId,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn finish_project_review_run(
@@ -99,11 +99,12 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         &self,
         reviewer_id: AgentId,
         message: String,
-    ) -> impl Future<Output = Result<TurnId>> + Send;
+    ) -> impl Future<Output = Result<mai_protocol::InputId>> + Send;
 
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &mai_protocol::InputId,
         cancellation_token: &CancellationToken,
     ) -> impl Future<Output = Result<ThreadWaitOutcome>> + Send;
 
@@ -117,6 +118,7 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
+        input_id: &mai_protocol::InputId,
     ) -> impl Future<Output = Result<String>> + Send;
 
     fn reviewer_target_is_stale(
@@ -149,6 +151,7 @@ pub(crate) async fn run_project_review_once(
         attempt_index: 1,
         project_id,
         reviewer_agent_id: None,
+        input_id: None,
         turn_id: None,
         started_at: now(),
         finished_at: None,
@@ -170,7 +173,6 @@ pub(crate) async fn run_project_review_once(
             run_id,
             project_id,
             reviewer_agent_id: None,
-            turn_id: None,
             status: ProjectReviewRunStatus::Cancelled,
             outcome: None,
             review_event: None,
@@ -192,7 +194,6 @@ pub(crate) async fn run_project_review_once(
                 run_id,
                 project_id,
                 reviewer_agent_id: None,
-                turn_id: None,
                 status: ProjectReviewRunStatus::Failed,
                 outcome: Some(ProjectReviewOutcome::Failed),
                 review_event: None,
@@ -239,6 +240,7 @@ pub(crate) async fn run_project_review_once(
             attempt_index: 1,
             project_id,
             reviewer_agent_id: Some(reviewer_id),
+            input_id: None,
             turn_id: None,
             started_at,
             finished_at: None,
@@ -270,10 +272,10 @@ pub(crate) async fn run_project_review_once(
             )
             .await?;
         let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-        ops.update_project_review_run_turn(project_id, run_id, reviewer_id, turn_id)
+        ops.bind_project_review_run_input(project_id, run_id, reviewer_id, turn_id.clone())
             .await?;
         let wait_outcome = ops
-            .wait_agent_turn(reviewer_id, &cancellation_token)
+            .wait_agent_turn(reviewer_id, &turn_id, &cancellation_token)
             .await?;
         if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
             return Err(RuntimeError::TurnCancelled);
@@ -281,7 +283,7 @@ pub(crate) async fn run_project_review_once(
         if let Some(result) = super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
             return Ok(result);
         }
-        parse_reviewer_final_response(ops, reviewer_id, &cancellation_token).await
+        parse_reviewer_final_response(ops, reviewer_id, &turn_id, &cancellation_token).await
     }
     .await;
     let cycle_result = match ops.reviewer_target_is_stale(reviewer_id).await {
@@ -303,18 +305,6 @@ pub(crate) async fn run_project_review_once(
             Ok(result)
         }),
         Err(error) => Err(error),
-    };
-    let turn_id = match ops.load_project_review_run(project_id, run_id).await {
-        Ok(run) => run.and_then(|run| run.summary.turn_id),
-        Err(err) => {
-            tracing::warn!(
-                project_id = %project_id,
-                run_id = %run_id,
-                reviewer_id = %reviewer_id,
-                "failed to reload project review run before cleanup: {err}"
-            );
-            None
-        }
     };
     let (status, outcome, review_event, summary, error, failure) = match &cycle_result {
         Ok(result) => {
@@ -354,7 +344,6 @@ pub(crate) async fn run_project_review_once(
             run_id,
             project_id,
             reviewer_agent_id: Some(reviewer_id),
-            turn_id,
             status,
             outcome,
             review_event,
@@ -400,7 +389,6 @@ async fn finish_spawned_reviewer_error(
             run_id,
             project_id,
             reviewer_agent_id: Some(reviewer_id),
-            turn_id: None,
             status: ProjectReviewRunStatus::Failed,
             outcome: Some(ProjectReviewOutcome::Failed),
             review_event: None,
@@ -433,11 +421,13 @@ async fn finish_spawned_reviewer_error(
 pub(crate) async fn parse_reviewer_final_response(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
+    input_id: &mai_protocol::InputId,
     cancellation_token: &CancellationToken,
 ) -> Result<ProjectReviewCycleResult> {
     parse_reviewer_final_response_with_timeout(
         ops,
         reviewer_id,
+        input_id,
         cancellation_token,
         REVIEWER_FINAL_JSON_REPAIR_TIMEOUT,
     )
@@ -447,12 +437,15 @@ pub(crate) async fn parse_reviewer_final_response(
 async fn parse_reviewer_final_response_with_timeout(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
+    input_id: &mai_protocol::InputId,
     cancellation_token: &CancellationToken,
     repair_timeout: Duration,
 ) -> Result<ProjectReviewCycleResult> {
     let deadline = tokio::time::Instant::now() + repair_timeout;
     let response =
-        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id)).await {
+        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id, input_id))
+            .await
+        {
             Ok(response) => response?,
             Err(_) => {
                 return Ok(retryable_review_timeout_result(
@@ -484,7 +477,7 @@ async fn parse_reviewer_final_response_with_timeout(
             );
             let wait_outcome = match tokio::time::timeout_at(
                 deadline,
-                ops.wait_agent_turn(reviewer_id, cancellation_token),
+                ops.wait_agent_turn(reviewer_id, &turn_id, cancellation_token),
             )
             .await
             {
@@ -509,17 +502,19 @@ async fn parse_reviewer_final_response_with_timeout(
             {
                 return Ok(result);
             }
-            let repaired_response =
-                match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id))
-                    .await
-                {
-                    Ok(response) => response?,
-                    Err(_) => {
-                        return Ok(retryable_review_timeout_result(
-                            ReviewTimeoutKind::FinalJsonRepair,
-                        ));
-                    }
-                };
+            let repaired_response = match tokio::time::timeout_at(
+                deadline,
+                ops.reviewer_final_response(reviewer_id, &turn_id),
+            )
+            .await
+            {
+                Ok(response) => response?,
+                Err(_) => {
+                    return Ok(retryable_review_timeout_result(
+                        ReviewTimeoutKind::FinalJsonRepair,
+                    ));
+                }
+            };
             super::parse_project_review_cycle_report(&repaired_response)
         }
     }
@@ -684,17 +679,17 @@ mod tests {
             }))
         }
 
-        async fn update_project_review_run_turn(
+        async fn bind_project_review_run_input(
             &self,
             _project_id: ProjectId,
             _run_id: Uuid,
             reviewer_agent_id: AgentId,
-            turn_id: TurnId,
+            input_id: mai_protocol::InputId,
         ) -> Result<()> {
             let mut run_summary = self.run_summary.lock().await;
             if let Some(summary) = run_summary.as_mut() {
                 summary.reviewer_agent_id = Some(reviewer_agent_id);
-                summary.turn_id = Some(turn_id);
+                summary.input_id = Some(input_id);
             }
             Ok(())
         }
@@ -743,7 +738,7 @@ mod tests {
             &self,
             _reviewer_id: AgentId,
             message: String,
-        ) -> Result<TurnId> {
+        ) -> Result<mai_protocol::InputId> {
             self.operations.lock().await.push("start_reviewer_turn");
             self.started_messages.lock().await.push(message);
             Ok(Uuid::new_v4().to_string())
@@ -752,6 +747,7 @@ mod tests {
         async fn wait_agent_turn(
             &self,
             _agent_id: AgentId,
+            _input_id: &mai_protocol::InputId,
             _cancellation_token: &CancellationToken,
         ) -> Result<ThreadWaitOutcome> {
             if self.block_wait {
@@ -768,7 +764,11 @@ mod tests {
             Ok(())
         }
 
-        async fn reviewer_final_response(&self, _reviewer_id: AgentId) -> Result<String> {
+        async fn reviewer_final_response(
+            &self,
+            _reviewer_id: AgentId,
+            _input_id: &mai_protocol::InputId,
+        ) -> Result<String> {
             let mut responses = self.responses.lock().await;
             if responses.is_empty() {
                 return Err(RuntimeError::InvalidInput(
@@ -892,8 +892,8 @@ mod tests {
         assert_eq!(Some("已提交 review"), result.summary.as_deref());
         let messages = ops.started_messages.lock().await.clone();
         assert_eq!(2, messages.len());
-        assert!(messages[1].contains("previous response did not include"));
-        assert!(messages[1].contains("do not submit a duplicate review"));
+        assert!(messages[1].contains("上一条回复未包含要求的最终 JSON 对象"));
+        assert!(messages[1].contains("请勿重复提交"));
         let finished = ops.finished_runs.lock().await.clone();
         assert_eq!(1, finished.len());
         assert_eq!(ProjectReviewRunStatus::Completed, finished[0].status);
@@ -922,6 +922,7 @@ mod tests {
         let result = parse_reviewer_final_response_with_timeout(
             &ops,
             reviewer_id,
+            &"original-input".to_owned(),
             &CancellationToken::new(),
             std::time::Duration::from_millis(20),
         )
@@ -962,6 +963,7 @@ mod tests {
             parse_reviewer_final_response_with_timeout(
                 &ops,
                 reviewer_id,
+                &"original-input".to_owned(),
                 &CancellationToken::new(),
                 std::time::Duration::from_millis(20),
             ),

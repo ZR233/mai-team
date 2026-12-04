@@ -42,15 +42,7 @@ pub(crate) trait AgentObservabilityOps: Send + Sync {
         agent_id: AgentId,
         call_id: &str,
         selection: ArtifactSelection<'_>,
-    ) -> impl Future<Output = Result<Option<ToolOutputArtifactInfo>>> + Send;
-
-    fn tool_output_artifact_file_path(
-        &self,
-        agent_id: AgentId,
-        call_id: &str,
-        artifact_id: &str,
-        name: &str,
-    ) -> PathBuf;
+    ) -> impl Future<Output = Result<Option<(ToolOutputArtifactInfo, PathBuf)>>> + Send;
 }
 
 pub(crate) async fn tool_trace(
@@ -70,16 +62,10 @@ pub(crate) async fn tool_output_artifact(
     selection: ArtifactSelection<'_>,
 ) -> Result<(ToolOutputArtifactInfo, PathBuf)> {
     ops.agent(agent_id).await?;
-    let artifact = ops
+    let (artifact, path) = ops
         .load_tool_output_artifact(agent_id, call_id, selection)
         .await?
         .ok_or_else(|| RuntimeError::InvalidInput("tool output artifact not found".to_string()))?;
-    let path = ops.tool_output_artifact_file_path(
-        artifact.agent_id,
-        &artifact.call_id,
-        &artifact.id,
-        &artifact.name,
-    );
     if !tokio::fs::try_exists(&path).await? {
         return Err(RuntimeError::InvalidInput(
             "tool output artifact has expired".to_string(),

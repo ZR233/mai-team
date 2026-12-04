@@ -11,6 +11,7 @@ pub const THREAD_SCHEMA_VERSION: u32 = 14;
 /// 会话的工作目录是当前项目根目录还是独立 Git worktree。
 ///
 /// [`crate::AgentWorkspaceMode`] 另行描述 Agent 冻结的隔离与写入策略。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadWorkspaceMode {
@@ -22,6 +23,7 @@ pub enum ThreadWorkspaceMode {
 }
 
 /// 一个 agent 独占的对话和执行队列。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
@@ -36,6 +38,7 @@ pub struct Thread {
     #[serde(default)]
     pub workspace_path: String,
     pub root_thread_id: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
     pub role: String,
@@ -46,12 +49,14 @@ pub struct Thread {
     /// 服务端最近一次成功受理用户消息的时间（Unix 秒）。
     ///
     /// 已受理的排队输入也计入。字段缺失时，列表排序使用 `created_at`。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_user_message_at: Option<i64>,
     #[serde(default)]
     pub archived: bool,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadStatus {
@@ -67,6 +72,7 @@ pub enum ThreadStatus {
 }
 
 /// Timeline 记录是否仍属于后续模型的有效上下文。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadContextDisposition {
@@ -75,22 +81,27 @@ pub enum ThreadContextDisposition {
     RolledBack,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSnapshot {
     pub schema_version: u32,
     pub revision: u64,
     pub thread: Thread,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<Turn>,
     #[serde(default)]
     pub interactions: Vec<InteractionRequest>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<ThreadRuntimeSnapshot>,
     /// 当前执行活动的摘要，空值表示没有活动。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ThreadActivity>,
     /// 当前会话存储状态，缺失表示未知。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<ThreadStorageState>,
 }
@@ -127,6 +138,7 @@ impl ThreadSnapshot {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     rename_all = "camelCase",
@@ -134,6 +146,9 @@ impl ThreadSnapshot {
     tag = "type"
 )]
 pub enum ThreadNotification {
+    ThreadStatusChanged {
+        status: ThreadStatus,
+    },
     TurnStarted {
         turn: Turn,
     },
@@ -168,6 +183,7 @@ pub enum ThreadNotification {
 /// 递增，客户端据此丢弃旧生命周期的迟到帧。`base_revision` 是本通知之前的状态水位，
 /// `revision` 是应用本通知之后的状态水位；`base_revision != 上一条 revision`（或两帧间
 /// `revision` 出现跳变）即表示缺口，客户端必须重同步而不是继续拼接增量。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadNotificationEnvelope {
@@ -200,6 +216,7 @@ impl ThreadNotificationEnvelope {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     rename_all = "camelCase",
@@ -215,14 +232,17 @@ pub enum ThreadSubscriptionUpdate {
     },
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTurnPage {
     pub turns: Vec<ThreadTurnHistory>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTurnHistory {

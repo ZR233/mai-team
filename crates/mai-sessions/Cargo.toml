@@ -18,4 +18,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+pl-tool.workspace = true
+sha2.workspace = true
 pretty_assertions.workspace = true

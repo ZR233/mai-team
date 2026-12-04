@@ -1,10 +1,7 @@
 //! Mai 的冻结路径许可与共享授权身份，不承载 SDK 工作区或宿主文件系统。
 
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use any_agent::{
     thread::ThreadError,
@@ -35,7 +32,6 @@ pub(crate) struct MaiWorkspaceAccess {
     mutations: WorkspaceMutations,
     authorization: ToolAuthorization,
     mutation: Arc<RwLock<()>>,
-    revision: Arc<AtomicU64>,
 }
 
 impl MaiWorkspaceAccess {
@@ -83,7 +79,6 @@ impl MaiWorkspaceAccess {
             mutations,
             authorization: ToolAuthorization::unique(),
             mutation: Arc::new(RwLock::new(())),
-            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -101,14 +96,6 @@ impl MaiWorkspaceAccess {
     }
     pub(crate) fn authorization(&self) -> ToolAuthorization {
         self.authorization.clone()
-    }
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-
-    /// Git 的变更适配也可调用此入口，使此前的目录游标失效。
-    pub(crate) fn invalidate_cursors(&self) {
-        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn check(&self, cancellation: &CancellationToken) -> Result<(), ToolError> {
@@ -134,7 +121,7 @@ impl MaiWorkspaceAccess {
         Ok(guard)
     }
 
-    pub(crate) async fn write(
+    pub(crate) fn try_write(
         &self,
         cancellation: &CancellationToken,
     ) -> Result<OwnedRwLockWriteGuard<()>, ToolError> {
@@ -145,12 +132,43 @@ impl MaiWorkspaceAccess {
                 "冻结工作区只读",
             )));
         }
-        let guard = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ToolError::new(ThreadError::Cancelled)),
-            guard = self.mutation.clone().write_owned() => guard,
-        };
+        let guard = self.mutation.clone().try_write_owned().map_err(|_| {
+            const BUSY: &str =
+                "workspace_busy: 先关闭 stdin 或等待在途命令完成，再重试 apply_patch";
+            ToolError::operation(
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, BUSY),
+                any_agent::tool::ToolOutput::from_data(
+                    serde_json::json!({"code":"workspace_busy","message":BUSY}),
+                    vec![any_agent::context::ContextContent::Text { text: BUSY.into() }],
+                ),
+            )
+        })?;
         self.check(cancellation)?;
-        self.invalidate_cursors();
         Ok(guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn patch_rejects_while_same_program_still_owns_interactive_command() {
+        let workspace = MaiWorkspaceAccess::confined("/workspace/repo".into());
+        let cancellation = CancellationToken::new();
+        // 交互命令保持读许可，只有 Program 从补丁调用返回，才有机会发送 EOF。
+        let running_command = workspace.read(&cancellation).await.unwrap();
+        let error = workspace.try_write(&cancellation).unwrap_err();
+        assert!(error.to_string().contains("workspace_busy"));
+        drop(running_command);
+        assert!(workspace.try_write(&cancellation).is_ok());
+        cancellation.cancel();
+        assert!(
+            workspace
+                .try_write(&cancellation)
+                .unwrap_err()
+                .to_string()
+                .contains("cancel")
+        );
     }
 }

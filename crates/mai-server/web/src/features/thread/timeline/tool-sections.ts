@@ -22,6 +22,7 @@ export interface ToolMatch {
 
 export type ToolSection =
   | { kind: "fields"; title: string; items: ToolFact[] }
+  | { kind: "diff"; title: string; text: string }
   | { kind: "code"; title: string; text: string }
   | { kind: "markdown"; title: string; text: string }
   | { kind: "list"; title: string; items: string[] }

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use mai_protocol::{AgentId, AgentRole, AgentSummary, TaskId, TaskStatus, TurnId, TurnState};
+use mai_protocol::{AgentId, AgentRole, AgentSummary, TaskId, TaskStatus, TurnState};
 
 use crate::state::RuntimeState;
 use crate::{Result, RuntimeError};
@@ -24,7 +24,7 @@ pub(crate) trait TaskWorkflowOps: TaskUpdateOps {
         &self,
         agent_id: AgentId,
         message: String,
-    ) -> impl Future<Output = Result<TurnId>> + Send;
+    ) -> impl Future<Output = Result<mai_protocol::InputId>> + Send;
 
     fn wait_agent(
         &self,
@@ -60,7 +60,7 @@ pub(crate) async fn run_task_workflow(
     ops.start_agent_turn(
         executor.id,
         format!(
-            "Implement the approved task plan below. Keep changes scoped, run verification, and report touched files and test results.\n\n{}",
+            "请按以下已批准的任务计划实施改动。严控修改范围、运行必要验证，并汇报改动文件与测试结果。\n\n{}",
             plan_markdown
         ),
     )
@@ -79,7 +79,7 @@ pub(crate) async fn run_task_workflow(
         ops.start_agent_turn(
             reviewer.id,
             format!(
-                "Review the executor's changes for the approved task plan. Use submit_review_result with passed=true only when there are no blocking issues. Include concrete findings and a concise summary.\n\nApproved plan:\n{}",
+                "请对照已批准的任务计划审查执行者的改动。仅在不存在阻塞性问题时才调用 `submit_review_result` 且设 `passed=true`，并附上具体发现与简明总结。\n\n已批准计划：\n{}",
                 plan_markdown
             ),
         )
@@ -120,7 +120,7 @@ pub(crate) async fn run_task_workflow(
         ops.start_agent_turn(
             executor.id,
             format!(
-                "The reviewer found issues. Fix them, rerun verification, and report the changes.\n\nReview findings:\n{}\n\nReview summary:\n{}",
+                "审查发现以下问题，请逐项修复、重新运行验证，并汇报改动情况。\n\n审查发现：\n{}\n\n审查总结：\n{}",
                 review.findings, review.summary
             ),
         )

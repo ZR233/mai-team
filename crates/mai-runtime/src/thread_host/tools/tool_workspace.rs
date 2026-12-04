@@ -8,21 +8,28 @@
 //! 语义分别由 `turn::command`、`turn::workspace_file` 与 `thread_resources` 提供。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use crate::turn::lua::MaiLuaTool;
+use any_agent::context::ResourceAccess;
 use any_agent::tool::opaque::Registration;
-use mai_docker::DockerProcessOwner;
 use mai_protocol::{AgentRole, AgentSummary, AgentWorkspaceAssignmentSnapshot, AgentWorkspaceMode};
 use mai_references::AgentEnvironmentLease;
+use pl_tool::{
+    binding::{ToolCallPolicy, prepare_registration},
+    command::{CommandProcessManager, ExecutorCommandBackend, WorkspaceExecutionBinding},
+    environment::ShellDialect,
+    exec::ThreadExecTool,
+    execution_domain::{ExecutionDomainLease, ThreadExecutionDomains},
+    workspace::{AgentWorkspace, ToolWorkspace},
+};
 
 use crate::state::AgentRecord;
 use crate::thread_resources::{MaiResourceStore, thread_resources_root};
-use crate::turn::command::MaiCommandBackend;
+use crate::turn::command::MaiDockerBackend;
 use crate::turn::container::MaiContainerBackend;
 use crate::turn::workspace_file::MaiWorkspaceFileBackend;
-use crate::turn::workspace_registrations::{
-    MaiWorkspaceAccess, command_registrations, workspace_file_registrations,
-};
+use crate::turn::workspace_registrations::{MaiWorkspaceAccess, workspace_file_registrations};
 use crate::{AgentRuntime, Result, RuntimeError};
 
 /// 没有绑定项目仓库的 Agent 容器内工作区根；这是容器 workspace volume 的挂载点。
@@ -31,9 +38,18 @@ pub(crate) const AGENT_CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
 /// 一个 Thread 独占的容器工作区工具集合。
 pub(crate) struct MaiThreadWorkspaceTools {
     workspace: MaiWorkspaceAccess,
-    commands: Arc<MaiCommandBackend>,
-    archive: Arc<MaiResourceStore>,
+    processes: Arc<CommandProcessManager<MaiDockerBackend>>,
+    domains: Arc<ThreadExecutionDomains<MaiDockerBackend>>,
+    resources: ResourceAccess,
     files: Arc<MaiWorkspaceFileBackend>,
+}
+
+/// 同一环境世代复用路由及授权；manager 弱引用避免循环持有 Runtime。
+pub(crate) struct CommandWorkspaceGeneration {
+    generation: uuid::Uuid,
+    workspace: MaiWorkspaceAccess,
+    binding: WorkspaceExecutionBinding,
+    manager: Weak<CommandProcessManager<MaiDockerBackend>>,
 }
 
 impl MaiThreadWorkspaceTools {
@@ -49,7 +65,45 @@ impl MaiThreadWorkspaceTools {
         summary: &AgentSummary,
         lease: Arc<AgentEnvironmentLease>,
     ) -> Result<Self> {
-        let workspace = agent_workspace(summary);
+        let (workspace, binding, processes) = {
+            let generation = lease.generation();
+            let mut slot = agent.command_processes.lock().await;
+            if let Some(current) = slot
+                .as_mut()
+                .filter(|current| current.generation == generation)
+            {
+                let processes = current.manager.upgrade().unwrap_or_else(|| {
+                    let processes = Arc::new(CommandProcessManager::unbound());
+                    current.manager = Arc::downgrade(&processes);
+                    processes
+                });
+                (
+                    current.workspace.clone(),
+                    current.binding.clone(),
+                    processes,
+                )
+            } else {
+                let workspace = agent_workspace(summary);
+                // 仅借用 SDK 路由身份，没有宿主执行或文件能力。
+                let binding = ExecutorCommandBackend::local(workspace.root())
+                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
+                    .binding();
+                let processes = Arc::new(CommandProcessManager::unbound());
+                let cancellation = lease.cancellation();
+                let grant = workspace.authorization();
+                tokio::spawn(async move {
+                    cancellation.cancelled().await;
+                    grant.revoke();
+                });
+                *slot = Some(CommandWorkspaceGeneration {
+                    generation,
+                    workspace: workspace.clone(),
+                    binding: binding.clone(),
+                    manager: Arc::downgrade(&processes),
+                });
+                (workspace, binding, processes)
+            }
+        };
         let container = Arc::new(MaiContainerBackend::new(
             Arc::clone(&runtime),
             Arc::clone(&lease),
@@ -70,40 +124,33 @@ impl MaiThreadWorkspaceTools {
             &workspace,
             read_only_roots,
         ));
-        let processes = {
-            let mut slot = agent.command_processes.lock().await;
-            let generation = lease.generation();
-            let existing = slot
-                .as_ref()
-                .filter(|(current, _)| *current == generation)
-                .and_then(|(_, processes)| processes.upgrade());
-            existing.unwrap_or_else(|| {
-                let processes = Arc::new(DockerProcessOwner::new(
-                    runtime.deps.docker.clone(),
-                    lease.container_id(),
-                ));
-                *slot = Some((generation, Arc::downgrade(&processes)));
-                processes
-            })
-        };
-        let commands = Arc::new(MaiCommandBackend::new(
+        let commands = Arc::new(MaiDockerBackend::new(
             Arc::clone(&runtime),
             lease,
-            &workspace,
-            processes,
+            workspace.clone(),
         ));
-        let archive = Arc::new(MaiResourceStore::new(thread_resources_root(
-            &runtime.artifact_files_root,
-        )));
+        let archive = MaiResourceStore::new(thread_resources_root(&runtime.artifact_files_root));
+        let display = ToolWorkspace::new(AgentWorkspace::local(binding.root()));
+        let domain = ExecutionDomainLease::new(binding, "docker", None)
+            .with_authorization(workspace.authorization())
+            .with_patch_capability(None)
+            .with_commands(commands, ShellDialect::Sh, Arc::new(archive.clone()));
+        let domains = Arc::new(ThreadExecutionDomains::single(
+            display,
+            domain,
+            "Docker 工作区",
+            Some("docker".into()),
+        ));
         Ok(Self {
             workspace,
-            commands,
-            archive,
+            processes,
+            domains,
+            resources: ResourceAccess::new(archive),
             files,
         })
     }
 
-    /// Git 变更适配可共享许可身份，并在受理写操作时使目录游标失效。
+    /// Git 和文件命令读取相同的冻结路径与授权。
     pub(crate) fn access(&self) -> MaiWorkspaceAccess {
         self.workspace.clone()
     }
@@ -120,12 +167,27 @@ impl std::fmt::Debug for MaiThreadWorkspaceTools {
 
 impl MaiThreadWorkspaceTools {
     pub(super) fn command_registrations(&self) -> Result<Vec<Registration>> {
-        command_registrations(
-            Arc::clone(&self.commands),
-            Arc::clone(&self.archive),
-            self.workspace.clone(),
+        let definition = self.domains.exec_definition();
+        let exec = prepare_registration("exec", &definition, ToolCallPolicy::DirectOnly)
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        let lua = MaiLuaTool::new(
+            self.processes.clone(),
+            self.domains.clone(),
+            self.resources.clone(),
+            self.workspace.authorization(),
         )
-        .map_err(|error| RuntimeError::InvalidInput(format!("命令工具注册失败：{error}")))
+        .registration()
+        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        Ok(vec![
+            lua,
+            ThreadExecTool::from_process_manager(
+                self.processes.clone(),
+                self.domains.clone(),
+                definition,
+            )
+            .registration(exec)
+            .with_authorization(self.workspace.authorization()),
+        ])
     }
 
     pub(super) fn workspace_file_registrations(&self) -> Result<Vec<Registration>> {
@@ -140,7 +202,7 @@ impl MaiThreadWorkspaceTools {
 /// 容器内 `/workspace/repo` 为根，其余 Agent 以容器 workspace 挂载点 `/workspace` 为根。
 /// 根 Agent 的受控范围固定在项目根内；由产品创建的 child 按角色获得 Profile 语义：
 /// `executor` 是受写目录约束的 `directory` 工作区，其余角色是 `unrestricted` 工作区。
-/// Project Review Thread 无论角色如何都固定为只读受限工作区，审查期间不得改动仓库。
+/// Review 只允许写一次性仓库；受信项目视图和参考保持只读。
 pub(crate) fn agent_workspace(summary: &AgentSummary) -> MaiWorkspaceAccess {
     let root: PathBuf = if summary.project_id.is_some() {
         crate::projects::workspace::AGENT_WORKSPACE_REPO_PATH.into()
@@ -148,7 +210,7 @@ pub(crate) fn agent_workspace(summary: &AgentSummary) -> MaiWorkspaceAccess {
         AGENT_CONTAINER_WORKSPACE_ROOT.into()
     };
     if summary.review_run_id.is_some() {
-        return MaiWorkspaceAccess::readonly(root);
+        return MaiWorkspaceAccess::confined(root);
     }
     // 协作 child 在创建时冻结了自己的工作区收据；只要有收据，它就是这个 Thread 的唯一权威，
     // 不再按角色重新猜测边界。

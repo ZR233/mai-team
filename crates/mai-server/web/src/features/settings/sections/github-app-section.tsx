@@ -12,7 +12,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldTitle } from "@/components/ui/field"
+import { Field, FieldContent, FieldGroup, FieldTitle } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
@@ -126,7 +126,7 @@ export function GithubAppSection() {
 
   return (
     <>
-      <SettingsHeader title="GitHub App" description="Connect mai-relay and manage relay-owned GitHub App installations." status={<StatusBadge status={relay.data?.connected ? "connected" : "unavailable"} />} />
+      <SettingsHeader title="GitHub App" status={<StatusBadge status={relay.data?.connected ? "connected" : "unavailable"} />} />
       <SettingsBody>
         <div className="mb-5 grid gap-3 sm:grid-cols-3">
           <Metric label="Relay" value={relay.data?.connected ? "Connected" : "Unavailable"} detail={relay.data?.relay_url || relay.data?.message || "Not configured"} status={relay.data?.connected ? "connected" : "unavailable"} />
@@ -139,7 +139,7 @@ export function GithubAppSection() {
             <h2 className="mb-4 text-sm font-semibold">Relay connection</h2>
             <FieldGroup>
               <Field orientation="horizontal" className="rounded-lg border bg-muted/40 p-3">
-                <FieldContent><FieldTitle>Enable relay</FieldTitle><FieldDescription>Connect this server to the configured mai-relay endpoint.</FieldDescription></FieldContent>
+                <FieldContent><FieldTitle>Enable relay</FieldTitle></FieldContent>
                 <Switch aria-label="Enable relay" checked={relayForm.enabled} onCheckedChange={(enabled: boolean) => setRelayForm({ ...relayForm, enabled })} />
               </Field>
               <FormField label="Relay URL"><Input value={relayForm.url} onChange={(event) => setRelayForm({ ...relayForm, url: event.target.value })} placeholder="https://relay.example" /></FormField>
@@ -208,7 +208,6 @@ function VerifiedIdentity({ settings, connected, refreshing, onRefresh }: { sett
             <h2 id="verified-github-identity" className="text-sm font-semibold">Verified identity</h2>
             <Badge variant={verified ? "outline" : "secondary"}>{verified ? "Verified by GitHub" : "Refresh required"}</Badge>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Review authorship is matched by the immutable GitHub Bot user ID.</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!connected || refreshing} onClick={onRefresh}>

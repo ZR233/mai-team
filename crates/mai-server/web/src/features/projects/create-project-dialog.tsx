@@ -18,12 +18,11 @@ import type {
   RuntimeDefaults,
 } from "@/api/product-types"
 import { queryKeys } from "@/api/queries"
-import { StatusBadge } from "@/components/status"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldTitle } from "@/components/ui/field"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { Field, FieldContent, FieldGroup, FieldTitle } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
@@ -137,7 +136,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
   const selectedInstallation = installations.data?.installations.find((installation) => String(installation.id) === sourceId)
   const appReady = Boolean(relay.data?.connected && (app.data?.app_slug || app.data?.install_url))
 
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="max-h-[92vh] overflow-auto sm:max-w-3xl"><DialogHeader><DialogTitle>New project</DialogTitle><DialogDescription>Select a verified GitHub source, repository, and isolated runtime.</DialogDescription></DialogHeader>
+  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent aria-describedby={undefined} className="max-h-[92vh] overflow-auto sm:max-w-3xl"><DialogHeader><DialogTitle>New project</DialogTitle></DialogHeader>
     <Tabs value={mode} onValueChange={chooseMode}><TabsList className="grid w-full grid-cols-2"><TabsTrigger value="git_account"><KeyRound data-icon="inline-start" /> Git account</TabsTrigger><TabsTrigger value="github_app"><Github data-icon="inline-start" /> GitHub App</TabsTrigger></TabsList></Tabs>
     {loading ? <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground"><Spinner /> Loading repository sources…</div> : <div className="grid gap-6 md:grid-cols-[1fr_1.2fr]">
       <FieldGroup>
@@ -154,9 +153,8 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
       <FieldGroup>
         <ProjectField label="Find repository"><div className="flex gap-2"><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="owner/repository" /><Button variant="outline" size="icon" onClick={() => void repositories.refetch()} aria-label="Refresh repositories"><RefreshCw data-icon="inline-start" /></Button></div></ProjectField>
         <div className="max-h-64 divide-y overflow-auto rounded-lg border">{visibleRepositories.map((repository) => <button type="button" key={repository.id} onClick={() => chooseRepository(repository)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-muted"><span className="min-w-0 flex-1"><strong className="block truncate text-sm">{repository.full_name}</strong><small className="text-xs text-muted-foreground">{repository.default_branch || "main"}{repository.private ? " · private" : ""}</small></span>{repository.full_name === repositoryName && <Check className="size-4" />}</button>)}{repositories.isLoading && <div className="flex items-center justify-center gap-2 p-5 text-xs text-muted-foreground"><Spinner /> Loading repositories…</div>}{!repositories.isLoading && !visibleRepositories.length && <div className="p-5 text-center text-xs text-muted-foreground">No repositories found.</div>}</div>
-        <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Automatic review</FieldTitle><FieldDescription>Watch eligible pull requests.</FieldDescription></FieldContent><Switch aria-label="Enable automatic review" checked={autoReview} onCheckedChange={setAutoReview} /></Field>
+        <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Automatic review</FieldTitle></FieldContent><Switch aria-label="Enable automatic review" checked={autoReview} onCheckedChange={setAutoReview} /></Field>
         <ProjectField label="Reviewer instructions"><Textarea value={reviewerPrompt} onChange={(event) => setReviewerPrompt(event.target.value)} placeholder="Optional project-specific review focus" /></ProjectField>
-        <Alert><AlertDescription><StatusBadge status={selected ? "ready" : "incomplete"} /> <span className="ml-2">{selected ? `${selected.full_name} is ready to provision.` : "Choose a repository to continue."}</span></AlertDescription></Alert>
       </FieldGroup>
     </div>}
     <section className="flex flex-col gap-3 rounded-lg border p-4">
@@ -184,7 +182,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
 }
 
 function SourceEmpty({ title, href }: { title: string; href: string }) {
-  return <Empty className="border border-dashed py-5"><EmptyHeader><EmptyTitle>{title}</EmptyTitle><EmptyDescription>Configure a repository source before creating a project.</EmptyDescription></EmptyHeader><Button asChild variant="outline" size="sm"><Link to={href}>Open settings</Link></Button></Empty>
+  return <Empty className="border border-dashed py-5"><EmptyHeader><EmptyTitle>{title}</EmptyTitle></EmptyHeader><Button asChild variant="outline" size="sm"><Link to={href}>Open settings</Link></Button></Empty>
 }
 
 function ProjectField({ label, children }: { label: string; children: React.ReactNode }) {

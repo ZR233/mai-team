@@ -20,8 +20,21 @@ describe("PL Thread 与 Agent 产品资源状态", () => {
   it("产品资源状态与 PL Thread 状态保持正交", () => {
     expect(agentPresentationStatus(agent("running", "deleting"))).toBe("deleting")
     expect(agentCanRunThread(agent("idle", "provisioning"))).toBe(false)
-    expect(agentPresentationStatus(agent("waitingTool"), "streaming")).toBe("streaming")
-    expect(agentPresentationStatus(agent("closed"), "streaming")).toBe("closed")
+    expect(agentPresentationStatus(agent("waitingTool"), { status: "running" })).toBe("running")
+    expect(agentPresentationStatus(agent("running"), { status: "closed" })).toBe("closed")
+  })
+  it("审批只改变等待工具的显示标签，不替换 Thread 状态", () => {
+    const current = agent("idle")
+    expect(agentPresentationStatus(current, { status: "waitingTool", activityKind: "awaitingApproval" })).toBe("awaitingApproval")
+    expect(agentPresentationStatus(current, { status: "waitingInteraction", activityKind: "awaitingApproval" })).toBe("waitingInteraction")
+    expect(agentCanRunThread(current, "waitingTool")).toBe(true)
+  })
+
+  it("产品列表缺少 runtime 时，仍可由权威 SSE 快照恢复状态", () => {
+    const summary = { ...agent("idle"), runtime: undefined }
+    expect(agentPresentationStatus(summary)).toBe("unavailable")
+    expect(agentPresentationStatus(summary, { status: "waitingInteraction" })).toBe("waitingInteraction")
+    expect(agentCanRunThread(summary, "idle")).toBe(true)
   })
 })
 

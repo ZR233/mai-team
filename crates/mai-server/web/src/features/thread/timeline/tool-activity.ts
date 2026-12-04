@@ -6,9 +6,11 @@
  * 视图组件只消费本模块产出的模型，不做业务推导。
  */
 
-import type { ThreadItem, ThreadToolOutput } from "@/events/thread-events.generated"
+import type { ThreadItem, ThreadToolInvocation, ThreadToolOutput } from "@/events/thread-events.generated"
 
 import { asRecord, humanize, inlinePreview, numberValue, parseToolText, stringValue, type ToolJsonRecord } from "./tool-json"
+import { formatDuration } from "./duration"
+import { toolContract, toolSummary as contractSummary } from "./tool-contracts"
 import { buildToolInputSections, buildToolResultSections, type ToolSection } from "./tool-sections"
 
 /** 工具调用的终局/进行状态；分组行据此统计失败数与活跃态。 */
@@ -24,6 +26,13 @@ export interface ToolActivity {
   title: string
   summary: string
   outcome: ToolOutcome
+  contract?: string
+  icon?: string
+  callIds: string[]
+  parentToolCallId?: string
+  duration: string | null
+  exitCode?: number
+  statusLabel: string
   sections: ToolSection[]
   artifacts: ToolArtifactView[]
   /** 原始 JSON 折叠区；仅在载荷是结构化 JSON 时给出。 */
@@ -51,32 +60,48 @@ const TOOL_TITLES: Record<string, string> = {
 
 export function buildToolActivity(item: ToolCallItem): ToolActivity {
   const tool = item.state.data
-  const output = toolOutput(tool.state)
-  const error = tool.state.kind === "failed" ? tool.state.data.failure.message : undefined
-  const denialReason = tool.state.kind === "denied" ? tool.state.data.reason : undefined
-  const resultText = output?.result ?? streamedOutput(tool.state)
-  const parsedArguments = parseToolText(tool.invocation.arguments)
-  const parsedResult = parseToolText(resultText)
-  const argumentsRecord = asRecord(parsedArguments.value)
-  const resultRecord = asRecord(parsedResult.value)
-  const name = inferToolName(tool.invocation.name, argumentsRecord, resultRecord)
-
-  const sections = [
-    ...buildToolInputSections(name, parsedArguments),
-    ...buildToolResultSections(name, parsedResult),
-  ]
-  if (error) sections.push({ kind: "text", title: "Error", text: error })
-  if (denialReason) sections.push({ kind: "text", title: "Denied", text: denialReason })
-
+  const invocation: ThreadToolInvocation | undefined = tool?.invocation
+  const state = tool?.state
+  const name = stringValue(invocation?.name)
+  const rawArguments = stringValue(invocation?.arguments)
+  const output = state ? toolOutput(state) : undefined
+  const resultText = stringValue(output?.result ?? (state && streamedOutput(state)))
+  const input = parseToolText(rawArguments)
+  const parsedResult = output ? parseToolText(resultText) : { value: resultText, text: resultText, structured: false }
+  const args = asRecord(input.value)
+  const result = asRecord(parsedResult.value)
+  const adapter = toolContract(name, stringValue(invocation?.presentationContract))
+  const payload = { input, output: parsedResult, args, result, cwd: invocation?.workingDirectory }
+  const exitCode = numberValue(output?.exitCode) ?? (!adapter || adapter.id === "builtin.exec@3" ? numberValue(result?.exitCode ?? result?.code) : undefined)
+  const outcome = state ? toolOutcome(item, !adapter || adapter.id === "builtin.exec@3" ? result : null, exitCode) : "failed"
+  const reason = state?.kind === "failed" ? state.data?.failure?.message
+    : state?.kind === "denied" || state?.kind === "interrupted" || state?.kind === "cancelled" ? state.data?.reason : undefined
+  const malformed = !name || !state
+  const details = () => {
+    const sections = adapter ? adapter.sections(payload) : [
+      ...buildToolInputSections(name, input), ...buildToolResultSections(name, parsedResult),
+    ]
+    if (reason) sections.push({ kind: "text", title: state?.kind === "denied" ? "Denied" : "Error", text: reason })
+    if (malformed) sections.push({ kind: "code", title: "Original record", text: JSON.stringify(item, null, 2) })
+    return sections
+  }
+  let sections: ToolSection[] | undefined
   return {
     id: item.id,
-    title: TOOL_TITLES[name] ?? humanize(name || "tool"),
-    summary: toolSummary(name, argumentsRecord, resultRecord, parsedArguments.text, parsedResult.text),
-    outcome: toolOutcome(item, resultRecord),
-    sections,
-    artifacts: artifactViews(output?.outputArtifacts),
-    rawArguments: parsedArguments.structured ? tool.invocation.arguments ?? null : null,
-    rawResult: parsedResult.structured ? resultText ?? null : null,
+    title: malformed ? "Tool record" : adapter?.title ?? (Object.hasOwn(TOOL_TITLES, name) ? TOOL_TITLES[name] : humanize(name)),
+    summary: adapter ? contractSummary(stringValue(invocation?.summary), adapter, payload) : inlinePreview(stringValue(invocation?.summary)) || toolSummary(name, args, result, input.text, parsedResult.text),
+    contract: adapter?.id,
+    icon: adapter?.icon,
+    callIds: [...new Set([invocation?.toolCallId, invocation?.callId].map(stringValue).filter(Boolean))],
+    parentToolCallId: stringValue(invocation?.parentToolCallId) || undefined,
+    outcome,
+    statusLabel: state?.kind === "awaitingApproval" ? "Waiting for tool approval" : state?.kind === "cancelling" ? "Stopping" : humanize(outcome),
+    duration: outcome === "active" ? null : formatDuration(item.createdAt, item.updatedAt),
+    exitCode,
+    get sections() { return sections ??= details() },
+    artifacts: artifactViews([...(Array.isArray(output?.outputArtifacts) ? output.outputArtifacts : []), ...(Array.isArray(output?.attachments) ? output.attachments : []), ...(Array.isArray(result?.outputArtifacts) ? result.outputArtifacts : [])]),
+    rawArguments: rawArguments || null,
+    rawResult: resultText || null,
   }
 }
 
@@ -85,12 +110,10 @@ export function isFailedOutcome(outcome: ToolOutcome): boolean {
   return outcome === "failed" || outcome === "denied" || outcome === "timedOut" || outcome === "interrupted"
 }
 
-function toolOutcome(item: ToolCallItem, result: ToolJsonRecord | null): ToolOutcome {
+function toolOutcome(item: ToolCallItem, result: ToolJsonRecord | null, exitCode?: number): ToolOutcome {
   const state = item.state.data.state
-  const output = toolOutput(state)
-  if (state.kind === "failed" && state.data.failure.kind === "timedOut") return "timedOut"
+  if (state.kind === "failed" && state.data?.failure?.kind === "timedOut") return "timedOut"
   if (result?.timedOut === true) return "timedOut"
-  const exitCode = output?.exitCode ?? numberValue(result?.exitCode)
   if (exitCode !== undefined && exitCode !== 0) return "failed"
 
   switch (state.kind) {
@@ -113,14 +136,15 @@ function toolOutcome(item: ToolCallItem, result: ToolJsonRecord | null): ToolOut
     case "succeeded":
       return "completed"
   }
+  return "failed"
 }
 
 function toolOutput(state: ToolCallItem["state"]["data"]["state"]): ThreadToolOutput | undefined {
   switch (state.kind) {
     case "succeeded":
-      return state.data.output
+      return state.data?.output
     case "failed":
-      return state.data.output
+      return state.data?.output
     case "queued":
     case "cancelling":
     case "interrupted":
@@ -140,7 +164,7 @@ function streamedOutput(state: ToolCallItem["state"]["data"]["state"]): string |
   switch (state.kind) {
     case "running":
     case "cancelling":
-      return state.data.streamedOutput
+      return state.data?.streamedOutput
     case "queued":
     case "interrupted":
     case "started":
@@ -164,23 +188,6 @@ function artifactViews(artifacts: unknown[] | undefined): ToolArtifactView[] {
     const id = stringValue(record.id) || undefined
     return [{ id, label }]
   })
-}
-
-/** 名称缺失时按载荷形状推断工具类型，保证未知工具也有可读展示。 */
-function inferToolName(name: string | undefined, args: ToolJsonRecord | null, result: ToolJsonRecord | null): string {
-  if (name?.trim()) return name.trim()
-  if (result?.stdout !== undefined && result.stderr !== undefined && result.status !== undefined) return "exec"
-  if (result?.contentHash !== undefined && result.revision !== undefined) {
-    if (result.matches !== undefined) return "search_session_note"
-    if (result.text !== undefined) return "read_session_note"
-    return "apply_session_note_patch"
-  }
-  if (result?.files !== undefined && result.query !== undefined) return "search_files"
-  if (result?.path !== undefined && result.text !== undefined) return "read_file"
-  if (result?.changedFiles !== undefined || result?.added !== undefined) return "apply_patch"
-  if (result?.html_url !== undefined || (result?.id !== undefined && result?.node_id !== undefined)) return "github_api_request"
-  if (args?.method !== undefined && args.path !== undefined) return "github_api_request"
-  return "tool"
 }
 
 function toolSummary(

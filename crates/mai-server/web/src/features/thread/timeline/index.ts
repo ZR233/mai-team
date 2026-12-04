@@ -5,4 +5,6 @@
  * 引用各子模块；对外只导出 chat 与 review 共用的视图入口。
  */
 
-export { ThreadTimeline, TimelineEntriesView } from "./timeline-view"
+export { ThreadTimeline, TimelineEntriesView, TimelineProjectionView } from "./timeline-view"
+
+export { buildTimelineEntries, type TimelineEntry } from "./timeline-entries"

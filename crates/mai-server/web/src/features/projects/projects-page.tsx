@@ -55,7 +55,6 @@ export default function ProjectsPage() {
   const items = (projects.data ?? []).map((project) => ({
     id: project.id,
     title: project.name,
-    subtitle: String(project.repository_full_name || project.repository || "Repository"),
     status: <StatusDot status={project.status} />,
     icon: project.name.slice(0, 1).toUpperCase(),
   }))
@@ -72,7 +71,7 @@ export default function ProjectsPage() {
     <div className="relative flex h-full min-h-0">
       <ResourceSidebar title="Projects" items={items} selectedId={selectedId} onSelect={(id) => guardNavigate(() => navigate(`/projects/${id}`))} onCreate={() => setCreateOpen(true)} />
       {!selectedId
-        ? <ProjectPageState><EmptyState title="No projects yet" description="Connect a repository to create a maintainer and review workspace." action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New project</Button>} /></ProjectPageState>
+        ? <ProjectPageState><EmptyState title="No projects yet" action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New project</Button>} /></ProjectPageState>
         : detail.isLoading
           ? <ProjectPageState><LoadingState rows={7} /></ProjectPageState>
           : detail.error
@@ -201,7 +200,7 @@ function RepositoryPanel({ project, refresh, onDeleted }: { project: ProjectDeta
   return (
     <div className="min-h-0 flex-1 overflow-auto p-5 md:p-7"><div className="mx-auto flex max-w-3xl flex-col gap-5">
       <div className="divide-y rounded-lg border"><InfoRow label="Repository" value={String(project.repository_full_name || project.repository || "—")} /><InfoRow label="Default branch" value={String(project.branch || project.default_branch || "—")} /><InfoRow label="Clone status" value={String(project.clone_status || project.status)} /><InfoRow label="Authentication" value={project.auth_status || "—"} /></div>
-      <section className="flex flex-col gap-4 rounded-lg border p-5"><div><h2 className="text-sm font-semibold">Project settings</h2><p className="text-xs text-muted-foreground">Repository workspace and reviewer behavior.</p></div><FieldGroup><Field><FieldLabel htmlFor="project-name">Name</FieldLabel><Input id="project-name" value={name} onChange={(event) => setName(event.target.value)} /></Field><Field><FieldLabel htmlFor="project-image">Docker image</FieldLabel><Input id="project-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Server default" /></Field><Field><FieldLabel htmlFor="reviewer-instructions">Reviewer instructions</FieldLabel><Textarea id="reviewer-instructions" className="min-h-24" value={reviewerPrompt} onChange={(event) => setReviewerPrompt(event.target.value)} /></Field></FieldGroup><div className="flex justify-between"><AlertDialog><AlertDialogTrigger asChild><Button variant="destructive"><Trash2 data-icon="inline-start" /> Delete project</Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {project.name}?</AlertDialogTitle><AlertDialogDescription>This removes project agents and local workspaces. The remote repository is not changed.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => void remove()}>Delete project</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog><Button disabled={saving} onClick={() => void save()}><Save data-icon="inline-start" /> Save changes</Button></div></section>
+      <section className="flex flex-col gap-4 rounded-lg border p-5"><h2 className="text-sm font-semibold">Project settings</h2><FieldGroup><Field><FieldLabel htmlFor="project-name">Name</FieldLabel><Input id="project-name" value={name} onChange={(event) => setName(event.target.value)} /></Field><Field><FieldLabel htmlFor="project-image">Docker image</FieldLabel><Input id="project-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Server default" /></Field><Field><FieldLabel htmlFor="reviewer-instructions">Reviewer instructions</FieldLabel><Textarea id="reviewer-instructions" className="min-h-24" value={reviewerPrompt} onChange={(event) => setReviewerPrompt(event.target.value)} /></Field></FieldGroup><div className="flex justify-between"><AlertDialog><AlertDialogTrigger asChild><Button variant="destructive"><Trash2 data-icon="inline-start" /> Delete project</Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {project.name}?</AlertDialogTitle><AlertDialogDescription>This removes project agents and local workspaces. The remote repository is not changed.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => void remove()}>Delete project</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog><Button disabled={saving} onClick={() => void save()}><Save data-icon="inline-start" /> Save changes</Button></div></section>
     </div></div>
   )
 }
@@ -222,7 +221,7 @@ function SkillsPanel({ projectId }: { projectId: string }) {
   return (
     <div className="min-h-0 flex-1 overflow-auto p-5 md:p-7"><div className="mx-auto max-w-4xl">
       <div className="mb-4 flex items-center justify-between"><div><h2 className="text-sm font-semibold">Project skills</h2><p className="text-xs text-muted-foreground">Detected from the canonical default-branch repository.</p></div><Button variant="outline" onClick={() => detect.mutate()}><RefreshCw data-icon="inline-start" /> Detect</Button></div>
-      {(query.data?.skills ?? []).length === 0 ? <EmptyState title="No project skills found" description="Detect skills after the default branch repository is ready." /> : <div className="divide-y rounded-lg border">{(query.data?.skills ?? []).map((skill) => <div key={skill.name} className="px-4 py-3"><div className="text-sm font-medium">{skill.name}</div><div className="mt-0.5 text-xs text-muted-foreground">{skill.description || skill.path}</div></div>)}</div>}
+      {(query.data?.skills ?? []).length === 0 ? <EmptyState title="No project skills found" /> : <div className="divide-y rounded-lg border">{(query.data?.skills ?? []).map((skill) => <div key={skill.name} className="px-4 py-3"><div className="text-sm font-medium">{skill.name}</div><div className="mt-0.5 text-xs text-muted-foreground">{skill.description || skill.path}</div></div>)}</div>}
     </div></div>
   )
 }

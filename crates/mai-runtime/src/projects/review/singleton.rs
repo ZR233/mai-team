@@ -69,19 +69,20 @@ pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>
     let reviewer_count = snapshot.reviewers.len();
     let active_run_count = snapshot.active_runs.len();
 
-    let cancelled_run_count =
-        cancel_project_review_runs(ops, project_id, runs_to_cancel, reason.interrupted_error())
-            .await?;
     let preserved_reviewer_cancelled_turn_count = match keep_reviewer_id {
         Some(reviewer_id) if !reason.preserves_active_run() => {
             cancel_project_reviewer_turn(ops, project_id, reviewer_id).await
         }
         Some(_) | None => 0,
     };
-    let (deleted_reviewer_cancelled_turn_count, deleted_reviewer_count) =
-        delete_project_reviewers(ops, project_id, reviewer_ids_to_delete).await?;
-    let cancelled_turn_count =
-        preserved_reviewer_cancelled_turn_count + deleted_reviewer_cancelled_turn_count;
+    let mut cancelled_turn_count = preserved_reviewer_cancelled_turn_count;
+    for &reviewer_id in &reviewer_ids_to_delete {
+        cancelled_turn_count += cancel_project_reviewer_turn(ops, project_id, reviewer_id).await;
+    }
+    let cancelled_run_count =
+        cancel_project_review_runs(ops, project_id, runs_to_cancel, reason.interrupted_error())
+            .await?;
+    let deleted_reviewer_count = delete_project_reviewers(ops, reviewer_ids_to_delete).await?;
     match keep_reviewer {
         Some((reviewer_id, reviewer_owned_job))
             if snapshot.summary.current_reviewer_agent_id != Some(reviewer_id) =>
@@ -217,7 +218,6 @@ async fn cancel_project_review_runs<Ops: ProjectReviewWorkerOps>(
             run_id: run.id,
             project_id,
             reviewer_agent_id: run.reviewer_agent_id,
-            turn_id: run.turn_id,
             status: ProjectReviewRunStatus::Cancelled,
             outcome: None,
             review_event: None,
@@ -234,13 +234,10 @@ async fn cancel_project_review_runs<Ops: ProjectReviewWorkerOps>(
 
 async fn delete_project_reviewers<Ops: ProjectReviewWorkerOps>(
     ops: &Ops,
-    project_id: ProjectId,
     reviewer_ids: Vec<AgentId>,
-) -> Result<(usize, usize)> {
-    let mut cancelled_turn_count = 0;
+) -> Result<usize> {
     let mut deleted_reviewer_count = 0;
     for reviewer_id in reviewer_ids {
-        cancelled_turn_count += cancel_project_reviewer_turn(ops, project_id, reviewer_id).await;
         match ops.delete_agent(reviewer_id).await {
             Ok(()) => {
                 deleted_reviewer_count += 1;
@@ -253,7 +250,7 @@ async fn delete_project_reviewers<Ops: ProjectReviewWorkerOps>(
             }
         }
     }
-    Ok((cancelled_turn_count, deleted_reviewer_count))
+    Ok(deleted_reviewer_count)
 }
 
 async fn cancel_project_reviewer_turn<Ops: ProjectReviewWorkerOps>(
@@ -261,7 +258,21 @@ async fn cancel_project_reviewer_turn<Ops: ProjectReviewWorkerOps>(
     project_id: ProjectId,
     reviewer_id: AgentId,
 ) -> usize {
-    match ops.agent_current_turn(reviewer_id).await {
+    let identity = match ops.load_active_project_review_runs(project_id).await {
+        Ok(runs) => runs
+            .into_iter()
+            .find(|run| run.reviewer_agent_id == Some(reviewer_id))
+            .and_then(|run| run.accepted_input_id().map(str::to_owned)),
+        Err(error) => {
+            tracing::warn!(%project_id, %reviewer_id, %error, "无法确认待取消的审查输入");
+            return 0;
+        }
+    };
+    let target = match identity {
+        Some(id) => Ok(Some(id)),
+        None => ops.agent_current_turn(reviewer_id).await,
+    };
+    match target {
         Ok(Some(turn_id)) => match ops.cancel_agent_turn(reviewer_id, turn_id.clone()).await {
             Ok(()) => 1,
             Err(err) => {

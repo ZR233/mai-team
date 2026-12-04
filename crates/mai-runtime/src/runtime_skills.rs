@@ -153,7 +153,7 @@ impl AgentRuntime {
             .deps
             .docker
             .exec_shell(
-                &container_id,
+                container_id,
                 &container_skills_cleanup_command(),
                 Some("/"),
                 Some(10),
@@ -183,7 +183,7 @@ impl AgentRuntime {
             if copied_dirs.insert(container_dir.clone()) {
                 self.deps
                     .docker
-                    .copy_to_container(&container_id, skill_dir, &container_dir.to_string_lossy())
+                    .copy_to_container(container_id, skill_dir, &container_dir.to_string_lossy())
                     .await
                     .map_err(|err| {
                         RuntimeError::InvalidInput(format!(

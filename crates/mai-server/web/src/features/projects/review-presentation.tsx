@@ -12,11 +12,8 @@ export function ReviewOutcome({ job, lifecycleState = "open" }: { job: ReviewJob
   if (event === "approve") return <Badge variant="secondary">Approved</Badge>
   if (event === "request_changes") return <Badge variant="destructive">Request changes</Badge>
   if (event === "comment") return <Badge variant="outline">Commented</Badge>
-  if (job.status === "failed") return <Badge variant="destructive">Failed</Badge>
   if (job.status === "skipped") return <Badge variant="outline">{reviewSkipReasonLabel(job.skip_reason)}</Badge>
-  if (job.status === "superseded") return <Badge variant="outline">Superseded</Badge>
-  if (job.status === "cancelled") return <Badge variant="outline">Cancelled</Badge>
-  return <span className="text-sm text-muted-foreground">—</span>
+  return null
 }
 
 export function EnvironmentWarningBadge({ job }: { job: ReviewJobSummary }) {

@@ -1277,6 +1277,7 @@ async fn active_project_review_runs_are_not_hidden_by_newer_terminal_runs() {
                     attempt_index: 1,
                     project_id,
                     reviewer_agent_id: None,
+                    input_id: None,
                     turn_id: None,
                     started_at,
                     finished_at: Some(started_at + chrono::TimeDelta::milliseconds(1)),
@@ -1305,6 +1306,7 @@ async fn active_project_review_runs_are_not_hidden_by_newer_terminal_runs() {
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: Some(Uuid::new_v4()),
+                input_id: None,
                 turn_id: None,
                 started_at: now - chrono::TimeDelta::days(1),
                 finished_at: None,
@@ -1358,6 +1360,7 @@ async fn project_review_runs_round_trip_and_prune() {
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: Some(reviewer_agent_id),
+                input_id: None,
                 turn_id: Some(turn_id.clone()),
                 started_at,
                 finished_at: Some(finished_at),
@@ -1496,6 +1499,7 @@ async fn review_run_retention_removes_reference_to_missing_job() {
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: None,
+                input_id: None,
                 turn_id: None,
                 started_at: finished_at - chrono::TimeDelta::minutes(1),
                 finished_at: Some(finished_at),
@@ -1826,6 +1830,7 @@ async fn delete_project_removes_review_runs() {
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: None,
+                input_id: None,
                 turn_id: None,
                 started_at: timestamp,
                 finished_at: None,
@@ -2966,7 +2971,9 @@ async fn delayed_review_retry_reserves_the_project_reviewer_slot() {
     let current_time = Utc::now();
     let mut waiting = test_review_job(project_id, 41, "head-waiting", None);
     waiting.status = ProjectReviewJobStatus::RetryWaiting;
-    waiting.reviewer_agent_id = Some(Uuid::new_v4());
+    let reviewer_id = Uuid::new_v4();
+    store.insert_agent(&test_agent_summary(reviewer_id, Some(waiting.id), current_time), None).await.unwrap();
+    waiting.reviewer_agent_id = Some(reviewer_id);
     waiting.next_attempt_at = Some(current_time + chrono::TimeDelta::minutes(2));
     store
         .save_project_review_job(waiting.clone())
@@ -3158,6 +3165,7 @@ async fn review_attempt_start_atomically_increments_job_and_creates_run() {
             attempt_index: 1,
             project_id,
             reviewer_agent_id: None,
+            input_id: None,
             turn_id: None,
             started_at,
             finished_at: None,
@@ -3279,6 +3287,7 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
             attempt_index: 1,
             project_id,
             reviewer_agent_id: Some(Uuid::new_v4()),
+            input_id: None,
             turn_id: Some(turn_id.clone()),
             started_at,
             finished_at: Some(submitted_at),
@@ -3319,7 +3328,7 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
         .await
         .expect("late completion is idempotently ignored");
     let error = store
-        .update_active_project_review_run_turn(
+        .bind_active_project_review_run_input(
             project_id,
             run_id,
             Uuid::new_v4(),
@@ -3456,6 +3465,7 @@ async fn expired_review_job_recovers_without_losing_reviewer() {
     let project_id = Uuid::new_v4();
     let reviewer_id = Uuid::new_v4();
     let mut job = test_review_job(project_id, 9, "head", None);
+    store.insert_agent(&test_agent_summary(reviewer_id, Some(job.id), Utc::now()), None).await.unwrap();
     job.status = ProjectReviewJobStatus::Running;
     job.reviewer_agent_id = Some(reviewer_id);
     job.lease_owner = Some("dead-owner".to_string());
@@ -3468,7 +3478,7 @@ async fn expired_review_job_recovers_without_losing_reviewer() {
     assert_eq!(
         1,
         store
-            .recover_expired_project_review_jobs(Utc::now())
+            .recover_expired_project_review_jobs(project_id, Utc::now())
             .await
             .expect("recover")
     );
@@ -3516,7 +3526,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
     assert_eq!(
         1,
         store
-            .recover_expired_project_review_jobs(current_time)
+            .recover_expired_project_review_jobs(project_id, current_time)
             .await
             .expect("recover ambiguous submission")
     );
@@ -3541,6 +3551,7 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
         0,
         store
             .recover_expired_project_review_jobs(
+                project_id,
                 current_time + chrono::TimeDelta::milliseconds(500),
             )
             .await
@@ -3580,7 +3591,10 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
     assert_eq!(
         0,
         store
-            .recover_expired_project_review_jobs(claimed_at + chrono::TimeDelta::seconds(2))
+            .recover_expired_project_review_jobs(
+                project_id,
+                claimed_at + chrono::TimeDelta::seconds(2)
+            )
             .await
             .expect("terminal reconciliation failure is not reopened")
     );
@@ -3657,7 +3671,7 @@ async fn recovery_preserves_live_lease_and_reviewer_ownership() {
     assert_eq!(
         0,
         store
-            .recover_expired_project_review_jobs(current_time)
+            .recover_expired_project_review_jobs(project_id, current_time)
             .await
             .expect("future lease is not expired")
     );
@@ -3711,7 +3725,7 @@ async fn expired_active_attempt_can_begin_the_next_attempt() {
     assert_eq!(
         1,
         store
-            .recover_expired_project_review_jobs(recovered_at)
+            .recover_expired_project_review_jobs(project_id, recovered_at)
             .await
             .expect("recover expired attempt")
     );
@@ -3764,7 +3778,7 @@ async fn expired_active_attempt_can_begin_the_next_attempt() {
     assert_eq!(
         1,
         store
-            .recover_expired_project_review_jobs(final_recovery)
+            .recover_expired_project_review_jobs(project_id, final_recovery)
             .await
             .expect("recover final allowed attempt")
     );
@@ -3847,7 +3861,7 @@ async fn expired_lease_recovery_interrupts_only_the_active_run() {
     assert_eq!(
         1,
         store
-            .recover_expired_project_review_jobs(recovered_at)
+            .recover_expired_project_review_jobs(project_id, recovered_at)
             .await
             .expect("recover expired ownership")
     );
@@ -4109,6 +4123,7 @@ async fn terminal_review_job_persists_idempotent_retryable_cleanup_tasks() {
             attempt_index: 1,
             project_id,
             reviewer_agent_id: Some(reviewer_id),
+            input_id: None,
             turn_id: None,
             started_at: timestamp - chrono::TimeDelta::minutes(1),
             finished_at: None,
@@ -4173,6 +4188,7 @@ async fn terminal_review_job_persists_idempotent_retryable_cleanup_tasks() {
         1,
         store
             .release_expired_archived_terminal_project_review_ownership(
+                project_id,
                 timestamp + chrono::TimeDelta::seconds(1),
             )
             .await
@@ -4182,6 +4198,7 @@ async fn terminal_review_job_persists_idempotent_retryable_cleanup_tasks() {
         0,
         store
             .release_expired_archived_terminal_project_review_ownership(
+                project_id,
                 timestamp + chrono::TimeDelta::seconds(1),
             )
             .await
@@ -4294,6 +4311,7 @@ async fn review_job_retention_preserves_active_and_leased_jobs() {
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: None,
+                input_id: None,
                 turn_id: None,
                 started_at: old,
                 finished_at: Some(old),
@@ -4507,6 +4525,7 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
                 attempt_index: 1,
                 project_id,
                 reviewer_agent_id: None,
+                input_id: None,
                 turn_id: None,
                 started_at: shared,
                 finished_at: Some(shared),
@@ -5004,3 +5023,64 @@ mod reference_fence_tests;
 
 #[path = "reference_transaction_tests.rs"]
 mod reference_transaction_tests;
+
+#[tokio::test]
+async fn review_recovery_never_updates_a_different_projects_broken_job() {
+    let (_directory, store) = store().await;
+    let broken_project = Uuid::new_v4();
+    let healthy_project = Uuid::new_v4();
+    let at = Utc::now();
+    let mut bad = test_review_job(broken_project, 12, "bad-head", None);
+    let mut good = test_review_job(healthy_project, 12, "good-head", None);
+    for job in [&mut bad, &mut good] {
+        job.status = ProjectReviewJobStatus::Running;
+        job.lease_owner = Some("stopped-worker".into());
+        job.lease_expires_at = Some(at - chrono::TimeDelta::seconds(1));
+        store.save_project_review_job(job.clone()).await.unwrap();
+    }
+    rusqlite::Connection::open(&store.path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_broken_project_recovery BEFORE UPDATE ON project_review_jobs
+         WHEN OLD.project_id = '{broken_project}'
+         BEGIN SELECT RAISE(ABORT, 'cannot recover this project'); END;"
+        ))
+        .unwrap();
+
+    assert!(
+        store
+            .recover_expired_project_review_jobs(broken_project, at)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        1,
+        store
+            .recover_expired_project_review_jobs(healthy_project, at)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        Some(bad.clone()),
+        store
+            .load_project_review_job(broken_project, bad.id)
+            .await
+            .unwrap()
+    );
+    let claimed = store
+        .claim_due_project_review_job(
+            healthy_project,
+            "healthy-worker".into(),
+            at,
+            at + chrono::TimeDelta::minutes(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (good.id, healthy_project, ProjectReviewJobStatus::Preparing),
+        (claimed.id, claimed.project_id, claimed.status),
+    );
+}
+
+mod reviewer_recovery;

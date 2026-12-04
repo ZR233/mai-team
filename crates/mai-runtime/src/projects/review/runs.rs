@@ -3,7 +3,7 @@ use std::future::Future;
 use mai_protocol::{
     AgentId, ProjectId, ProjectReviewDecision, ProjectReviewOutcome, ProjectReviewRunDetail,
     ProjectReviewRunStatus, ProjectReviewRunSummary, ProjectReviewRunsResponse,
-    RuntimeUsageSnapshot, ThreadTurnHistory, TurnId, now,
+    RuntimeUsageSnapshot, ThreadTurnHistory, now,
 };
 use mai_store::MaiStore;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
     fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        turn_id: Option<&str>,
+        input_id: Option<&str>,
     ) -> impl Future<Output = Result<ReviewRunSnapshot>> + Send;
 }
 
@@ -34,7 +34,6 @@ pub(crate) struct FinishReviewRun {
     pub(crate) run_id: Uuid,
     pub(crate) project_id: ProjectId,
     pub(crate) reviewer_agent_id: Option<AgentId>,
-    pub(crate) turn_id: Option<TurnId>,
     pub(crate) status: ProjectReviewRunStatus,
     pub(crate) outcome: Option<ProjectReviewOutcome>,
     pub(crate) review_event: Option<ProjectReviewDecision>,
@@ -81,6 +80,7 @@ pub(crate) async fn record_project_review_startup_failure(
             attempt_index: 1,
             project_id,
             reviewer_agent_id: None,
+            input_id: None,
             turn_id: None,
             started_at: now(),
             finished_at: Some(now()),
@@ -119,7 +119,6 @@ pub(crate) async fn cancel_active_project_review_runs(
                 run_id: run.id,
                 project_id,
                 reviewer_agent_id: run.reviewer_agent_id,
-                turn_id: run.turn_id,
                 status: ProjectReviewRunStatus::Cancelled,
                 outcome: None,
                 review_event: None,
@@ -145,15 +144,15 @@ pub(crate) async fn save_project_review_run_status(
     Ok(())
 }
 
-pub(crate) async fn update_project_review_run_turn(
+pub(crate) async fn bind_project_review_run_input(
     store: &MaiStore,
     project_id: ProjectId,
     run_id: Uuid,
     reviewer_agent_id: AgentId,
-    turn_id: TurnId,
+    input_id: mai_protocol::InputId,
 ) -> Result<()> {
     store
-        .update_active_project_review_run_turn(project_id, run_id, reviewer_agent_id, turn_id)
+        .bind_active_project_review_run_input(project_id, run_id, reviewer_agent_id, input_id)
         .await?;
     Ok(())
 }
@@ -191,6 +190,7 @@ pub(crate) async fn finish_expired_project_review_run(
 #[derive(Clone, Copy)]
 enum ReviewRunFinalizationMode {
     ActiveAttempt,
+    ExpiredOwnedAttempt,
     ExpiredRecovery,
 }
 
@@ -210,25 +210,69 @@ async fn finish_project_review_run_at(
     let reviewer_agent_id = request
         .reviewer_agent_id
         .or(existing.summary.reviewer_agent_id);
-    let turn_id = request.turn_id.or(existing.summary.turn_id);
-    let snapshot = if let Some(reviewer_agent_id) = reviewer_agent_id {
+    let input_id = existing.summary.accepted_input_id().map(str::to_owned);
+    let known_turn_id = existing
+        .summary
+        .input_id
+        .as_ref()
+        .and(existing.summary.turn_id);
+    // 仅旧格式能把完整查询无结果判为永久缺失；新输入可能仍在提交恢复中。
+    let isolate_legacy = !matches!(mode, ReviewRunFinalizationMode::ActiveAttempt)
+        && (existing.summary.input_id.is_none() && input_id.is_some()
+            || existing.summary.history_status
+                == mai_protocol::ProjectReviewHistoryStatus::PlV2Archived);
+    let snapshot_result = if let Some(reviewer_agent_id) = reviewer_agent_id {
         snapshot_source
-            .snapshot(reviewer_agent_id, turn_id.as_deref())
-            .await?
+            .snapshot(reviewer_agent_id, input_id.as_deref())
+            .await
     } else {
-        ReviewRunSnapshot::default()
+        Ok(ReviewRunSnapshot::default())
     };
-    if reviewer_agent_id.is_some() && turn_id.is_some() && snapshot.history.is_none() {
-        let never_started =
-            snapshot.history_status == mai_protocol::ProjectReviewHistoryStatus::NotStarted;
+    use mai_protocol::ProjectReviewHistoryStatus;
+    let mut diagnostic = None;
+    let mut snapshot = match snapshot_result {
+        Ok(snapshot) => snapshot,
+        Err(error) if isolate_legacy && permanent_history_error(&error) => {
+            diagnostic = Some(format!("规范 Thread 历史不可恢复：{error}"));
+            ReviewRunSnapshot::default()
+        }
+        Err(error) => return Err(error),
+    };
+    if reviewer_agent_id.is_some() && input_id.is_some() && snapshot.history.is_none() {
+        let never_started = snapshot.history_status == ProjectReviewHistoryStatus::NotStarted;
         if !never_started || request.status == ProjectReviewRunStatus::Succeeded {
-            return Err(RuntimeError::InvalidInput(format!(
-                "review run {} cannot finish without canonical Thread history",
-                request.run_id
-            )));
+            if !isolate_legacy {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "review run {} cannot finish without canonical Thread history",
+                    request.run_id
+                )));
+            }
+            diagnostic.get_or_insert_with(|| "规范 Thread 历史缺失，旧审查记录已隔离".into());
         }
     }
+    let error = if let Some(diagnostic) = diagnostic {
+        tracing::warn!(project_id = %request.project_id, run_id = %request.run_id, %diagnostic,
+            "旧 Review Run 无法恢复规范历史；保留 GitHub 提交事实");
+        snapshot.usage = existing.summary.usage.clone();
+        snapshot.history_status =
+            if existing.summary.history_status == ProjectReviewHistoryStatus::PlV2Archived {
+                ProjectReviewHistoryStatus::PlV2Archived
+            } else {
+                ProjectReviewHistoryStatus::Unavailable
+            };
+        Some(match request.error {
+            Some(original) => format!("{original}; {diagnostic}"),
+            None => diagnostic,
+        })
+    } else {
+        request.error
+    };
 
+    let turn_id = snapshot
+        .history
+        .as_ref()
+        .map(|history| history.turn.id.clone())
+        .or(known_turn_id);
     let detail = ProjectReviewRunDetail {
         summary: ProjectReviewRunSummary {
             id: request.run_id,
@@ -236,6 +280,7 @@ async fn finish_project_review_run_at(
             attempt_index: existing.summary.attempt_index,
             project_id: request.project_id,
             reviewer_agent_id,
+            input_id,
             turn_id,
             started_at: existing.summary.started_at,
             finished_at: Some(finished_at),
@@ -244,7 +289,7 @@ async fn finish_project_review_run_at(
             review_event: request.review_event,
             pr: request.pr.or(existing.summary.pr),
             summary: request.summary_text,
-            error: request.error,
+            error,
             failure: request.failure,
             usage: snapshot.usage,
             history_status: snapshot.history_status,
@@ -254,7 +299,8 @@ async fn finish_project_review_run_at(
         history: snapshot.history,
     };
     match mode {
-        ReviewRunFinalizationMode::ActiveAttempt => {
+        ReviewRunFinalizationMode::ActiveAttempt
+        | ReviewRunFinalizationMode::ExpiredOwnedAttempt => {
             store.finish_project_review_run(&detail).await?;
         }
         ReviewRunFinalizationMode::ExpiredRecovery => {
@@ -264,13 +310,19 @@ async fn finish_project_review_run_at(
     Ok(())
 }
 
+// 只隔离确定的数据错误。忙、I/O、尚未发布的写入或历史 flush 失败仍由 worker 重试。
+fn permanent_history_error(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::SessionStore(error) if error.is_invalid_history())
+}
+
 pub(crate) async fn recover_expired_terminal_project_review_runs(
     store: &MaiStore,
     snapshot_source: &impl ReviewRunSnapshotSource,
+    project_id: ProjectId,
     recovered_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<usize> {
     let candidates = store
-        .load_expired_unfinished_terminal_project_review_attempts(recovered_at)
+        .load_expired_unfinished_terminal_project_review_attempts(project_id, recovered_at)
         .await?;
     let recovered = candidates.len();
     for (job, run) in candidates {
@@ -280,6 +332,7 @@ pub(crate) async fn recover_expired_terminal_project_review_runs(
             &job,
             run,
             job.finished_at.unwrap_or(recovered_at),
+            ReviewRunFinalizationMode::ExpiredOwnedAttempt,
         )
         .await?;
     }
@@ -332,6 +385,7 @@ pub(crate) async fn finish_owned_terminal_project_review_run(
         &job,
         run,
         job.finished_at.unwrap_or(now),
+        ReviewRunFinalizationMode::ActiveAttempt,
     )
     .await
 }
@@ -342,6 +396,7 @@ async fn finish_terminal_project_review_run(
     job: &mai_protocol::ProjectReviewJobSummary,
     run: ProjectReviewRunSummary,
     finished_at: chrono::DateTime<chrono::Utc>,
+    mode: ReviewRunFinalizationMode,
 ) -> Result<()> {
     let receipt = job.submission_receipt.as_ref();
     let submitted =
@@ -353,7 +408,6 @@ async fn finish_terminal_project_review_run(
             run_id: run.id,
             project_id: run.project_id,
             reviewer_agent_id: run.reviewer_agent_id,
-            turn_id: run.turn_id,
             status: if submitted {
                 ProjectReviewRunStatus::Succeeded
             } else {
@@ -374,7 +428,7 @@ async fn finish_terminal_project_review_run(
             failure: if submitted { None } else { run.failure },
         },
         finished_at,
-        ReviewRunFinalizationMode::ActiveAttempt,
+        mode,
     )
     .await
 }
@@ -382,10 +436,11 @@ async fn finish_terminal_project_review_run(
 pub(crate) async fn archive_expired_project_review_runs(
     store: &MaiStore,
     snapshot_source: &impl ReviewRunSnapshotSource,
+    project_id: ProjectId,
     recovered_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<usize> {
     let attempts = store
-        .load_expired_unfinished_active_project_review_attempts(recovered_at)
+        .load_expired_unfinished_active_project_review_attempts(project_id, recovered_at)
         .await?;
     let archived = attempts.len();
     for (_job, run) in attempts {
@@ -396,7 +451,6 @@ pub(crate) async fn archive_expired_project_review_runs(
                 run_id: run.id,
                 project_id: run.project_id,
                 reviewer_agent_id: run.reviewer_agent_id,
-                turn_id: run.turn_id,
                 status: ProjectReviewRunStatus::Interrupted,
                 outcome: None,
                 review_event: None,
@@ -408,7 +462,7 @@ pub(crate) async fn archive_expired_project_review_runs(
                 failure: run.failure,
             },
             recovered_at,
-            ReviewRunFinalizationMode::ActiveAttempt,
+            ReviewRunFinalizationMode::ExpiredOwnedAttempt,
         )
         .await?;
     }
@@ -443,6 +497,106 @@ mod tests {
         ) -> Result<ReviewRunSnapshot> {
             Ok(self.snapshot.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn expired_legacy_run_without_history_does_not_block_next_job_or_reopen_submission() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = MaiStore::open_with_config_path(&db, dir.path().join("config.toml"))
+            .await
+            .unwrap();
+        let (already_submitted, legacy, _) = receipted_attempt(&store, 101).await;
+        let project_id = already_submitted.project_id;
+        let legacy_input = legacy.input_id.as_deref().unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE project_review_runs SET turn_id = ?1, input_id = NULL WHERE id = ?2",
+                rusqlite::params![legacy_input, legacy.id.to_string()],
+            )
+            .unwrap();
+        let next = new_project_review_job(NewProjectReviewJob {
+            project_id,
+            pr: 102,
+            head_sha: "next-head".into(),
+            source: ProjectReviewJobSource::Manual,
+            delivery_id: None,
+            reason: "同项目后续 Job".into(),
+        });
+        store
+            .enqueue_project_review_job(next.clone())
+            .await
+            .unwrap();
+        let now = Utc::now() + TimeDelta::hours(1);
+        let missing_history = FixedSnapshotSource {
+            snapshot: ReviewRunSnapshot::default(),
+        };
+        assert_eq!(
+            recover_expired_terminal_project_review_runs(&store, &missing_history, project_id, now)
+                .await
+                .unwrap(),
+            1
+        );
+        let recovered = store
+            .load_project_review_run(project_id, legacy.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                recovered.summary.status.clone(),
+                recovered.summary.history_status,
+                recovered.summary.accepted_input_id()
+            ),
+            (
+                ProjectReviewRunStatus::Succeeded,
+                mai_protocol::ProjectReviewHistoryStatus::Unavailable,
+                Some(legacy_input)
+            )
+        );
+        assert!(
+            recovered
+                .summary
+                .error
+                .unwrap()
+                .contains("规范 Thread 历史缺失")
+        );
+        assert_eq!(recovered.history, None);
+        store
+            .recover_expired_project_review_jobs(project_id, now)
+            .await
+            .unwrap();
+        let recorded = store
+            .load_project_review_job(project_id, already_submitted.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                recorded.status,
+                recorded.active_run_id,
+                recorded.submission_intent,
+                recorded.submission_receipt
+            ),
+            (
+                ProjectReviewJobStatus::Succeeded,
+                None,
+                already_submitted.submission_intent,
+                already_submitted.submission_receipt
+            )
+        );
+        let claimed = store
+            .claim_due_project_review_job(
+                project_id,
+                "next".into(),
+                now,
+                now + TimeDelta::minutes(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, next.id);
     }
 
     async fn receipted_attempt(
@@ -486,7 +640,7 @@ mod tests {
             .expect("begin attempt");
         let reviewer_agent_id = Uuid::new_v4();
         let turn_id = format!("turn-{pr}");
-        update_project_review_run_turn(
+        bind_project_review_run_input(
             store,
             project_id,
             run_id,
@@ -644,16 +798,26 @@ mod tests {
 
         assert_eq!(
             0,
-            recover_expired_terminal_project_review_runs(&store, &source, Utc::now())
-                .await
-                .expect("live terminal lease is retained")
+            recover_expired_terminal_project_review_runs(
+                &store,
+                &source,
+                job.project_id,
+                Utc::now()
+            )
+            .await
+            .expect("live terminal lease is retained")
         );
         let recovered_at = job.lease_expires_at.expect("lease expiry") + TimeDelta::seconds(1);
         assert_eq!(
             1,
-            recover_expired_terminal_project_review_runs(&store, &source, recovered_at)
-                .await
-                .expect("recover expired terminal Run")
+            recover_expired_terminal_project_review_runs(
+                &store,
+                &source,
+                job.project_id,
+                recovered_at
+            )
+            .await
+            .expect("recover expired terminal Run")
         );
         assert_eq!(
             stray,
@@ -695,7 +859,7 @@ mod tests {
             .begin_claimed_project_review_attempt(job.id, owner, run_id, started_at)
             .await
             .unwrap();
-        update_project_review_run_turn(
+        bind_project_review_run_input(
             &store,
             project_id,
             run_id,
@@ -714,7 +878,7 @@ mod tests {
         };
         let at = job.lease_expires_at.unwrap() + TimeDelta::seconds(1);
         assert_eq!(
-            recover_expired_terminal_project_review_runs(&store, &source, at)
+            recover_expired_terminal_project_review_runs(&store, &source, job.project_id, at)
                 .await
                 .unwrap(),
             1
@@ -761,9 +925,14 @@ mod tests {
         };
 
         let recovered_at = job.lease_expires_at.expect("lease expiry") + TimeDelta::seconds(1);
-        let error = recover_expired_terminal_project_review_runs(&store, &source, recovered_at)
-            .await
-            .expect_err("missing canonical history must block cleanup");
+        let error = recover_expired_terminal_project_review_runs(
+            &store,
+            &source,
+            job.project_id,
+            recovered_at,
+        )
+        .await
+        .expect_err("missing canonical history must block cleanup");
         assert!(
             error
                 .to_string()
@@ -820,7 +989,7 @@ mod tests {
             .expect("begin attempt");
         let reviewer_agent_id = Uuid::new_v4();
         let turn_id = "turn-2043".to_string();
-        update_project_review_run_turn(
+        bind_project_review_run_input(
             &store,
             project_id,
             run_id,
@@ -871,7 +1040,7 @@ mod tests {
 
         assert_eq!(
             0,
-            archive_expired_project_review_runs(&store, &source, live_recovery_at)
+            archive_expired_project_review_runs(&store, &source, project_id, live_recovery_at)
                 .await
                 .expect("live lease keeps attempt active")
         );
@@ -885,7 +1054,7 @@ mod tests {
 
         assert_eq!(
             1,
-            archive_expired_project_review_runs(&store, &source, recovered_at)
+            archive_expired_project_review_runs(&store, &source, project_id, recovered_at)
                 .await
                 .expect("archive interrupted attempt")
         );
@@ -907,7 +1076,7 @@ mod tests {
         assert_eq!(
             1,
             store
-                .recover_expired_project_review_jobs(recovered_at)
+                .recover_expired_project_review_jobs(project_id, recovered_at)
                 .await
                 .expect("recover interrupted job")
         );

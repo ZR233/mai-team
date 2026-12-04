@@ -41,6 +41,15 @@ pub enum SessionStoreError {
     Invalid(String),
     #[error("会话 I/O：{0}")]
     Io(#[from] std::io::Error),
+    #[error(
+        "Current 已替换、目录耐久性未确认（运行代 {runtime_epoch}, 修订 {revision}）：{source}"
+    )]
+    CurrentDurabilityUnconfirmed {
+        runtime_epoch: any_agent::thread::current::RuntimeEpoch,
+        revision: u64,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("会话 SQLite：{0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("会话记录编码：{0}")]
@@ -53,6 +62,29 @@ pub enum SessionStoreError {
     Write(std::sync::Arc<any_agent::thread::cold::ColdStoreError>),
     #[error("会话工作任务：{0}")]
     Task(#[from] tokio::task::JoinError),
+}
+
+impl SessionStoreError {
+    /// 已读取的会话事实确定无效，重试 I/O 不能修复这些历史。
+    pub fn is_invalid_history(&self) -> bool {
+        match self {
+            Self::Invalid(_) | Self::Json(_) => true,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ),
+            Self::Stopped
+            | Self::Busy(_)
+            | Self::Inactive
+            | Self::Io(_)
+            | Self::CurrentDurabilityUnconfirmed { .. }
+            | Self::Sqlite(_)
+            | Self::Current(_)
+            | Self::Owner(_)
+            | Self::Write(_)
+            | Self::Task(_) => false,
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, SessionStoreError>;

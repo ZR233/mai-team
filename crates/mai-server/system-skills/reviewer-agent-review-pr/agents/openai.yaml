@@ -1,6 +1,6 @@
 interface:
-  display_name: Reviewer Agent — Review PR
-  short_description: Script-assisted single-PR review with impact, CI, prior-comment, validation, and design-risk checks
-  default_prompt: As a reviewer agent, review only the target pull request named by Mai. Use the bundled helper, the gh sidecar, and the isolated agent workspace clone to prepare and validate that PR; analyze existing-feature impact, CI status, previous review comments, concurrency/design risks, and then submit the GitHub review.
+  display_name: 审查代理 — 单 PR 深度审查
+  short_description: 结合辅助脚本完成单 PR 影响面、CI、历史评论、本地验证与设计风险审查
+  default_prompt: 作为项目审查 Agent，只审查 Mai 指定的目标 Pull Request。结合内置辅助脚本、GitHub sidecar 与隔离的 PR head 工作区完成版本校验与本地验证；分析既有功能影响、CI 状态、历史审查评论、并发与设计风险，然后统一提交 GitHub 审查。
 policy:
   allow_implicit_invocation: false

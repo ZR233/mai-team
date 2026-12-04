@@ -15,7 +15,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -38,7 +38,7 @@ export default function TasksPage() {
   const refresh = async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.tasks }), selectedId ? queryClient.invalidateQueries({ queryKey: ["tasks", selectedId] }) : Promise.resolve()]) }
   if (tasks.isLoading) return <LoadingState rows={6} />
   if (tasks.error) return <ErrorState error={tasks.error} retry={() => void tasks.refetch()} />
-  const items = (tasks.data ?? []).map((task) => ({ id: task.id, title: task.title, subtitle: `Plan ${task.plan_status} · ${task.agent_count} agents`, status: <StatusDot status={task.status} />, icon: <ClipboardList className="size-4" /> }))
+  const items = (tasks.data ?? []).map((task) => ({ id: task.id, title: task.title, status: <StatusDot status={task.status} />, icon: <ClipboardList className="size-4" /> }))
 
   return <div className="relative flex h-full min-h-0">
     <ResourceSidebar
@@ -52,7 +52,7 @@ export default function TasksPage() {
         <Button variant="ghost" asChild className="w-full justify-start"><Link to="/chat"><ArrowLeft data-icon="inline-start" /> Back to chat</Link></Button>
       </div>}
     />
-    {!selectedId ? <EmptyState title="No tasks yet" description="Create a planned multi-agent task." action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New task</Button>} /> : detail.isLoading ? <div className="min-w-0 flex-1"><LoadingState rows={7} /></div> : detail.error ? <div className="min-w-0 flex-1"><ErrorState error={detail.error} retry={() => void detail.refetch()} /></div> : detail.data ? <TaskWorkspace detail={detail.data} selectAgent={(id) => setSearch({ agent: id })} refresh={refresh} onDeleted={() => navigate("/tasks")} /> : null}
+    {!selectedId ? <div className="min-w-0 flex-1"><WorkspaceHeader crumbs={[{ label: "Tasks" }]} /><EmptyState title="No tasks yet" action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New task</Button>} /></div> : detail.isLoading ? <div className="min-w-0 flex-1"><LoadingState rows={7} /></div> : detail.error ? <div className="min-w-0 flex-1"><ErrorState error={detail.error} retry={() => void detail.refetch()} /></div> : detail.data ? <TaskWorkspace detail={detail.data} selectAgent={(id) => setSearch({ agent: id })} refresh={refresh} onDeleted={() => navigate("/tasks")} /> : null}
     <CreateTaskDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={(task) => { setCreateOpen(false); void refresh(); navigate(`/tasks/${task.id}`) }} />
   </div>
 }
@@ -104,5 +104,5 @@ function CreateTaskDialog({ open, onOpenChange, onCreated }: { open: boolean; on
   const [message, setMessage] = useState("")
   const [image, setImage] = useState("")
   const mutation = useMutation({ mutationFn: () => api<{ task: TaskSummary }>("/tasks", { method: "POST", ...jsonBody({ title: title || null, message: message || null, docker_image: image || null }) }), onSuccess: ({ task }) => { toast.success("Task created"); onCreated(task) }, onError: (error) => toast.error(error.message) })
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent><DialogHeader><DialogTitle>New task</DialogTitle><DialogDescription>Create a planner-led task and approve its plan before execution.</DialogDescription></DialogHeader><FieldGroup><Field><FieldLabel htmlFor="task-title">Title</FieldLabel><Input id="task-title" value={title} onChange={(event) => setTitle(event.target.value)} /></Field><Field><FieldLabel htmlFor="task-request">Initial request</FieldLabel><Textarea id="task-request" value={message} onChange={(event) => setMessage(event.target.value)} /></Field><Field><FieldLabel htmlFor="task-image">Docker image</FieldLabel><Input id="task-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Use server default" /></Field></FieldGroup><DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={!message.trim() || mutation.isPending} onClick={() => mutation.mutate()}>Create task</Button></DialogFooter></DialogContent></Dialog>
+  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent aria-describedby={undefined}><DialogHeader><DialogTitle>New task</DialogTitle></DialogHeader><FieldGroup><Field><FieldLabel htmlFor="task-title">Title</FieldLabel><Input id="task-title" value={title} onChange={(event) => setTitle(event.target.value)} /></Field><Field><FieldLabel htmlFor="task-request">Initial request</FieldLabel><Textarea id="task-request" value={message} onChange={(event) => setMessage(event.target.value)} /></Field><Field><FieldLabel htmlFor="task-image">Docker image</FieldLabel><Input id="task-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Use server default" /></Field></FieldGroup><DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={!message.trim() || mutation.isPending} onClick={() => mutation.mutate()}>Create task</Button></DialogFooter></DialogContent></Dialog>
 }

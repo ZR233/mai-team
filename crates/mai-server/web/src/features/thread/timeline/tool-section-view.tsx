@@ -10,7 +10,6 @@ import { useState } from "react"
 
 import { Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 
 import type { ToolSection } from "./tool-sections"
@@ -49,8 +48,10 @@ export function ToolSectionView({ section }: { section: ToolSection }) {
       )
     case "markdown":
       return <ExpandableContent title={section.title} text={section.text} render={(value) => <Markdown variant="auxiliary">{value}</Markdown>} />
+    case "diff":
+      return <ExpandableContent title={section.title} text={section.text} render={(value) => <pre className="font-mono text-xs">{value.split("\\n").map((line, index) => <span key={index} className={cn("block", line.startsWith("+") && "bg-emerald-50 text-emerald-900", line.startsWith("-") && "bg-red-50 text-red-900")}>{line || " "}</span>)}</pre>} />
     case "code":
-      return <ExpandableContent title={section.title} text={section.text} render={(value) => <pre className="font-mono text-xs whitespace-pre-wrap">{value}</pre>} />
+      return <ExpandableContent title={section.title} text={section.text} render={(value) => <pre className="min-w-max font-mono text-xs whitespace-pre">{value}</pre>} />
     case "text":
       return <ExpandableContent title={section.title} text={section.text} render={(value) => <p className="text-xs">{value}</p>} />
   }
@@ -84,9 +85,9 @@ function ExpandableContent({ title, text, render }: { title: string; text: strin
   return (
     <section className="flex flex-col gap-1.5">
       <h5 className="text-xs font-medium text-muted-foreground">{title}</h5>
-      <ScrollArea className={cn("rounded-md border", expanded ? "max-h-[32rem]" : "max-h-64")}>
+      <div tabIndex={0} aria-label={title} className={cn("max-w-full overflow-auto rounded-md border bg-background", expanded ? "max-h-[32rem]" : "max-h-64")}>
         <div className="p-2.5">{render(value)}</div>
-      </ScrollArea>
+      </div>
       {text.length > CONTENT_PREVIEW_LENGTH && (
         <Button variant="ghost" size="xs" className="h-6 px-2 text-xs" onClick={() => setExpanded(!expanded)}>
           {expanded ? "Show less" : "Show full content"}

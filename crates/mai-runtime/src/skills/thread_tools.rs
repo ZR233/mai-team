@@ -22,6 +22,7 @@ use super::manager::{CatalogSkill, FrozenSkillCatalog};
 use crate::{Result, RuntimeError};
 
 const SKILL_VIEW_FORMAT: &str = "pl.tool.skill-view";
+const SKILL_PRESENTATION: &str = "mai.skill@1";
 
 pub(crate) fn skill_registrations(catalog: &Arc<FrozenSkillCatalog>) -> Result<Vec<Registration>> {
     let listing = SkillsList::new(
@@ -55,12 +56,19 @@ pub(crate) fn skill_registrations(catalog: &Arc<FrozenSkillCatalog>) -> Result<V
     )
     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
     Ok(vec![
-        list_registration.attach(RuntimeTool::new(list.attach(listing))),
+        list_registration
+            .attach(RuntimeTool::new(list.attach(listing)))
+            .with_presentation_contract(any_agent::model::ToolPresentationContract::new(
+                SKILL_PRESENTATION,
+            )),
         view_registration
             .attach(RuntimeTool::new(view.attach(ViewSkill(
                 skill_view::SkillView::new(CatalogReader(catalog.clone())),
             ))))
-            .foreground_coexisting(),
+            .with_exposure(any_agent::tool::opaque::ToolExposure::Program { parallel: false })
+            .with_presentation_contract(any_agent::model::ToolPresentationContract::new(
+                SKILL_PRESENTATION,
+            )),
     ])
 }
 
@@ -303,6 +311,13 @@ mod tests {
             &mut self,
             request: ModelRequest,
         ) -> std::result::Result<PreparedModelCall, ModelError> {
+            let mut tool_ids = request
+                .tools
+                .iter()
+                .map(|tool| tool.tool_id.as_str())
+                .collect::<Vec<_>>();
+            tool_ids.sort_unstable();
+            assert_eq!(tool_ids, ["discover_tools", "run_code", "task"]);
             let tool_calls = std::mem::take(&mut self.0);
             Ok(PreparedModelCall::new(async move {
                 Ok(ModelStepOutput {
@@ -349,9 +364,18 @@ mod tests {
             skill_registrations(&catalog)
                 .unwrap()
                 .iter()
-                .map(Registration::tool_id)
+                .map(|tool| (
+                    tool.tool_id(),
+                    tool.declaration()
+                        .presentation_contract
+                        .as_ref()
+                        .map(|contract| contract.as_str()),
+                ))
                 .collect::<Vec<_>>(),
-            ["skills_list", "skill_view"]
+            [
+                ("skills_list", Some("mai.skill@1")),
+                ("skill_view", Some("mai.skill@1"))
+            ]
         );
         std::fs::write(main, "Replacement contents").unwrap();
         let tool = ViewSkill(skill_view::SkillView::new(CatalogReader(catalog.clone())));
@@ -424,31 +448,32 @@ mod tests {
         assert!(support.extension_mutations().is_empty());
 
         // 用真实 SDK 调度验证两次读取与另一种工具在同一模型批次中均能交付。
-        let calls = [
-            ("view-1", "skill_view", r#"{"name":"review"}"#),
-            ("list", "skills_list", "{}"),
-            ("view-2", "skill_view", r#"{"name":"review"}"#),
-        ]
-        .map(|(id, tool, args)| ModelToolCall {
-            call_id: id.into(),
-            tool_id: tool.into(),
-            arguments: OpaquePayload::new("application/json", 1, args).unwrap(),
+        let calls = vec![ModelToolCall {
+            call_id: "skill-program".into(),
+            tool_id: "run_code".into(),
+            arguments: OpaquePayload::text(
+                r#"
+tools.skill_view({name="review"})
+tools.skills_list({})
+tools.skill_view({name="review"})
+"#,
+            ),
             presentation_contract: None,
             rejection: None,
-        });
+        }];
         let host = AgentHost::start_current(
             "skill-batch".into(),
-            Some(DynModelSession::new(SkillBatch(calls.into()))),
+            Some(DynModelSession::new(SkillBatch(calls))),
         )
         .unwrap();
-        host.register_tools(skill_registrations(&catalog).unwrap())
-            .await
-            .unwrap();
+        let mut tools = crate::turn::tool_sets::fixture_controls();
+        tools.extend(skill_registrations(&catalog).unwrap());
+        host.register_tools(tools).await.unwrap();
         host.run_turn(TurnInput {
             turn_id: "skill-turn".into(),
             attempt_prefix: "skill".into(),
             content: Vec::new(),
-            max_model_steps: ModelStepLimit::Limited(1.try_into().unwrap()),
+            max_model_steps: ModelStepLimit::Limited(4.try_into().unwrap()),
             cancellation: CancellationToken::new(),
         })
         .await
@@ -457,13 +482,14 @@ mod tests {
         let mut delivered = effects
             .iter()
             .flat_map(|effect| effect.deliveries.iter())
+            .filter(|delivery| delivery.tool_id != "run_code")
             .map(|delivery| {
                 assert!(matches!(delivery.outcome, ToolOutcome::Succeeded));
-                delivery.call_id.as_str()
+                delivery.tool_id.as_str()
             })
             .collect::<Vec<_>>();
         delivered.sort_unstable();
-        assert_eq!(delivered, ["list", "view-1", "view-2"]);
+        assert_eq!(delivered, ["skill_view", "skill_view", "skills_list"]);
         host.close().await.unwrap();
     }
 }

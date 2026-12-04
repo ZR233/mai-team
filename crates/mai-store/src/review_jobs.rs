@@ -615,9 +615,13 @@ impl MaiStore {
         })?
     }
 
-    pub async fn recover_expired_project_review_jobs(&self, now: DateTime<Utc>) -> Result<usize> {
+    pub async fn recover_expired_project_review_jobs(
+        &self,
+        project_id: ProjectId,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || recover_jobs_on_path(&path, now))
+        tokio::task::spawn_blocking(move || recover_jobs_on_path(&path, project_id, now))
             .await
             .map_err(|error| {
                 StoreError::InvalidConfig(format!("review job recovery task failed: {error}"))
@@ -894,6 +898,8 @@ fn claim_due_job_on_path(
     let mut connection = open_review_job_connection(path)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // 旧 Job 的悬空 reviewer 不能作为排他保留项阻挡其他任务。
+    detach_missing_reviewers(&transaction, project_id, &now.to_rfc3339())?;
     let candidate_id = transaction
         .query_row(
             "SELECT candidate.id FROM project_review_jobs AS candidate \
@@ -949,43 +955,45 @@ fn claim_due_job_on_path(
     Ok(Some(job))
 }
 
-fn recover_jobs_on_path(path: &Path, now: DateTime<Utc>) -> Result<usize> {
+fn recover_jobs_on_path(path: &Path, project_id: ProjectId, now: DateTime<Utc>) -> Result<usize> {
     let mut connection = open_review_job_connection(path)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = now.to_rfc3339();
+    let project = project_id.to_string();
     transaction.execute(
         "UPDATE project_review_runs SET status = 'interrupted', finished_at = ?1, \
          error = COALESCE(error, 'review attempt lease expired before completion') \
-         WHERE finished_at IS NULL AND id IN ( \
+         WHERE project_id = ?2 AND finished_at IS NULL AND id IN ( \
              SELECT active_run_id FROM project_review_jobs \
-             WHERE status IN ('preparing','running','submission_pending','reconciling') \
+             WHERE project_id = ?2 AND status IN ('preparing','running','submission_pending','reconciling') \
              AND active_run_id IS NOT NULL \
              AND (lease_expires_at IS NULL OR lease_expires_at <= ?1) \
          )",
-        params![now],
+        params![now, project],
     )?;
     let expired_changed = transaction.execute(
         "UPDATE project_review_jobs SET \
          status = CASE WHEN submission_intent_json IS NULL THEN 'retry_waiting' ELSE 'reconciling' END, \
          next_attempt_at = ?1, updated_at = ?1, active_run_id = NULL, \
          lease_owner = NULL, lease_expires_at = NULL \
-         WHERE (status IN ('preparing','running','submission_pending') \
+         WHERE project_id = ?2 AND ((status IN ('preparing','running','submission_pending') \
              AND (lease_expires_at IS NULL OR lease_expires_at <= ?1)) \
          OR (status = 'reconciling' AND lease_owner IS NOT NULL \
-             AND (lease_expires_at IS NULL OR lease_expires_at <= ?1))",
-        params![now],
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?1)))",
+        params![now, project],
     )?;
     let ambiguous_submission_changed = transaction.execute(
         "UPDATE project_review_jobs SET status = 'reconciling', next_attempt_at = ?1, \
          updated_at = ?1, finished_at = NULL, active_run_id = NULL, lease_owner = NULL, \
          lease_expires_at = NULL, failure_json = NULL \
-         WHERE status = 'failed' AND submission_intent_json IS NOT NULL \
+         WHERE project_id = ?2 AND status = 'failed' AND submission_intent_json IS NOT NULL \
          AND submission_receipt_json IS NULL \
          AND CASE WHEN json_valid(failure_json) \
              THEN json_extract(failure_json, '$.code') END = 'missing_submission_receipt'",
-        params![now],
+        params![now, project],
     )?;
+    detach_missing_reviewers(&transaction, project_id, &now)?;
     transaction.commit()?;
     Ok(expired_changed + ambiguous_submission_changed)
 }

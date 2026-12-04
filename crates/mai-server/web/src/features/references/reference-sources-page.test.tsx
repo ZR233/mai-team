@@ -115,6 +115,8 @@ describe("reference sources settings page", () => {
     renderPage()
 
     await userEvent.click(await screen.findByRole("button", { name: /Register source/ }))
+    expect(screen.getByRole("dialog", { name: "Register reference source" })).toHaveAccessibleDescription(/does not copy.*mount it into projects automatically/i)
+    expect(screen.getByLabelText("Host path (server)")).toHaveAccessibleDescription(/fixed, read-only snapshot on the Docker host/i)
     await userEvent.type(screen.getByLabelText("Name"), "Linux reference")
     await userEvent.type(screen.getByLabelText("Host path (server)"), "/srv/mai-references/linux/repo")
     await userEvent.type(screen.getByLabelText("Version label"), "v6.12")

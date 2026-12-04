@@ -87,10 +87,16 @@ impl MaiProductTools {
         summary: &AgentSummary,
     ) -> crate::Result<Registration> {
         match name {
-            TOOL_SAVE_TASK_PLAN => register_product(SaveTaskPlanTool(self.clone())),
-            TOOL_SUBMIT_REVIEW_RESULT => register_product(SubmitReviewResultTool(self.clone())),
-            TOOL_SAVE_ARTIFACT => register_product(SaveArtifactTool(self.clone())),
-            TOOL_READ_TOOL_ARTIFACT => register_product(ReadToolArtifactTool(self.clone())),
+            TOOL_SAVE_TASK_PLAN => register_product(SaveTaskPlanTool(self.clone()), "mai.task@1"),
+            TOOL_SUBMIT_REVIEW_RESULT => {
+                register_product(SubmitReviewResultTool(self.clone()), "mai.review@1")
+            }
+            TOOL_SAVE_ARTIFACT => {
+                register_product(SaveArtifactTool(self.clone()), "mai.artifact@1")
+            }
+            TOOL_READ_TOOL_ARTIFACT => {
+                register_product(ReadToolArtifactTool(self.clone()), "mai.artifact@1")
+            }
             TOOL_GITHUB_API_REQUEST => {
                 let author = GithubApiTool(self.clone());
                 if let Some(project_id) = summary.project_id
@@ -111,13 +117,16 @@ impl MaiProductTools {
                     let prepared =
                         prepare_registration(name, &definition, ToolCallPolicy::DirectOnly)
                             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-                    Ok(prepared.attach(RuntimeTool::new(adapter.attach(author))))
+                    Ok(configure_product(
+                        prepared.attach(RuntimeTool::new(adapter.attach(author))),
+                        "mai.github@1",
+                    ))
                 } else {
-                    register_product(author)
+                    register_product(author, "mai.github@1")
                 }
             }
             TOOL_QUEUE_PROJECT_REVIEW_PRS => {
-                register_product(QueueProjectReviewsTool(self.clone()))
+                register_product(QueueProjectReviewsTool(self.clone()), "mai.review@1")
             }
             unknown => Err(RuntimeError::InvalidInput(format!(
                 "tool `{unknown}` is not a mai-team product tool"
@@ -367,7 +376,7 @@ impl TypedTool for GithubApiTool {
     }
 }
 
-fn register_product<T>(author: T) -> crate::Result<Registration>
+fn register_product<T>(author: T, contract: &str) -> crate::Result<Registration>
 where
     T: TypedTool<Context = CallContext, Output = ToolOutput, Error = ToolError>,
 {
@@ -376,7 +385,16 @@ where
     })?;
     let prepared = prepare_registration(T::NAME, adapter.definition(), ToolCallPolicy::DirectOnly)
         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-    Ok(prepared.attach(RuntimeTool::new(adapter.attach(author))))
+    Ok(configure_product(
+        prepared.attach(RuntimeTool::new(adapter.attach(author))),
+        contract,
+    ))
+}
+
+fn configure_product(registration: Registration, contract: &str) -> Registration {
+    registration
+        .with_exposure(any_agent::tool::opaque::ToolExposure::Program { parallel: false })
+        .with_presentation_contract(any_agent::model::ToolPresentationContract::new(contract))
 }
 
 fn json_tool_output(value: impl Serialize) -> crate::Result<ToolOutput> {

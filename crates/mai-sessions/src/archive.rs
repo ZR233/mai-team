@@ -363,6 +363,30 @@ pub(super) fn completed_turn(paths: &Paths, turn_id: Option<&str>) -> Result<Opt
     Ok(turn)
 }
 
+pub(super) fn completed_turn_for_input(
+    paths: &Paths,
+    input_id: &str,
+) -> Result<Option<TurnRecord>> {
+    let Some(db) = FORMAT.read(&paths.archive())? else {
+        return Ok(None);
+    };
+    let row = db
+        .query_row(
+            "SELECT record FROM terminal_turns WHERE json_extract(record, '$.inputId') = ?1
+         ORDER BY cursor DESC LIMIT 1",
+            [input_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let turn = decode::<TurnRecord>(row)?;
+    if turn.as_ref().is_some_and(|turn| {
+        turn.state == TurnState::Running || turn.input_id.as_deref() != Some(input_id)
+    }) {
+        return Err(invalid("归档中的输入与终态轮次身份不匹配"));
+    }
+    Ok(turn)
+}
+
 pub(super) fn tool_delivery(paths: &Paths, call_id: &str) -> Result<Option<ToolDelivery>> {
     let Some(db) = FORMAT.read(&paths.archive())? else {
         return Ok(None);

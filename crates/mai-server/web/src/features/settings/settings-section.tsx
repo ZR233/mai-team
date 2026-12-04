@@ -4,10 +4,10 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 
-export function SettingsHeader({ title, description, status }: { title: string; description: string; status?: React.ReactNode }) {
+export function SettingsHeader({ title, status }: { title: string; status?: React.ReactNode }) {
   return (
-    <header className="flex min-h-20 shrink-0 items-center justify-between gap-4 border-b px-5 md:px-8">
-      <div><p className="text-base font-semibold">{title}</p><p className="mt-1 text-xs text-muted-foreground">{description}</p></div>
+    <header className="flex min-h-14 shrink-0 items-center justify-between gap-4 border-b px-5 md:px-8">
+      <h2 className="min-w-0 text-base font-semibold">{title}</h2>
       {status}
     </header>
   )
@@ -25,7 +25,7 @@ export function StickyActions({ dirty, saving, onReset, onSave, error }: {
   error?: string | null
 }) {
   return (
-    <footer className="absolute inset-x-0 bottom-0 z-20 flex min-h-16 items-center justify-end gap-2 border-t bg-background/95 px-5 backdrop-blur md:px-8">
+    <footer className="absolute inset-x-0 bottom-0 z-20 flex min-h-16 items-center justify-end gap-2 border-t bg-background px-5 md:px-8">
       {error && <p className="mr-auto text-xs text-destructive">{error}</p>}
       <Button variant="outline" disabled={!dirty || saving} onClick={onReset}><RotateCcw data-icon="inline-start" /> Reset</Button>
       <Button disabled={!dirty || saving} onClick={onSave}>{saving ? <Spinner data-icon="inline-start" /> : <Save data-icon="inline-start" />} {saving ? "Saving…" : "Save changes"}</Button>

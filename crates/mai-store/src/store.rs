@@ -74,6 +74,9 @@ impl MaiStore {
             }
         }
 
+        if !was_empty {
+            crate::schema::ensure_review_run_input_column(&path)?;
+        }
         let mut db = build_db(&path).await?;
         if was_empty {
             db.push_schema().await?;

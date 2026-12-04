@@ -12,6 +12,8 @@ export interface ReviewConclusionView {
 export interface ReviewActivity {
   items: ThreadItem[]
   turn?: Turn
+  threadId?: string
+  turnId?: string
   status: ReviewRunDetail["status"]
   historyStatus: ReviewRunDetail["history_status"]
   conclusion: ReviewConclusionView
@@ -21,6 +23,8 @@ export function buildReviewActivity(detail: ReviewRunDetail): ReviewActivity {
   return {
     items: detail.history?.items ?? [],
     turn: detail.history?.turn,
+    threadId: detail.history?.turn.threadId ?? detail.reviewer_agent_id ?? undefined,
+    turnId: detail.history?.turn.id ?? detail.turn_id ?? undefined,
     status: detail.status,
     historyStatus: detail.history_status,
     conclusion: {

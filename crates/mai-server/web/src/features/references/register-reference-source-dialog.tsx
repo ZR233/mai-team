@@ -97,8 +97,7 @@ export function RegisterReferenceSourceDialog({
         <DialogHeader>
           <DialogTitle>Register reference source</DialogTitle>
           <DialogDescription>
-            Register a fixed, read-only snapshot directory that lives on the Docker host. The directory itself is never
-            copied into agent images or mounted into every project automatically.
+            Registration does not copy the directory into agent images or mount it into projects automatically.
           </DialogDescription>
         </DialogHeader>
 
@@ -122,12 +121,13 @@ export function RegisterReferenceSourceDialog({
               value={draft.host_path}
               spellCheck={false}
               className="font-mono"
+              aria-describedby="reference-source-path-hint"
               aria-invalid={showError("host_path") ? true : undefined}
               onChange={(event) => setDraft({ ...draft, host_path: event.target.value })}
               placeholder="/srv/mai-references/linux/<commit>/repo"
             />
-            <FieldDescription>
-              Absolute path on the machine running Docker, not on the computer showing this page.
+            <FieldDescription id="reference-source-path-hint">
+              Use the absolute path of a fixed, read-only snapshot on the Docker host, not a browser-local path.
               {policy.data?.allowed_roots.length
                 ? ` Allowed roots: ${policy.data.allowed_roots.join(", ")}.`
                 : ""}

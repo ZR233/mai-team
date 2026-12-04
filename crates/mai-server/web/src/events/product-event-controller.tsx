@@ -1,8 +1,11 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query"
 import { useEffect } from "react"
 
-import type { AgentSummary, ProductEventEnvelope, ProjectSummary, TaskSummary } from "@/api/product-types"
+import type { AgentSummary, ProductEventEnvelope, ProductResyncRequired, ProjectSummary, TaskSummary } from "@/api/product-types"
 import { queryKeys } from "@/api/queries"
+
+const PRODUCT_RESYNC_EVENT = "product_resync_required"
+const reconnectDelays = [500, 1_000, 2_000, 4_000, 8_000, 10_000] as const
 
 function replaceEntity<T extends { id: string }>(current: T[] | undefined, entity: T): T[] {
   if (!current) return [entity]
@@ -16,22 +19,81 @@ export function ProductEventController() {
   const queryClient = useQueryClient()
 
   useEffect(() => {
-    const source = new EventSource("/events/product")
-    const onEvent = (message: MessageEvent<string>) => {
-      let event: ProductEventEnvelope
-      try {
-        event = JSON.parse(message.data) as ProductEventEnvelope
-      } catch {
-        return
+    let current: EventSource | undefined
+    let reconnectTimer: number | undefined
+    let reconnectAttempt = 0
+    let refreshOnOpen = false
+
+    const connect = () => {
+      const source = new EventSource("/events/product")
+      current = source
+
+      const onEvent = (message: MessageEvent<string>) => {
+        if (source !== current) return
+        const event = parseProductMessage<ProductEventEnvelope>(message.data)
+        if (typeof event?.type !== "string") return
+        // `open` 也会出现在拒绝补放的连接上；只有送达产品事件才证明恢复进展。
+        reconnectAttempt = 0
+        applyProductEvent(queryClient, event)
       }
-      applyProductEvent(queryClient, event)
+
+      for (const name of PRODUCT_EVENT_NAMES) source.addEventListener(name, onEvent as EventListener)
+      source.addEventListener("open", () => {
+        if (source !== current || !refreshOnOpen) return
+        refreshOnOpen = false
+        // 无论旧连接是否持有游标，都用产品快照覆盖离线窗口。
+        invalidateProductQueries(queryClient)
+      })
+      source.addEventListener("error", () => {
+        if (source !== current) return
+        refreshOnOpen = true
+        // CONNECTING 由浏览器继续补放；HTTP 错误等终止连接时要自行恢复。
+        if (source.readyState === EventSource.CLOSED) reconnect()
+      })
+      source.addEventListener(PRODUCT_RESYNC_EVENT, ((message: MessageEvent<string>) => {
+        if (source !== current) return
+        const reason = parseProductMessage<ProductResyncRequired>(message.data)?.reason
+        refreshOnOpen = true
+        invalidateProductQueries(queryClient)
+        if (reason === "historyGap" || reason === "replayFailed") reconnect()
+      }) as EventListener)
+
+      function reconnect() {
+        // 新实例没有浏览器为旧实例保留的 Last-Event-ID。
+        current = undefined
+        source.close()
+        const delay = reconnectDelays[reconnectAttempt]
+        reconnectAttempt = Math.min(reconnectAttempt + 1, reconnectDelays.length - 1)
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = undefined
+          connect()
+        }, delay)
+      }
     }
 
-    for (const name of PRODUCT_EVENT_NAMES) source.addEventListener(name, onEvent as EventListener)
-    return () => source.close()
+    connect()
+    return () => {
+      window.clearTimeout(reconnectTimer)
+      const source = current
+      current = undefined
+      source?.close()
+    }
   }, [queryClient])
 
   return null
+}
+
+function parseProductMessage<T>(data: string): T | undefined {
+  try {
+    return JSON.parse(data) as T
+  } catch {
+    return undefined
+  }
+}
+
+function invalidateProductQueries(queryClient: QueryClient) {
+  // 产品事件没有逐条可用的变更范围；Thread 历史由独立的订阅和查询协调。
+  void queryClient.invalidateQueries({ predicate: ({ queryKey }) => queryKey[0] !== "threads" })
 }
 
 export function applyProductEvent(queryClient: QueryClient, event: ProductEventEnvelope) {

@@ -238,7 +238,7 @@ impl DockerClient {
         let mut command = Command::new(&self.binary);
         command.args(args).kill_on_drop(true);
         let output = tokio::select! {
-            output = tokio::time::timeout(timeout, command.output()) => {
+            output = tokio::time::timeout(timeout, crate::process::output(&mut command)) => {
                 output.map_err(|_| {
                     DockerError::CommandFailed(format!(
                         "{description} timed out after {}s",

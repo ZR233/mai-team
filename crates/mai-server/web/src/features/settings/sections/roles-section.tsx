@@ -42,7 +42,7 @@ export function RolesSection() {
   if (providers.error) return <ErrorState error={providers.error} retry={() => void providers.refetch()} />
   if (config.error) return <ErrorState error={config.error} retry={() => void config.refetch()} />
   const instances = providers.data?.providers ?? []
-  if (instances.length === 0) return <><SettingsHeader title="Role Models" description="Assign a provider and model to each runtime role." /><SettingsBody><EmptyState title="No providers configured" description="Create a provider instance before assigning role routes." action={<Button asChild><Link to="/providers">Open Providers</Link></Button>} /></SettingsBody></>
+  if (instances.length === 0) return <><SettingsHeader title="Role Models" /><SettingsBody><EmptyState title="No providers configured" action={<Button asChild><Link to="/providers">Open Providers</Link></Button>} /></SettingsBody></>
   if (!form) return <LoadingState rows={7} />
   const dirty = JSON.stringify(form) !== JSON.stringify(initial)
 
@@ -56,7 +56,7 @@ export function RolesSection() {
   }
 
   return <>
-    <SettingsHeader title="Role Models" description="Assign model profiles to planner, explorer, executor, and reviewer roles." status={<StatusBadge status={roles.every(({ id }) => form[id].provider && form[id].model) ? "ready" : "incomplete"} />} />
+    <SettingsHeader title="Role Models" status={<StatusBadge status={roles.every(({ id }) => form[id].provider && form[id].model) ? "ready" : "incomplete"} />} />
     <SettingsBody>
       <div className="hidden overflow-hidden rounded-lg border md:block"><Table><TableHeader><TableRow><TableHead className="w-[42%]">Role & responsibility</TableHead><TableHead>Model profile</TableHead></TableRow></TableHeader><TableBody>
         {roles.map(({ id, label, description, icon: Icon }) => {

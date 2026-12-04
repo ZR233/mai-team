@@ -31,12 +31,23 @@ Thread stream 首帧必须是 authoritative snapshot，随后只应用同一 `th
 健康状态、细边框、6–8px 圆角和极少阴影。只实现浅色主题，不使用渐变、常驻右侧 inspector、
 大面积 dashboard card 或装饰性 badge。
 
+### 界面表达与信息披露（用 Layout 表达意图）
+
+遵循 Anywork 的界面表达原则：用布局、视觉层级、分组、对齐与符合直觉的交互承担意图表达，
+不用解释性文字补救界面，也不在 UI 中解释 UI 本身。标题、标签、控件或布局已经表达清楚的
+信息，不再附加二级描述、副标题或重复提示；每处可见文案必须提供独立的功能价值。实体的
+业务备注、输入约束、真实运行状态、错误原因与恢复动作以及无障碍语义仍按任务需要完整保留。
+
 桌面使用全局 nav rail、资源 sidebar 和主工作区；平板把资源栏放入 Sheet；手机使用顶部导航
-与 Sheet，但保留查看、发送、审批和设置主路径。timeline 使用开放阅读流：文字消息直接阅读，
-连续的 tool 调用按"文字/思考输出之间"的相邻段折叠为单个分组行（默认收起，展示数量、
-时长与失败数，运行中显示 Using 与脉动点），单个 tool 调用渲染为紧凑可折叠行；reasoning
-默认折叠，流式生成时展开、完成后收起为一行时长摘要。chat timeline 与 review 活动列表
-复用同一投影与渲染路径，分组行为一致。
+与 Sheet，但保留查看、发送、审批和设置主路径。timeline 使用开放阅读流：用户输入、阶段性过程说明（`Commentary`）与最终回复（`Final`）均作为 `Boundary` 在主正文层级直接阅读，
+连续的 work 类条目按 `timelineRole`（Boundary / Work / Hidden）在边界之间自然折叠为工作组
+（默认收起，展示数量、时长与失败数，运行中显示当前实时活动）；工作组内每个成员保持紧凑单行
+几何（轻量状态标志 + 本地化动词/工具芯片 + 单行摘要 + 右端等宽耗时/退出码），不在默认行叠
+加二级 `subtitle`；点击展开按需呈现完整 Lua 代码、命令、分流 stdout/stderr、diff、附件或
+原始参数/结果。工具渲染以版本化 `presentationContract`（如 `builtin.run_code@3`、
+`builtin.exec@3`、`builtin.apply_patch`、`mcp.*` 及 `generic@1` 兜底）驱动，不再靠旧工具名硬
+编码猜测语义。reasoning 默认折叠，流式生成时展开、完成后收起为一行时长摘要。chat timeline
+与 review 活动列表复用同一投影与渲染路径，分组行为一致。
 
 ## 功能完整性
 

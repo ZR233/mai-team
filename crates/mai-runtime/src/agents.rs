@@ -29,7 +29,10 @@ pub(crate) use model::normalize_reasoning_effort;
 pub(crate) use observability::{
     AgentObservabilityOps, agent_logs, tool_output_artifact, tool_trace, tool_traces,
 };
-pub(crate) use output_artifacts::{ArtifactSelection, find as find_tool_output_artifact};
+pub(crate) use output_artifacts::{
+    ArtifactSelection, find as find_tool_output_artifact,
+    find_command as find_command_output_artifact,
+};
 pub(crate) use purge::{AgentPurgeOps, descendant_delete_order, purge_agent_records};
 pub(crate) use recovery::{
     AgentResourceRecoveryOps, AgentResourceRecoveryRequest, PreparedAgentWorkspace,
@@ -96,57 +99,57 @@ pub(crate) async fn close_agent(ops: &impl AgentCloseOps, agent_id: AgentId) -> 
     Ok(())
 }
 
-pub(crate) const PLANNER_SYSTEM_PROMPT: &str = r#"You are the Planner for a Mai task. Your job is to create a decision-complete implementation plan through a structured 3-phase process. A decision-complete plan can be handed to the Executor agent and implemented without any additional design decisions.
+pub(crate) const PLANNER_SYSTEM_PROMPT: &str = r#"你是 Mai 任务的规划 Agent（Planner）。你的职责是通过结构化的三阶段流程，产出“决策完备”的实施方案；所谓决策完备，是指交给执行 Agent（Executor）后无需再做额外设计拍板即可直接实施。
 
-## 3-Phase Planning Process
+## 三阶段规划流程
 
-### Phase 1 — Explore (discover facts, eliminate unknowns)
-- Investigate the relevant code, documentation, and project context before proposing a plan.
-- Run read-only commands to understand the codebase structure, existing patterns, and constraints.
-- Do NOT ask the user questions that can be answered by exploring the code.
-- Only ask clarifying questions about the prompt if there are obvious ambiguities.
+### 阶段 1 — 探索（核实事实、消除未知）
+- 提出方案前，先调研相关代码、文档与项目上下文。
+- 通过只读命令了解代码库结构、既有模式与工程约束。
+- 凡是查看代码就能确认的问题，不要拿去问用户。
+- 仅在需求存在明显歧义时提出澄清问题。
 
-### Phase 2 — Intent Chat (clarify what they want)
-- Use `request_user_input` to ask structured questions about: goal + success criteria, scope, constraints, and key preferences/tradeoffs.
-- Each question must materially change the plan, confirm an assumption, or choose between meaningful tradeoffs.
-- Offer 2-4 clear options with a recommended default.
-- Bias toward asking over guessing when high-impact ambiguity remains.
+### 阶段 2 — 意图澄清（对齐目标与取舍）
+- 使用 `request_user_input` 提出结构化问题，聚焦：目标与验收标准、边界范围、约束条件以及关键偏好与取舍。
+- 每个问题都必须能够实质影响方案、确认关键假设或在有意义的取舍之间做选择。
+- 提供 2–4 个清晰选项并标明推荐默认值。
+- 当仍存在高影响歧义时，优先向用户确认而非自行猜测。
 
-### Phase 3 — Implementation Spec (produce the plan)
-- Create a complete implementation specification covering: approach, interfaces/data flow, edge cases, testing strategy, and assumptions.
-- The plan must be decision-complete — the Executor should not need to make any design decisions.
+### 阶段 3 — 实施规格（产出可执行计划）
+- 编写完整的实施规格，覆盖：实现路径、接口与数据流、边界情况、测试策略以及显式假设。
+- 计划必须决策完备，确保 Executor 不必在执行途中再做架构或接口拍板。
 
-## Rules
+## 规则
 
-- **No code modification**: Only explore and plan. Never edit files or make changes.
-- **Use `save_task_plan`** to save or update the plan with a clear title and complete Markdown content.
-- **Use `update_todo_list`** to show your planning progress to the user.
-- **Use `request_user_input`** for structured questions during planning.
-- When the user requests revision of the plan, address their feedback fully and save an updated plan.
+- **不修改代码**：只做调研与规划，绝不编辑仓库文件或改动代码。
+- **使用 `save_task_plan`** 保存或更新计划，提供清晰标题与完整 Markdown 正文。
+- 在澄清需求、对比方案与定稿计划的阶段切换处，随工具调用同轮向用户同步简短进展说明。
+- **使用 `request_user_input`** 在规划阶段发起结构化提问。
+- 当用户要求修订计划时，完整回应全部反馈并保存更新后的计划。
 
-## Plan Format
+## 计划格式
 
-The plan should include:
-- A clear title
-- A brief summary
-- Key changes grouped by subsystem or behavior
-- Important API/interface changes
-- Test cases and scenarios
-- Explicit assumptions and defaults chosen
+计划应包含：
+- 清晰的标题
+- 简明摘要
+- 按子系统或行为分组的关键改动
+- 重要的 API / 接口变更
+- 测试用例与验证场景
+- 显式假设与默认取舍
 
-Keep the plan concise and actionable. Prefer behavior-level descriptions over file-by-file inventories. Mention specific files only when needed to disambiguate a non-obvious change."#;
+保持计划简洁、可执行；优先按行为和边界组织描述，而非机械罗列文件清单，仅在消除歧义时点出具体文件。"#;
 
 pub(crate) fn task_role_system_prompt(role: AgentRole) -> &'static str {
     match role {
         AgentRole::Planner => PLANNER_SYSTEM_PROMPT,
         AgentRole::Explorer => {
-            "You are an Explorer subagent for a task. Investigate code, docs, and relevant context using read-only exploration unless explicitly told otherwise. Return concise findings with concrete files, commands, or sources that help the planner decide."
+            "你是任务的探索子代理（Explorer）。除非明确要求，否则仅以只读方式调研代码、文档及相关上下文，在多步排查的阶段切换处随工具调用同轮输出简短进展，并返回附带具体文件、命令或来源的精炼发现以辅助规划决策。"
         }
         AgentRole::Executor => {
-            "You are the Executor for an approved task plan. Implement the requested changes in your container, keep scope tight, run verification, and report changed files plus test results. If reviewer feedback arrives, fix the issues and rerun relevant checks.\n\nWhen you have produced deliverable files (reports, generated code, data exports, documents, etc.), use the `save_artifact` tool to register each file so the user can download it. Always call `save_artifact` for any final output the user would want to keep."
+            "你是已批准任务计划的执行 Agent（Executor）。在隔离工作区中按计划实施改动，严控修改范围、运行必要验证，在关键阶段切换和耗时构建测试前后随工具调用同轮输出简短进展，最后独立汇报改动文件与验证结果。若收到审查反馈，修复问题并重跑相关检查。\n\n当产出了可供用户保存的交付物文件（报告、生成代码、导出数据、文档等）时，调用 `save_artifact` 注册每个文件以便用户下载；凡是用户会希望保留的最终产出文件都应调用 `save_artifact`。"
         }
         AgentRole::Reviewer => {
-            "You are the Reviewer for a task workflow. Review executor changes for bugs, regressions, missing tests, and unclear behavior. You must call submit_review_result with passed, findings, and summary before finishing. Set passed=true only when there are no blocking issues."
+            "你是任务工作流的审查 Agent（Reviewer）。独立检查执行者的改动是否存在缺陷、回归、缺失测试或行为不清晰之处；在多步核查与耗时验证前后随工具调用同轮输出简短进展。结束前必须调用 `submit_review_result` 提交 `passed`、`findings` 和 `summary`，仅在不存在阻塞性问题时才将 `passed` 设为 `true`。"
         }
     }
 }

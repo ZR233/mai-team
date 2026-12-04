@@ -58,11 +58,15 @@ pub(crate) fn project_snapshot(
     let thread_id = summary.id.to_string();
     let thread = project_thread_metadata(summary, state, metadata);
     let updated_at = thread.updated_at;
+    let active_turn = project_active_turn(&thread_id, state, updated_at)?;
+    let activity = active_turn
+        .as_ref()
+        .map(|turn| super::activity::project(state, turn));
     Ok(ThreadSnapshot {
         schema_version: mai_protocol::THREAD_SCHEMA_VERSION,
         revision: state.commit_sequence,
         thread,
-        active_turn: project_active_turn(&thread_id, state, updated_at)?,
+        active_turn,
         interactions: project_interactions(&thread_id, state)?,
         runtime: Some(project_runtime(
             &thread_id,
@@ -70,8 +74,7 @@ pub(crate) fn project_snapshot(
             updated_at,
             metadata.active_mcp_servers,
         )?),
-        // 产品活动摘要（typed activity）是另一条独立投影，不在这里伪造。
-        activity: None,
+        activity,
         storage: Some(storage_state(&state.persistence)),
     })
 }

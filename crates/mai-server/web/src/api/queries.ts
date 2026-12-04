@@ -146,7 +146,11 @@ export const projectReviewRunQuery = (projectId: string, runId?: string | null) 
   refetchInterval: (query) => ["syncing", "running"].includes(query.state.data?.status ?? "") ? 5_000 : false,
 })
 
-export const projectReviewRunBillingQuery = (projectId: string, runId: string | null, enabled = true, active = false) => infiniteQueryOptions({
+export const projectReviewRunBillingQuery = (projectId: string, { runId, enabled, active }: {
+  runId?: string
+  enabled: boolean
+  active: boolean
+}) => infiniteQueryOptions({
   queryKey: queryKeys.projectReviewRunBilling(projectId, runId || "none"),
   queryFn: ({ pageParam }) => api<ReviewInferenceBillingPage>(`/projects/${projectId}/review-runs/${runId}/billing${query({ before_sequence: pageParam ? String(pageParam) : undefined, limit: "100" })}`),
   initialPageParam: undefined as number | undefined,

@@ -6,7 +6,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
 use serde::Deserialize;
 
-use super::state::{ApiError, AppState};
+use super::state::AppState;
 use crate::services::events::{EventStreamService, stop_on_shutdown};
 
 #[derive(Debug, Deserialize)]
@@ -18,14 +18,12 @@ pub(crate) async fn events(
     State(state): State<Arc<AppState>>,
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     tracing::debug!(last_event_id = ?query.last_event_id, "SSE connection opened");
     let service = EventStreamService::new(Arc::clone(&state.store), Arc::clone(&state.runtime));
-    let stream = service
-        .stream_after(last_event_id_from_request(query, &headers))
-        .await?;
+    let stream = service.stream_after(last_event_id_from_request(query, &headers));
     let stream = stop_on_shutdown(stream, state.shutdown.clone());
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 fn last_event_id_from_request(query: EventsQuery, headers: &HeaderMap) -> Option<u64> {

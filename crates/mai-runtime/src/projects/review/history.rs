@@ -9,7 +9,7 @@ use mai_sessions::{HistoryEffect, HistoryQuery, SessionReadLease, SessionStoreEr
 
 use super::runs::ReviewRunSnapshot;
 use crate::{
-    Result, RuntimeError,
+    Result,
     session_history::{EffectWindow, effects_before},
     thread_projection::{
         project_completed_turn, project_turn_history_from_effects, project_usage_snapshot,
@@ -37,14 +37,14 @@ pub(crate) async fn snapshot(
         }));
         effects.extend(page.effects);
         let mut found = project_turn_history_from_effects(&thread, &effects)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?
+            .map_err(|error| SessionStoreError::Invalid(error.to_string()))?
             .into_iter()
-            .find(|history| input.is_none_or(|id| history.turn.input_id.as_deref() == Some(id)));
+            .find(|history| input.is_some_and(|id| history.turn.input_id.as_deref() == Some(id)));
         if (reached_input || page.next_before_sequence.is_none())
             && let Some(record) = effects.iter().find_map(|event| {
                 event.effect.turn.as_ref().filter(|turn| {
                     turn.state != TurnState::Running
-                        && input.is_none_or(|id| turn.input_id.as_deref() == Some(id))
+                        && input.is_some_and(|id| turn.input_id.as_deref() == Some(id))
                 })
             })
             && found
@@ -52,10 +52,12 @@ pub(crate) async fn snapshot(
                 .is_none_or(|history| history.turn.id != record.turn_id)
         {
             found = project_completed_turn(&thread, &effects, &record.turn_id)
-                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                .map_err(|error| SessionStoreError::Invalid(error.to_string()))?;
         }
         match page.next_before_sequence {
-            Some(next) if found.is_none() && !reached_input => before_sequence = Some(next),
+            Some(next) if input.is_some() && found.is_none() && !reached_input => {
+                before_sequence = Some(next)
+            }
             _ => break found,
         }
     };
@@ -125,6 +127,7 @@ fn accepted_without_turn(effects: &[HistoryEffect], input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RuntimeError;
     use any_agent::{
         context::OpaquePayload,
         thread::{

@@ -2,7 +2,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use mai_docker::{ExecOutput, shell_quote_word};
-use mai_protocol::{AgentId, ToolOutputArtifactInfo, now};
 use mai_references::AgentEnvironmentLease;
 
 use crate::{AgentRuntime, Result, RuntimeError};
@@ -313,158 +312,11 @@ pub(crate) fn ensure_lease_active(lease: &AgentEnvironmentLease) -> Result<()> {
     })
 }
 
-/// 单个输出流的累计原始字节数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MaiToolOutputStreamSizes {
-    pub(super) stdout_bytes: u64,
-    pub(super) stderr_bytes: u64,
-}
-
 /// Mai 侧容器命令输出的 artifact 捕获。
 ///
 /// Docker 驱动直接写入 stdout/stderr 原始文件；Mai 只准备路径并记录产物，路径布局保持
 /// `tool-output/<namespace>/<call>/<artifact>/<name>`，空流在收集时删除、不生成 artifact。
 /// 内部控制命令不生成产品产物，也不经过另一套捕获实现。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MaiToolOutputCapture {
-    call_id: String,
-    stdout: MaiToolOutputStreamCapture,
-    stderr: MaiToolOutputStreamCapture,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MaiToolOutputStreamCapture {
-    id: String,
-    name: String,
-    stream: MaiToolOutputStream,
-    path: std::path::PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaiToolOutputStream {
-    Stdout,
-    Stderr,
-}
-
-impl MaiToolOutputStream {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
-}
-
-impl MaiToolOutputCapture {
-    /// 准备 stdout/stderr 的捕获文件路径并创建其父目录。
-    pub(super) async fn prepare(
-        artifact_files_root: &Path,
-        namespace: &str,
-        call_id: &str,
-        stdout_id: &str,
-        stderr_id: &str,
-        command: &str,
-    ) -> Result<Self> {
-        let stdout_name = tool_output_file_name(command, MaiToolOutputStream::Stdout);
-        let stderr_name = tool_output_file_name(command, MaiToolOutputStream::Stderr);
-        let stdout_path = tool_output_artifact_file_path(
-            artifact_files_root,
-            namespace,
-            call_id,
-            stdout_id,
-            &stdout_name,
-        );
-        let stderr_path = tool_output_artifact_file_path(
-            artifact_files_root,
-            namespace,
-            call_id,
-            stderr_id,
-            &stderr_name,
-        );
-        if let Some(parent) = stdout_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        if let Some(parent) = stderr_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        Ok(Self {
-            call_id: call_id.to_string(),
-            stdout: MaiToolOutputStreamCapture {
-                id: stdout_id.to_string(),
-                name: stdout_name,
-                stream: MaiToolOutputStream::Stdout,
-                path: stdout_path,
-            },
-            stderr: MaiToolOutputStreamCapture {
-                id: stderr_id.to_string(),
-                name: stderr_name,
-                stream: MaiToolOutputStream::Stderr,
-                path: stderr_path,
-            },
-        })
-    }
-
-    pub(super) fn stdout_path(&self) -> &Path {
-        &self.stdout.path
-    }
-
-    pub(super) fn stderr_path(&self) -> &Path {
-        &self.stderr.path
-    }
-
-    /// 依据每个流的实际写入字节数生成 artifact 记录，并清理空流文件。
-    pub(super) async fn collect_artifacts(
-        &self,
-        agent_id: AgentId,
-        sizes: MaiToolOutputStreamSizes,
-    ) -> Result<Vec<ToolOutputArtifactInfo>> {
-        let created_at = now();
-        let mut artifacts = Vec::new();
-        push_or_remove_artifact(
-            &mut artifacts,
-            agent_id,
-            &self.call_id,
-            &self.stdout,
-            sizes.stdout_bytes,
-            created_at,
-        )
-        .await;
-        push_or_remove_artifact(
-            &mut artifacts,
-            agent_id,
-            &self.call_id,
-            &self.stderr,
-            sizes.stderr_bytes,
-            created_at,
-        )
-        .await;
-        Ok(artifacts)
-    }
-}
-
-async fn push_or_remove_artifact(
-    artifacts: &mut Vec<ToolOutputArtifactInfo>,
-    agent_id: AgentId,
-    call_id: &str,
-    capture: &MaiToolOutputStreamCapture,
-    size_bytes: u64,
-    created_at: chrono::DateTime<chrono::Utc>,
-) {
-    if size_bytes > 0 {
-        artifacts.push(ToolOutputArtifactInfo {
-            id: capture.id.clone(),
-            call_id: call_id.to_string(),
-            agent_id,
-            name: capture.name.clone(),
-            stream: capture.stream.as_str().to_string(),
-            size_bytes,
-            created_at,
-        });
-    } else {
-        let _ = tokio::fs::remove_file(&capture.path).await;
-    }
-}
-
 /// 计算一个工具输出 artifact 的宿主文件路径。
 ///
 /// 布局必须与宿主侧按 `(call_id, artifact_id, name)` 反查 artifact 的逻辑一致，
@@ -484,16 +336,6 @@ pub(crate) fn tool_output_artifact_file_path(
     dir.join(safe_path_component_or(call_id, "tool-call"))
         .join(safe_path_component_or(artifact_id, "artifact"))
         .join(safe_path_component_or(name, "output.txt"))
-}
-
-fn tool_output_file_name(command: &str, stream: MaiToolOutputStream) -> String {
-    let command = command
-        .split_whitespace()
-        .next()
-        .map(safe_path_component)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "command".to_string());
-    format!("{command}-{}.txt", stream.as_str())
 }
 
 fn safe_path_component(raw: &str) -> String {

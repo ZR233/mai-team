@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use any_agent::model::{InferenceAttemptOutcome, InferenceBillingRecord};
 use mai_protocol::{
     AgentId, InferenceTiming, ReviewInferenceBilling, ReviewInferenceBillingPage,
-    ReviewInferenceStatus, TurnId,
+    ReviewInferenceStatus,
 };
 use mai_sessions::{BillingBefore, HistoryEffect, HistoryQuery, SessionStoreError, SessionStores};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
@@ -43,11 +43,11 @@ impl SessionHistory {
         self.stores.read(id).await
     }
 
-    /// 分页消费原始 SDK 结算记录。Review 输入和其 SDK 轮次的关联由产品拥有。
-    pub(crate) async fn billing(
+    /// 按受理输入分页；账本通过其轮次关联读取 SDK 结算，不以 SDK Turn ID 作查询键。
+    pub(crate) async fn billing_for_input(
         &self,
         id: AgentId,
-        input: &TurnId,
+        input_id: &str,
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<ReviewInferenceBillingPage, SessionStoreError> {
@@ -56,7 +56,7 @@ impl SessionHistory {
             .stores
             .billing_before(BillingBefore {
                 agent_id: id,
-                input_id: input.clone(),
+                input_id: input_id.to_owned(),
                 before: before_sequence,
                 limit: limit + 1,
             })

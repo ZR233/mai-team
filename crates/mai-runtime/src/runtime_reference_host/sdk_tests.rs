@@ -43,7 +43,7 @@ impl ModelSession for HeldModel {
     }
 }
 
-fn owner() -> (AgentHost, mpsc::UnboundedReceiver<String>, Arc<Notify>) {
+async fn owner() -> (AgentHost, mpsc::UnboundedReceiver<String>, Arc<Notify>) {
     let (requests, received) = mpsc::unbounded_channel();
     let finish = Arc::new(Notify::new());
     let host = AgentHost::start(
@@ -54,6 +54,9 @@ fn owner() -> (AgentHost, mpsc::UnboundedReceiver<String>, Arc<Notify>) {
         }),
     )
     .expect("创建 SDK owner");
+    host.register_tools(crate::turn::tool_sets::fixture_controls())
+        .await
+        .unwrap();
     (host, received, finish)
 }
 
@@ -75,7 +78,7 @@ fn candidate(
         base: host.runtime_bundle_base(&host.snapshot()),
         identity: generation.into(),
         tools: RuntimeTools {
-            registrations: Vec::new(),
+            registrations: crate::turn::tool_sets::fixture_controls(),
             binding: RuntimeBinding::new(generation),
             facts: Vec::new(),
         },
@@ -87,7 +90,7 @@ fn candidate(
 
 #[tokio::test]
 async fn installation_keeps_accepted_input_and_atomically_updates_facts_and_binding() {
-    let (host, mut calls, finish) = owner();
+    let (host, mut calls, finish) = owner().await;
     let hold = host.hold_turn_admission().await.expect("保护发布");
     let accepted = host
         .submit_input(
@@ -149,7 +152,7 @@ async fn installation_keeps_accepted_input_and_atomically_updates_facts_and_bind
 
 #[tokio::test]
 async fn hold_keeps_accepted_input_and_stop_waits_for_real_execution_settlement() {
-    let (host, mut calls, finish) = owner();
+    let (host, mut calls, finish) = owner().await;
     host.submit_input(
         queued_input("first"),
         Some(InputDriverOptions {

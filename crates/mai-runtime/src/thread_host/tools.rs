@@ -2,10 +2,7 @@
 
 use std::sync::Arc;
 
-use any_agent::{
-    model::{HostedTool, ResolvedModelRoute},
-    tool::opaque::Registration,
-};
+use any_agent::{model::ResolvedModelRoute, tool::opaque::Registration};
 use mai_references::AgentEnvironmentLease;
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +16,7 @@ use crate::{AgentRuntime, Result};
 
 mod tool_mcp;
 mod tool_workspace;
+pub(crate) use tool_workspace::CommandWorkspaceGeneration;
 
 use tool_workspace::MaiThreadWorkspaceTools;
 
@@ -34,7 +32,6 @@ pub(crate) struct ThreadToolRequest<'a> {
 
 /// 一个 Thread 独占的完整工具集。
 pub(crate) struct ThreadToolAssembly {
-    pub(crate) hosted_tools: Vec<HostedTool>,
     pub(crate) registrations: Vec<Registration>,
     pub(crate) projection: ToolProjection,
 }
@@ -79,7 +76,7 @@ pub(crate) async fn assemble_thread_tools(
     if let Some(git) =
         native_git_tool_runtime(Arc::clone(&runtime), &agent, Arc::clone(&lease)).await?
     {
-        registrations.extend(git.registrations(workspace.access())?);
+        registrations.extend(git.registrations(workspace.access(), &summary)?);
     }
     let skill_catalog = skill_catalog(&runtime, &agent, lease.container_id(), &config).await?;
     if let Some(catalog) = &skill_catalog {
@@ -95,16 +92,13 @@ pub(crate) async fn assemble_thread_tools(
     registrations.extend(control_registrations(&summary)?);
     let search = crate::runtime_tool_settings::search_binding(&config, route)?;
     registrations.extend(search.registrations);
-    let hosted_tools = search.hosted_tools;
     tracing::debug!(
         agent_id = %agent_id,
         generation = %lease.generation(),
-        hosted_tools = hosted_tools.len(),
         registrations = registrations.len(),
         "assembled product thread tools"
     );
     Ok(ThreadToolAssembly {
-        hosted_tools,
         registrations,
         projection: ToolProjection {
             skill_catalog,

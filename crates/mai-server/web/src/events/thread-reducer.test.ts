@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest"
 import type {
   InteractionRequest,
   ThreadActivity,
-  ThreadNotification,
   ThreadNotificationEnvelope,
   ThreadSnapshot,
   ThreadStorageState,
@@ -65,6 +64,15 @@ describe("Thread reducer 权威首帧与 typed 通知", () => {
       type: "interactionChanged",
       interaction: interaction("thread-a", "interaction-1", 0),
     }, { baseRevision: 2, revision: 3 }))).toThrow(/revision regressed/)
+  })
+
+  it("在连续 revision 中应用权威 Thread 状态，保留其余快照", () => {
+    const before = snapshot("thread-a")
+    const after = applyThreadNotification(before, envelope("thread-a", { type: "threadStatusChanged", status: "waitingInteraction" }))
+    expect(after).toEqual({ ...before, revision: 1, thread: { ...before.thread, status: "waitingInteraction" } })
+    expect(() => applyThreadNotification(after, envelope("thread-a", {
+      type: "activityChanged", activity: activity("thread-b"),
+    }, { baseRevision: 1, revision: 2 }))).toThrow(/Activity belongs to Thread/)
   })
 
   it("runtime、activity 与 storage 都是 typed 状态帧", () => {
@@ -200,7 +208,7 @@ function storageState(): ThreadStorageState {
 
 function envelope(
   threadId: string,
-  notification: ThreadNotification,
+  notification: ThreadNotificationEnvelope["notification"],
   overrides: { epoch?: number; baseRevision?: number; revision?: number } = {},
 ): ThreadNotificationEnvelope {
   const revision = overrides.revision ?? 1

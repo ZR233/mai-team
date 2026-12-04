@@ -4,10 +4,8 @@ import { NavLink, useLocation } from "react-router-dom"
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -15,7 +13,6 @@ import {
   SidebarRail,
   useSidebar,
 } from "@/components/ui/sidebar"
-import { StatusDot } from "@/components/status"
 import { useReferenceNavigationGuard } from "@/features/references/use-reference-draft"
 
 const navigation = [
@@ -37,21 +34,19 @@ export function AppSidebar() {
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton size="lg" tooltip="Mai Team">
+            <SidebarMenuButton asChild size="lg"><div>
               <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
                 <Bot className="size-4" />
               </span>
               <span className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-semibold">Mai Team</span>
-                <span className="truncate text-xs text-muted-foreground">Agent workbench</span>
               </span>
-            </SidebarMenuButton>
+            </div></SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
-          <SidebarGroupLabel>Workspace</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
               {navigation.map(({ to, label, icon: Icon }) => (
@@ -77,16 +72,6 @@ export function AppSidebar() {
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton tooltip="Server connected">
-              <StatusDot status="ready" />
-              <span>Connected</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
       <SidebarRail />
     </Sidebar>
   )

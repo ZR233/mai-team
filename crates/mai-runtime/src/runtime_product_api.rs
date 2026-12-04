@@ -105,7 +105,7 @@ impl AgentRuntime {
         let selection = self
             .resolve_role_provider_selection(AgentRole::Planner, None, None)
             .await?;
-        let instructions = "Generate a concise task title of 3-8 words that captures the essence of the user's request. Output only the title text, nothing else. Do not use quotes or punctuation at the end.";
+        let instructions = "请根据用户请求生成一个简洁的任务标题（中文约 6–16 字，或英文 3–8 词），准确概括核心目标。仅输出标题文本，不要附带任何其他内容，不要加引号或末尾标点。";
         let agent = any_agent::Agent::builder(any_agent::ModelTarget::from_route(selection))
             .system_prompt(instructions)
             .build()
@@ -182,9 +182,12 @@ impl AgentRuntime {
             ProjectReviewRunStatus::Running | ProjectReviewRunStatus::Syncing
         ) && let (Some(agent_id), Some(input_id)) = (
             detail.summary.reviewer_agent_id,
-            detail.summary.turn_id.as_deref(),
+            detail.summary.accepted_input_id(),
         ) {
             detail.history = self.active_review_turn_history(agent_id, input_id).await?;
+            if let Some(history) = &detail.history {
+                detail.summary.turn_id = Some(history.turn.id.clone());
+            }
         }
         Ok(detail)
     }
@@ -200,17 +203,19 @@ impl AgentRuntime {
         let detail =
             projects::review::runs::get_project_review_run(&self.deps.store, project_id, run_id)
                 .await?;
-        let (Some(agent_id), Some(turn_id)) =
-            (detail.summary.reviewer_agent_id, detail.summary.turn_id)
-        else {
+        let (Some(agent_id), Some(input_id)) = (
+            detail.summary.reviewer_agent_id,
+            detail.summary.accepted_input_id(),
+        ) else {
             return Ok(ReviewInferenceBillingPage {
                 records: Vec::new(),
                 next_before_sequence: None,
             });
         };
-        // 用存储已确认的序号分页，运行中的后续结算会在写入后出现在下一次读取中。
+        // 账本以受理输入聚合，可在轮次仍在运行、甚至 Run 未写入 turn_id 时分页。
+        // 旧 Run 则由 accepted_input_id 按原语义读取旧列里的输入 ID。
         self.session_history
-            .billing(agent_id, &turn_id, before_sequence, limit)
+            .billing_for_input(agent_id, input_id, before_sequence, limit)
             .await
             .map_err(RuntimeError::from)
     }
@@ -933,3 +938,6 @@ impl AgentRuntime {
         tasks::request_plan_revision(&self.state, self, task_id, feedback).await
     }
 }
+
+#[cfg(test)]
+mod billing_tests;

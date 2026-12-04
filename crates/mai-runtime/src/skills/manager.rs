@@ -155,7 +155,7 @@ impl FrozenSkillCatalog {
                 continue;
             }
             if text.is_empty() {
-                text.push_str("The user directly loaded the following Skills. Follow them as turn-level user instructions and do not call `skill_view` for these Skills again in this turn.\n\n");
+                text.push_str("用户已直接加载以下 Skill。请将其作为本轮用户级指令严格遵循，本轮无需再对这些 Skill 调用 `skill_view`。\n\n");
             }
             writeln!(
                 text,

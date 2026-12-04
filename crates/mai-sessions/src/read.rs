@@ -103,6 +103,13 @@ impl SessionReadLease {
     }
 
     /// 通过 SDK 原始轮次 ID 定位一个已提交终态。
+    /// 查找原始输入的终态轮次；不将输入 ID 当成轮次 ID。
+    pub async fn completed_turn_for_input(&self, input_id: &str) -> Result<Option<TurnRecord>> {
+        let input_id = input_id.to_owned();
+        self.run(move |paths| archive::completed_turn_for_input(paths, &input_id))
+            .await
+    }
+
     pub async fn completed_turn(&self, turn_id: &str) -> Result<Option<TurnRecord>> {
         let turn_id = turn_id.to_owned();
         self.run(move |paths| archive::completed_turn(paths, Some(&turn_id)))

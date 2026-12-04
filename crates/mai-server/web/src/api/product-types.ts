@@ -93,6 +93,7 @@ export interface ReviewRunSummary {
   outcome?: ReviewRunOutcome | null
   review_event?: ReviewDecision | null
   reviewer_agent_id?: string | null
+  input_id?: string | null
   turn_id?: string | null
   usage: TokenUsage
   history_status: ReviewHistoryStatus
@@ -409,6 +410,11 @@ export interface ProductEventEnvelope {
   timestamp: string
   type: string
   [key: string]: unknown
+}
+
+export interface ProductResyncRequired {
+  lastEventId: number | null
+  reason: { lagged: { dropped: number } } | "replayFailed" | "historyGap"
 }
 
 export interface AgentModelPreference {

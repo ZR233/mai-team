@@ -69,7 +69,7 @@ export function WebSearchSection() {
   const roles = Object.entries(query.data?.roles ?? {})
   return (
     <>
-      <SettingsHeader title="Web Search" description="PL resolves each role to a hosted or standalone search path from provider capabilities." status={<StatusBadge status={form.mode === "disabled" ? "disabled" : "configured"} />} />
+      <SettingsHeader title="Web Search" status={<StatusBadge status={form.mode === "disabled" ? "disabled" : "configured"} />} />
       <SettingsBody>
         <div className="grid gap-5 lg:grid-cols-[minmax(18rem,0.8fr)_minmax(28rem,1.2fr)]">
           <section className="rounded-lg border p-5">
@@ -86,8 +86,8 @@ export function WebSearchSection() {
           </section>
 
           <section className="overflow-hidden rounded-lg border">
-            <div className="border-b bg-muted/40 px-4 py-3"><h2 className="text-sm font-semibold">Role resolution</h2><p className="text-xs text-muted-foreground">Resolved by PL from current role routes and effective capabilities.</p></div>
-            {roles.length === 0 ? <EmptyState title="No role resolutions" description="Assign providers to runtime roles to resolve Web Search." /> : <Table><TableHeader><TableRow><TableHead>Role</TableHead><TableHead>Provider and model</TableHead><TableHead>Path</TableHead><TableHead className="text-right">Availability</TableHead></TableRow></TableHeader><TableBody>
+            <div className="border-b bg-muted/40 px-4 py-3"><h2 className="text-sm font-semibold">Role resolution</h2></div>
+            {roles.length === 0 ? <EmptyState title="No role resolutions" /> : <Table><TableHeader><TableRow><TableHead>Role</TableHead><TableHead>Provider and model</TableHead><TableHead>Path</TableHead><TableHead className="text-right">Availability</TableHead></TableRow></TableHeader><TableBody>
               {roles.map(([role, resolution]) => <TableRow key={role}><TableCell><div className="flex items-center gap-2"><Avatar className="size-8 rounded-lg"><AvatarFallback className="rounded-lg"><Globe2 className="size-4" /></AvatarFallback></Avatar><strong className="capitalize">{role}</strong></div></TableCell><TableCell><div className="font-medium">{resolution.provider_id || "No provider"}</div><div className="text-xs text-muted-foreground">{resolution.model || "No model"}</div></TableCell><TableCell className="text-muted-foreground">{resolution.path || "Unavailable"}</TableCell><TableCell className="text-right"><StatusBadge status={resolution.availability} /></TableCell></TableRow>)}
             </TableBody></Table>}
           </section>

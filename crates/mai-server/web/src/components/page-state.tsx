@@ -12,14 +12,13 @@ export function LoadingState({ rows = 4 }: { rows?: number }) {
   )
 }
 
-export function EmptyState({ title, description, action }: { title: string; description: string; action?: React.ReactNode }) {
+export function EmptyState({ title, action }: { title: string; action?: React.ReactNode }) {
   return (
-    <Empty className="min-h-64">
+    <Empty className="min-h-48">
       <EmptyHeader>
         <EmptyMedia variant="icon"><Inbox /></EmptyMedia>
         <EmptyTitle>{title}</EmptyTitle>
-        <EmptyDescription>{description}</EmptyDescription>
-      </EmptyHeader>
+        </EmptyHeader>
       {action && <EmptyContent>{action}</EmptyContent>}
     </Empty>
   )

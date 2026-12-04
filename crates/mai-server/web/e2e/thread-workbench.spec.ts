@@ -67,7 +67,8 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   })
   await page.goto("/chat/env-a")
   await expect(page.getByText("Alpha message")).toBeVisible()
-  await expect(page.getByRole("article", { name: "Skill loaded: project-review" })).toBeVisible()
+  await page.getByRole("button", { name: /3 work items/ }).click()
+  await expect(page.getByRole("button", { name: "Skill loaded project-review" })).toBeVisible()
   await expect(page.getByRole("feed", { name: "Conversation timeline" })).toBeVisible()
   await expect(page.getByRole("article", { name: "Mai Team response" })).toContainText("Alpha message")
   await expect(page.locator("strong").filter({ hasText: "future-model" })).toBeVisible()
@@ -95,6 +96,7 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   await expect(page.getByRole("tooltip")).toHaveCount(0)
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true)
   expect(consoleProblems).toEqual([])
+  await page.screenshot({ path: test.info().outputPath("thread-workbench.png") })
 })
 
 test("运行中 Turn 显示已提交历史和活动状态", async ({ page }) => {

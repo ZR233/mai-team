@@ -90,17 +90,10 @@ export function ReferenceSourcesPage() {
     <>
       <SettingsHeader
         title="Reference Sources"
-        description="Register fixed read-only source snapshots from the Docker host and track verification."
         status={<StatusBadge status={validating > 0 ? "validating" : "ready"} />}
       />
       <SettingsBody>
         <div className="flex flex-col gap-5">
-          <p className="text-xs text-muted-foreground">
-            Registering a directory does not grant it to every agent. Projects choose registered sources explicitly, and
-            the host directory is never deleted from this page.
-            {validating > 0 ? ` ${validating} registration(s) are still validating.` : ""}
-          </p>
-
           <div className="flex justify-end">
             <Button type="button" onClick={() => setRegisterOpen(true)}>
               <Plus data-icon="inline-start" /> Register source
@@ -110,7 +103,6 @@ export function ReferenceSourcesPage() {
           {items.length === 0 ? (
             <EmptyState
               title="No reference sources yet"
-              description="Register a published snapshot directory on the Docker host to make it selectable by projects."
             />
           ) : (
             <div className="overflow-hidden rounded-lg border">

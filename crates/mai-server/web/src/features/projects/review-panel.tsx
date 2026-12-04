@@ -10,8 +10,8 @@ import { PagePagination } from "@/components/page-pagination"
 import { EmptyState, ErrorState, LoadingState } from "@/components/page-state"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 
 import { ReviewJobDetails } from "./review-job-details"
@@ -98,12 +98,12 @@ export function ReviewPanel({ project, page, onPageChange }: ReviewPanelProps) {
   return <div className="min-h-0 flex-1 overflow-auto">
     <div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 md:p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="text-base font-semibold">Pull request reviews</h2><p className="text-sm text-muted-foreground">Latest state per pull request, with every review job retained in history.</p></div>
+        <h2 className="text-base font-semibold">Pull request reviews</h2>
         <Dialog open={runDialogOpen} onOpenChange={setRunDialogOpen}>
           <DialogTrigger asChild><Button><Play data-icon="inline-start" /> Run review</Button></DialogTrigger>
-          <DialogContent>
-            <DialogHeader><DialogTitle>Run pull request review</DialogTitle><DialogDescription>Queue a manual review even when automatic review is disabled.</DialogDescription></DialogHeader>
-            <FieldGroup><Field><FieldLabel htmlFor="review-pr">Pull request number</FieldLabel><Input id="review-pr" inputMode="numeric" value={pr} onChange={(event) => setPr(event.target.value.replace(/\D/g, ""))} placeholder="1631" /><FieldDescription>The server fixes the logical job to the current head SHA.</FieldDescription></Field></FieldGroup>
+          <DialogContent aria-describedby={undefined}>
+            <DialogHeader><DialogTitle>Run pull request review</DialogTitle></DialogHeader>
+            <FieldGroup><Field><FieldLabel htmlFor="review-pr">Pull request number</FieldLabel><Input id="review-pr" inputMode="numeric" value={pr} onChange={(event) => setPr(event.target.value.replace(/\D/g, ""))} placeholder="1631" /></Field></FieldGroup>
             <DialogFooter><Button variant="outline" onClick={() => setRunDialogOpen(false)}>Cancel</Button><Button disabled={!pr || queue.isPending} onClick={() => queue.mutate(Number(pr))}><Play data-icon="inline-start" /> Queue review</Button></DialogFooter>
           </DialogContent>
         </Dialog>
@@ -112,7 +112,7 @@ export function ReviewPanel({ project, page, onPageChange }: ReviewPanelProps) {
       <div className="flex flex-wrap gap-2" aria-label="Review job summary"><Badge variant="secondary">{summary.active} active</Badge><Badge variant="outline">{summary.succeeded} succeeded</Badge><Badge variant="outline">{summary.skipped} skipped</Badge><Badge variant={summary.failed ? "destructive" : "outline"}>{summary.failed} failed</Badge></div>
       {reviews.isLoading && <LoadingState rows={5} />}
       {reviews.error && <ErrorState error={reviews.error} retry={() => void reviews.refetch()} />}
-      {reviews.data?.reviews.length === 0 && <EmptyState title="No review jobs yet" description="Queue a pull request review to see its lifecycle and attempts here." action={<Button onClick={() => setRunDialogOpen(true)}><Play data-icon="inline-start" /> Run review</Button>} />}
+      {reviews.data?.reviews.length === 0 && <EmptyState title="No review jobs yet" action={<Button onClick={() => setRunDialogOpen(true)}><Play data-icon="inline-start" /> Run review</Button>} />}
       {reviews.data && reviews.data.reviews.length > 0 && <>
         <ReviewJobList reviews={reviews.data.reviews} repository={repository} onDetails={setSelectedReview} onRereview={(number) => queue.mutate(number)} pending={queue.isPending} />
         <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{reviews.data.total_items} pull requests</span><PagePagination page={page} totalPages={reviews.data.total_pages} onPageChange={changePage} disabled={reviews.isFetching} label="Pull request review pages" /></div>

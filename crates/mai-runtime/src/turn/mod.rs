@@ -1,7 +1,9 @@
 pub(crate) mod command;
 mod command_capture;
+pub(crate) use command_capture::sweep_archived_raw;
 pub(crate) mod container;
 mod github_output;
+pub(crate) mod lua;
 pub(crate) mod product_tool_schemas;
 pub(crate) mod product_tools;
 mod tool_artifact;

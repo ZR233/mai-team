@@ -2,6 +2,7 @@ import type {
   InteractionRequest,
   ThreadNotificationEnvelope,
   ThreadSnapshot,
+  ThreadStatus,
 } from "@/events/thread-events.generated"
 
 /**
@@ -22,12 +23,15 @@ export function validateThreadSnapshot(threadId: string, snapshot: ThreadSnapsho
   if (snapshot.thread.id !== threadId) {
     throw new ThreadProjectionError(`Thread snapshot mismatch: expected ${threadId}, got ${snapshot.thread.id}`)
   }
+  if (!Object.hasOwn(threadStatuses, snapshot.thread.status)) throw new ThreadProjectionError("Invalid Thread status")
   if (snapshot.activeTurn && snapshot.activeTurn.threadId !== threadId) {
     throw new ThreadProjectionError(`Active Turn belongs to Thread ${snapshot.activeTurn.threadId}, expected ${threadId}`)
   }
   if (snapshot.runtime && snapshot.runtime.threadId !== threadId) {
     throw new ThreadProjectionError(`Runtime snapshot belongs to Thread ${snapshot.runtime.threadId}, expected ${threadId}`)
   }
+  if (snapshot.activity) validateActivityOwner(threadId, snapshot.activity.threadId)
+  if (!Array.isArray(snapshot.interactions)) throw new ThreadProjectionError("Invalid Thread interactions")
   for (const interaction of snapshot.interactions) validateInteractionOwner(threadId, interaction)
   return snapshot
 }
@@ -64,6 +68,9 @@ export function applyThreadNotification(
 
   const next: ThreadSnapshot = { ...current, revision: envelope.revision }
   switch (notification.type) {
+    case "threadStatusChanged":
+      if (!Object.hasOwn(threadStatuses, notification.status)) throw new ThreadProjectionError("Invalid Thread status")
+      return { ...next, thread: { ...next.thread, status: notification.status } }
     case "turnStarted":
     case "turnUpdated":
       validateTurnOwner(threadId, notification.turn.threadId)
@@ -80,10 +87,12 @@ export function applyThreadNotification(
       }
       return { ...next, runtime: notification.runtime }
     case "activityChanged":
+      if (notification.activity) validateActivityOwner(threadId, notification.activity.threadId)
       return { ...next, activity: notification.activity ?? undefined }
     case "storageChanged":
       return { ...next, storage: notification.storage ?? undefined }
   }
+  throw new ThreadProjectionError("Unknown Thread notification")
 }
 
 function upsertInteraction(interactions: InteractionRequest[], incoming: InteractionRequest): InteractionRequest[] {
@@ -107,3 +116,13 @@ function validateInteractionOwner(threadId: string, interaction: InteractionRequ
 function validateTurnOwner(threadId: string, actual: string) {
   if (actual !== threadId) throw new ThreadProjectionError(`Turn belongs to Thread ${actual}, expected ${threadId}`)
 }
+
+function validateActivityOwner(threadId: string, actual: string) {
+  if (actual !== threadId) throw new ThreadProjectionError(`Activity belongs to Thread ${actual}, expected ${threadId}`)
+}
+
+// JSON 来自运行时，生成类型不能替代对状态判别值的校验。
+const threadStatuses = {
+  idle: true, queued: true, running: true, waitingTool: true, waitingInteraction: true,
+  cancelling: true, closing: true, closed: true, faulted: true,
+} satisfies Record<ThreadStatus, true>

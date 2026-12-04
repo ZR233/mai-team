@@ -37,11 +37,11 @@ export function SkillsSection() {
   const active = Object.values(enabled).filter(Boolean).length
 
   return <>
-    <SettingsHeader title="Skills" description="Codex-compatible skills discovered from repository, user, and system roots." status={<Badge variant="secondary">{active} enabled</Badge>} />
+    <SettingsHeader title="Skills" status={<Badge variant="secondary">{active} enabled</Badge>} />
     <SettingsBody>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{query.data?.roots.map((root) => <Badge key={root} variant="secondary">{root}</Badge>)}</div><Button variant="outline" onClick={() => void query.refetch()}><RefreshCw data-icon="inline-start" /> Reload</Button></div>
       <div className="mb-3 flex flex-col gap-2">{query.data?.errors.map((item) => <Alert key={item.path} variant="destructive"><AlertTitle>{item.path}</AlertTitle><AlertDescription>{item.message}</AlertDescription></Alert>)}</div>
-      {!query.data?.skills.length ? <EmptyState title="No skills found" description="Reload after adding a skill to a configured discovery root." /> : <div className="divide-y rounded-lg border">
+      {!query.data?.skills.length ? <EmptyState title="No skills found" /> : <div className="divide-y rounded-lg border">
         {query.data?.skills.map((skill) => <div key={skill.path} className="flex items-start gap-3 px-4 py-3">
           <Avatar className="mt-0.5 size-8 rounded-md"><AvatarFallback className="rounded-md"><FolderSearch className="size-4" /></AvatarFallback></Avatar>
           <Field orientation="horizontal"><FieldContent><FieldTitle>{skill.name} <Badge variant="outline">{skill.scope}</Badge></FieldTitle><FieldDescription>{skill.description}<code className="block truncate text-xs">{skill.path}</code></FieldDescription></FieldContent><Switch checked={enabled[skill.name] ?? false} onCheckedChange={(checked: boolean) => setEnabled({ ...enabled, [skill.name]: checked })} aria-label={`Enable ${skill.name}`} /></Field>

@@ -2,14 +2,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "Call the current Mai project's GitHub REST API through the managed gh sidecar. \
-     Use this for PR review submission, issue comments, labels, and other GitHub reads or writes. \
-     Reviewer requests target the project's base repository `OWNER/REPO`. For Reviewer GET `/search/issues`, `/search/code`, or `/search/commits`, omit `repo:` from `q`; the tool supplies the project repository. For example, `/search/issues?q=is%3Apr+is%3Aopen`. Separate terms with `+` or `%20` and use separate requests for alternative searches. \
-     Read CI annotations at `/repos/OWNER/REPO/check-runs/CHECK_RUN_ID/annotations`. Obtain the check run ID from `/repos/OWNER/REPO/commits/HEAD_SHA/check-runs`. \
-     Before requesting CI logs, obtain the job ID and `conclusion` from the workflow run's job list or `/repos/OWNER/REPO/actions/jobs/JOB_ID`. Before requesting step logs, find the step's `number` and `steps[].conclusion` in that same response. A successful job can contain skipped steps. Request logs only for jobs and steps that ran. \
-     Actions log paths are `/repos/OWNER/REPO/actions/jobs/JOB_ID/logs`, `/repos/OWNER/REPO/actions/jobs/JOB_ID/steps/STEP_NUMBER/logs` (plain text), `/repos/OWNER/REPO/actions/runs/RUN_ID/logs` and `/repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT/logs` (ZIP decoded as named text files). Omit `fields` for log responses. Full logs exceeding the preview are saved as one output artifact per call. Read it with read_tool_artifact using outputArtifacts[].call_id as callId and range=lines. Leave artifactId unset. Download and expanded text each have a 64MiB hard limit. \
-     Submit a final pull request review in a single POST to `/repos/OWNER/REPO/pulls/PR/reviews`. Put `event`, the non-empty review text `body`, and any `comments` array inside the request's `body` object. Example: `{\"method\":\"POST\",\"path\":\"/repos/OWNER/REPO/pulls/PR/reviews\",\"body\":{\"event\":\"COMMENT\",\"body\":\"Review findings\",\"comments\":[]}}`. Submitting the decision and all inline comments together avoids creating a pending review. For inline comments, confirm the path, line and side against the PR diff. Put findings with no confirmed diff line in the review text. If GitHub rejects an inline line with HTTP 422, you can send a corrected review. \
-     Credentials are supplied server-side and are not available to the agent container.";
+pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "通过托管 gh sidecar 调用当前 Mai 项目的 GitHub REST API。\
+     可用于提交 PR Review、发送 Issue 评论、管理标签以及其他 GitHub 读写操作。\
+     审查代理的请求面向项目基线仓库 `OWNER/REPO`。审查代理调用 GET `/search/issues`、`/search/code` 或 `/search/commits` 时，不要在 `q` 中写 `repo:`，工具会自动注入项目仓库（例如 `/search/issues?q=is%3Apr+is%3Aopen`）；词项之间使用 `+` 或 `%20` 分隔，不同检索方案请分多次请求。\
+     读取 CI 注解请访问 `/repos/OWNER/REPO/check-runs/CHECK_RUN_ID/annotations`（check run ID 可从 `/repos/OWNER/REPO/commits/HEAD_SHA/check-runs` 获取）。\
+     获取 CI 日志前，先从 workflow run 的任务列表或 `/repos/OWNER/REPO/actions/jobs/JOB_ID` 获取 job ID 与 `conclusion`；获取步骤日志前，从同一响应中确认步骤的 `number` 与 `steps[].conclusion`。成功的任务也可能包含被跳过的步骤，仅对实际运行过的任务和步骤请求日志。\
+     Actions 日志路径包括 `/repos/OWNER/REPO/actions/jobs/JOB_ID/logs`、`/repos/OWNER/REPO/actions/jobs/JOB_ID/steps/STEP_NUMBER/logs`（纯文本），以及 `/repos/OWNER/REPO/actions/runs/RUN_ID/logs`、`/repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT/logs`（ZIP 解包为具名文本文件）。请求日志响应时不要传 `fields`。超出预览长度的完整日志会按每次调用保存为一个输出产物，可用 `read_tool_artifact` 传入 `outputArtifacts[].call_id` 作为 `callId`、`range=lines` 并留空 `artifactId` 分段读取；下载与展开后的文本各有 64MiB 硬限制。\
+     通过单次 POST `/repos/OWNER/REPO/pulls/PR/reviews` 提交最终 PR Review，在请求的 `body` 对象内嵌套 `event`、非空审查正文 `body` 与可选 `comments` 数组，例如：`{\"method\":\"POST\",\"path\":\"/repos/OWNER/REPO/pulls/PR/reviews\",\"body\":{\"event\":\"COMMENT\",\"body\":\"审查发现\",\"comments\":[]}}`。一次性提交结论与全部行内评论可避免产生 pending review。行内评论须先对照 PR diff 核实 `path`、`line` 与 `side`；无法确认 diff 行号的问题请写入审查正文。若 GitHub 因行内行号返回 HTTP 422，可发送修正后的审查。\
+     凭据由服务端注入，Agent 容器内不可访问。";
 
 pub(crate) fn github_api_request_description(owner: &str, repo: &str) -> String {
     GITHUB_API_REQUEST_DESCRIPTION.replace("OWNER/REPO", &format!("{owner}/{repo}"))

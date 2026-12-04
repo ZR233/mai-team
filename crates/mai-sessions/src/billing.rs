@@ -48,10 +48,11 @@ pub struct BillingQuery {
     pub limit: usize,
 }
 
-/// 一个业务 Agent 的倒序账本窗口。`before` 为排他上界。
+/// 一个业务 Agent 在指定受理输入下的倒序账本窗口。`before` 为排他上界。
 #[derive(Debug, Clone)]
 pub struct BillingBefore {
     pub agent_id: AgentId,
+    /// 原始 `ThreadInput.id`；不是账本记录中的 SDK `TurnRecord.turn_id`。
     pub input_id: String,
     pub before: Option<u64>,
     pub limit: usize,

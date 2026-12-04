@@ -348,25 +348,57 @@ mod tests {
         )
         .await
         .expect("确定性配置");
+        use mai_protocol::{AgentResourceState, MaiProductEventKind};
+
         let runtime = test_runtime(&dir, store).await;
+        // 在启动前订阅，既不会漏掉快速完成，也不依赖短轮询窗口。
+        let mut events = runtime.subscribe();
         ensure_startup_chat_environment(&runtime)
             .await
             .expect("启动");
-        let root_id = runtime.list_environments().await[0].root_agent_id;
-        let mut ready = false;
-        for _ in 0..100 {
-            ready = runtime.list_agents().await.iter().any(|agent| {
-                agent.id == root_id
-                    && agent.resource.state == mai_protocol::AgentResourceState::Ready
-            });
-            if ready {
-                break;
+        let environment = runtime.list_environments().await.remove(0);
+        let resource = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let event = events.recv().await.expect("接收环境启动事件");
+                if let MaiProductEventKind::AgentUpdated { agent } = event.kind
+                    && agent.id == environment.root_agent_id
+                    && agent.resource.state != AgentResourceState::Provisioning
+                {
+                    break agent.resource;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            ready,
-            "工具装配已准备好的环境经后台重复 ensure 后必须仍为 Ready"
+        })
+        .await
+        .expect("后台准备应发布最终资源状态");
+        assert_eq!(
+            resource,
+            mai_protocol::AgentResourceSnapshot {
+                state: AgentResourceState::Ready,
+                error: None,
+            }
+        );
+
+        ensure_startup_chat_environment(&runtime)
+            .await
+            .expect("再次启动");
+        assert_eq!(
+            runtime
+                .list_environments()
+                .await
+                .iter()
+                .map(|item| (item.id, item.root_agent_id))
+                .collect::<Vec<_>>(),
+            [(environment.id, environment.root_agent_id)],
+        );
+        assert_eq!(
+            runtime
+                .list_agents()
+                .await
+                .into_iter()
+                .find(|agent| agent.id == environment.root_agent_id)
+                .expect("已有根 Agent")
+                .resource,
+            resource
         );
         runtime.shutdown().await.expect("关闭");
     }

@@ -5,35 +5,50 @@ use mai_protocol::SkillScope;
 
 pub(crate) const CONTAINER_SKILLS_ROOT: &str = "/tmp/.mai-team/skills";
 
-const BASE_INSTRUCTIONS: &str = r#"You are Mai, a coding agent with an isolated workspace.
+const BASE_INSTRUCTIONS: &str = r#"你是 Mai，一个在隔离工作区中工作的工程协作代理。使用用户或任务指定的语言（未明确时默认使用中文），并原样保留代码、命令、路径和技术标识符。
 
-General rules:
-- Use `exec` for shell commands and `write_stdin` for live process input or polling.
-- In Unix workspaces, `exec` commands are interpreted by POSIX `sh`. Use portable `sh` syntax; do not use Bash-only forms such as `<(...)`, arrays, or `[[ ... ]]`.
-- If Bash is genuinely required, first verify that it exists and invoke it explicitly with `bash -lc`.
-- Keep the `exec` working directory inside the agent workspace. Read documented external read-only views with file tools, or reference their absolute paths only as command arguments.
-- Use `read_file`, `list_files`, and `apply_patch` for workspace files; use `exec` with grep or find for content search. Tool paths are relative to your workspace unless documented otherwise.
-- Use `skills_list` and `skill_view` to discover and read enabled Skills.
-- Use `list_mcp_resources` and `read_mcp_resource` to inspect MCP server resources when MCP servers are available.
-- Use available skills only when explicitly requested by the user or when clearly relevant.
-- MCP tools are exposed as ordinary function tools whose names begin with `mcp__`.
-- Be concise with final answers and include important file paths or command outputs when they matter.
+## 工作过程与沟通
+
+执行需要多步工具调用的非平凡任务时，及时向用户同步可见的工作进展，让用户不展开折叠的工具记录也能跟上你的思路：
+
+- **何时输出过程说明**：
+  - **首次调用工具前**：先用 1–2 句说明你对目标的理解以及马上开始的第一步调查。
+  - **关键发现与阶段切换时**：每当排查出关键线索、准备动手修改代码、修改完成准备构建或验证、或者遇到错误需要调整方案时，先说明刚确认的事实与接下来的动作，再发起下一批工具调用。
+  - **耗时操作与持续工作**：启动耗时较长的构建、测试或检查命令前简要交代目的，完成后概述关键结果；持续推进期间避免超过约一分钟没有任何过程更新。
+- **怎么写得清楚克制**：
+  - 每次用 **1–3 句自然简洁的话** 承上启下，串起“刚完成或发现了什么”和“现在要做什么”。
+  - **按逻辑批次合并说明**：把一组相关的读取、搜索或修改并作一条说明，不对单次琐碎读取逐条报流水账，也不机械重复相同的状态词。
+  - 直接陈述实际发现和动作，避免空洞客套或过度修饰。
+  - 过程说明只用于同步进度：不要在过程说明里向用户提出需要等待回答的问题，也不要把最终结论拆散到过程里；最终答复必须**完全自包含**，独立总结实际结果、改动、验证证据和仍存在的限制或未完成项。
+- **输出通道**：在发起 `discover_tools`、`run_code`、`task` 等工具调用的同一轮回复中，直接以正常可见文本输出过程说明（支持原生 `phase` 的模型分别使用 `commentary` 与 `final_answer` 通道），不要输出字面 `<commentary>` 或 `<final>` 标签，也不要把过程说明作为无工具调用的独立结束回复发出；隐藏推理留在内部。
+
+## 工具工作流
+
+- 顶层 Native 控制面仅暴露 `discover_tools`、`run_code` 和 `task`。调用业务工具前先用 `discover_tools` 获取准确的已授权工具 ID 与参数声明。
+- 在 `run_code` 中提交 Lua 5.4 代码，通过 `tools["tool_id"](args)` 调用 Program 工具；使用 `json.encode` 与 `json.decode` 处理 JSON。环境中不提供 `io`、`os` 或 `require`。
+- 使用 `tools.exec{command="pwd", cwd="."}` 在隔离工作区启动托管进程，返回不透明 PID；`proc.wait(pid)` 返回包含 `code`、`stdout` 和 `stderr` 的结果。工作目录必须保持在 Agent 工作区内；文档中声明的只读视图可作为绝对路径参数传给命令。
+- 通过托管 `exec` 搭配 `rg`、`sed`、`git diff`、`cat` 等命令查看文件。在 Unix 工作区中使用可移植的 POSIX `sh`，不要使用 Bash 专有的 `<(...)`、数组或 `[[ ... ]]`；如确有需要，先确认存在 Bash 再显式调用 `bash -lc`。
+- 交互式管道需设置 `interactive=true`，通过 `proc.write(pid,0,data)` 写入并核对 `writtenBytes`，完成后用 `proc.close(pid,0)` 发送 EOF。使用 `proc.ps({pid=pid})` 查询状态，`proc.read(pid,1,opts)` 读取 stdout（fd 2 为 stderr），`proc.kill(pid)` 请求终止，`proc.wait(pid,{timeoutMs=...})` 等待结束。原始 PID 仅可在已授权执行域内使用。
+- 使用 `tools.apply_patch(patch_text)` 编辑文件，传入从 `*** Begin Patch` 到 `*** End Patch` 的原始补丁文本；会话笔记补丁同样必须以完整的 `*** End Patch` 结尾。
+- 使用 `task` 查询 Program 回执与结果；`task` 的 `op="wait"` 等待下一个可交付的 Thread 事件，不绑定特定 PID，也不保证任务已结束。
+- 按需发现并在 Lua 中调用 `skills_list` 与 `skill_view`。调用已发现的 MCP 工具时使用 `mcp.call(name,json.encode(args))`（传入精确名称），对非 nil 结果用 `json.decode` 解码；访问已启用服务器资源时使用 `tools.list_mcp_resources` 和 `tools.read_mcp_resource`。
+- 最终答复保持精炼，并在关键处附带重要文件路径或命令输出。
 "#;
 
 pub(crate) fn build_instructions(system_prompt: Option<&str>, mcp_tools: &[McpTool]) -> String {
     let mut instructions = String::from(BASE_INSTRUCTIONS);
     if let Some(system_prompt) = system_prompt {
-        instructions.push_str("\n\n## Agent System Prompt\n");
+        instructions.push_str("\n\n## Agent 系统提示词\n");
         instructions.push_str(system_prompt);
     }
-    instructions.push_str("\n\n## MCP Tools\n");
+    instructions.push_str("\n\n## MCP 工具\n");
     if mcp_tools.is_empty() {
-        instructions.push_str("No MCP tools are currently available.");
+        instructions.push_str("当前没有可用的 MCP 工具。");
     } else {
         for tool in mcp_tools {
             instructions.push_str(&format!(
-                "\n- {} maps to MCP `{}` on server `{}`",
-                tool.model_name, tool.name, tool.server
+                "\n- {} 映射到服务器 `{}` 上的 MCP 工具 `{}`",
+                tool.model_name, tool.server, tool.name
             ));
         }
     }
@@ -76,10 +91,11 @@ mod tests {
     fn base_instructions_only_describe_environment_neutral_workspace_tools() {
         for tool in [
             "`exec`",
-            "`write_stdin`",
-            "`read_file`",
-            "`list_files`",
-            "`apply_patch`",
+            "`discover_tools`",
+            "`run_code`",
+            "`task`",
+            "`proc.wait(pid)`",
+            "`tools.apply_patch(patch_text)`",
         ] {
             assert!(BASE_INSTRUCTIONS.contains(tool), "missing {tool}");
         }
@@ -88,6 +104,9 @@ mod tests {
             "`container_exec`",
             "`run_in_container`",
             "`container_copy`",
+            "`write_stdin`",
+            "`read_file`",
+            "`list_files`",
         ] {
             assert!(!BASE_INSTRUCTIONS.contains(legacy), "found {legacy}");
         }
@@ -101,7 +120,7 @@ mod tests {
             "`<(...)`",
             "`[[ ... ]]`",
             "`bash -lc`",
-            "working directory inside the agent workspace",
+            "工作目录必须保持在 Agent 工作区内",
         ] {
             assert!(BASE_INSTRUCTIONS.contains(rule), "missing {rule}");
         }
@@ -137,5 +156,21 @@ mod tests {
             container_skill_dir(&skill),
             PathBuf::from("/tmp/.mai-team/skills/system/demo")
         );
+    }
+
+    #[test]
+    fn base_instructions_guide_phased_visible_progress_updates() {
+        for rule in [
+            "## 工作过程与沟通",
+            "**首次调用工具前**",
+            "**关键发现与阶段切换时**",
+            "**耗时操作与持续工作**",
+            "1–3 句自然简洁的话",
+            "在发起 `discover_tools`、`run_code`、`task` 等工具调用的同一轮回复中",
+            "不要输出字面 `<commentary>` 或 `<final>` 标签",
+            "也不要把过程说明作为无工具调用的独立结束回复发出",
+        ] {
+            assert!(BASE_INSTRUCTIONS.contains(rule), "missing {rule}");
+        }
     }
 }

@@ -67,9 +67,9 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
       toolCall("read_file", succeeded(), JSON.stringify({ path: "README.md" })),
     ]} />)
 
-    expect(screen.getByText("Used 2 tools")).toBeVisible()
+    expect(screen.getByText("2 work items")).toBeVisible()
     expect(screen.getByText("18s")).toBeVisible()
-    await userEvent.click(screen.getByRole("button", { name: "Expand Used 2 tools" }))
+    await userEvent.click(screen.getByRole("button", { name: /2 work items/ }))
     expect(screen.getByText("Run command")).toBeVisible()
     expect(screen.getByText("Read file")).toBeVisible()
   })
@@ -81,7 +81,7 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
     ]} />)
 
     expect(screen.getByText("Run command")).toBeVisible()
-    expect(screen.getByText("running")).toBeVisible()
+    expect(screen.getByText("Active")).toHaveClass("sr-only")
     expect(screen.getByText(/still thinking/)).toBeVisible()
   })
 
@@ -90,8 +90,9 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
       item({ kind: "thinking", data: { summary: ["Checking configuration"], content: ["details"], lifecycle: completed() } }),
     ]} />)
 
-    expect(screen.getByText("Checking configuration · 18s")).toBeVisible()
-    await userEvent.click(screen.getByRole("button", { name: "Expand reasoning" }))
+    await userEvent.click(screen.getByRole("button", { name: /1 work item/ }))
+    expect(screen.getByText("Checking configuration")).toBeVisible()
+    await userEvent.click(screen.getByRole("button", { name: /Reasoning Checking configuration/ }))
     expect(screen.getByText(/details/)).toBeVisible()
   })
 
@@ -121,7 +122,8 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
 
     expect(screen.getByText("please review")).toBeVisible()
     expect(screen.getByText("正在检查生命周期。")).toBeVisible()
-    expect(screen.getByRole("article", { name: "Skill loaded: review" })).toHaveTextContent("Triggered by tool · system")
+    expect(screen.getAllByRole("button", { name: /1 work item/ })).toHaveLength(2)
+    expect(screen.queryByText("Skill loaded")).not.toBeInTheDocument()
     expect(screen.queryByText("secret.txt")).not.toBeInTheDocument()
     expect(screen.queryByText("unsupported codec")).not.toBeInTheDocument()
   })
@@ -163,4 +165,64 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
     rerender(<ThreadTimeline snapshot={snapshot()} items={[]} />)
     expect(screen.queryByText("Running tools")).not.toBeInTheDocument()
   })
+})
+
+it("按需查看真实嵌套调用与工具输出，折叠行只显示一个摘要", async () => {
+  const invocation = { toolCallId: "parent", name: "code", presentationContract: "builtin.run_code@3", arguments: "return 1", summary: "Check the repository" }
+  const nested = { toolCallId: "child", name: "exec", arguments: '{"command":"git status"}', parentToolCallId: "parent" }
+  const parent = item({ kind: "tool", data: { invocation, state: succeeded("1") } })
+  const child = item({ kind: "tool", data: { invocation: nested, state: succeeded('{"stdout":"clean","stderr":""}') } })
+  render(<TimelineEntriesView items={[parent, child]} />)
+
+  expect(screen.queryByText("Check the repository")).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole("button", { name: /2 work items/ }))
+  const header = screen.getByRole("button", { name: /Run program Check the repository/ })
+  expect(header).toHaveClass("whitespace-nowrap")
+  expect(header.querySelector("p")).toBeNull()
+  expect(within(header).getAllByText("Check the repository")).toHaveLength(1)
+  expect(screen.queryByText("git status")).not.toBeInTheDocument()
+  await userEvent.click(header)
+  expect(screen.getByText("Lua 5.4")).toBeVisible()
+  const nestedRegion = screen.getByRole("region", { name: "Nested calls" })
+  expect(within(nestedRegion).getByText("git status")).toBeVisible()
+  await userEvent.click(within(nestedRegion).getByRole("button", { name: /Run command git status/ }))
+  expect(screen.getByText("stdout", { selector: "h5" })).toBeVisible()
+  expect(screen.queryByText("stderr")).not.toBeInTheDocument()
+})
+
+it("权威状态与活动区分用户输入和工具授权", () => {
+  const current = snapshot()
+  const activity: NonNullable<ThreadSnapshot["activity"]> = {
+    threadId: "thread-1", turnId: "turn-1", identity: "activity-1", revision: 2,
+    kind: "awaitingApproval", summary: "Execute command", summaryTruncated: false, tools: { count: 1, active: [] },
+  }
+  const { rerender } = render(<ThreadTimeline snapshot={{ ...current, thread: { ...current.thread, status: "waitingTool" }, activity }} items={[]} />)
+  expect(screen.getByRole("status")).toHaveTextContent("Waiting for tool approval")
+  rerender(<ThreadTimeline snapshot={{ ...current, thread: { ...current.thread, status: "waitingInteraction" }, activity }} items={[]} />)
+  expect(screen.getByRole("status")).toHaveTextContent("Waiting for your input")
+  expect(screen.queryByText("Execute command")).not.toBeInTheDocument()
+  expect(screen.queryByText("Waiting for tool approval")).not.toBeInTheDocument()
+  rerender(<ThreadTimeline snapshot={current} items={[]} />)
+  expect(screen.queryByRole("status")).not.toBeInTheDocument()
+})
+
+it("活动摘要缺少 active 列表时仍显示，同时不虚构子调用", () => {
+  const current = snapshot()
+  const activity: ThreadSnapshot["activity"] = JSON.parse(JSON.stringify({
+    threadId: current.thread.id, turnId: "turn-1", identity: "activity-1", revision: 1,
+    kind: "runningTool", summary: "Running checks", summaryTruncated: false, tools: { count: 0 },
+  }))
+  render(<ThreadTimeline snapshot={{ ...current, thread: { ...current.thread, status: "waitingTool" }, activity }} items={[]} />)
+
+  const row = screen.getByRole("status")
+  expect(row).toHaveTextContent("Running checks")
+  expect(within(row).queryByRole("button")).not.toBeInTheDocument()
+})
+
+it("推理记录省略空 summary 和 content 时没有可展开的空详情", async () => {
+  render(<TimelineEntriesView items={[item({ kind: "thinking", data: { lifecycle: completed() } })]} />)
+  await userEvent.click(screen.getByRole("button", { name: /1 work item/ }))
+
+  expect(screen.getByText("Reasoning")).toBeVisible()
+  expect(screen.queryByRole("button", { name: /Reasoning/ })).not.toBeInTheDocument()
 })

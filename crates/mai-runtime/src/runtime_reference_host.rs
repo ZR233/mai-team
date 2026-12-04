@@ -111,7 +111,6 @@ impl ReferenceEnvironmentHost for AgentRuntime {
             let route = thread_host::resolve_agent_route(&config.models, &summary)
                 .map_err(reference_host_error)?;
             let ThreadToolAssembly {
-                hosted_tools,
                 registrations,
                 projection,
             } = thread_host::assemble_thread_tools(ThreadToolRequest {
@@ -125,7 +124,7 @@ impl ReferenceEnvironmentHost for AgentRuntime {
             .map_err(reference_host_error)?;
             let compaction = crate::runtime_sdk::compaction(&route);
             let model = ModelTarget::from_route(route)
-                .runtime_model(hosted_tools, compaction)
+                .runtime_model(compaction)
                 .map_err(RuntimeError::from)
                 .map_err(reference_host_error)?;
             Ok(Some(PreparedReferenceRuntime {

@@ -74,6 +74,45 @@ impl ArtifactReceipt {
     }
 }
 
+/// 从原 exec 终态读取真正归档的流。ID 在调用内区分两个流，不是 PID 或 CAS 路径。
+pub(crate) fn command_artifacts(
+    delivery: &ToolDelivery,
+    agent_id: AgentId,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> impl Iterator<
+    Item = (
+        ToolOutputArtifactInfo,
+        any_agent::context::ResourceReference,
+    ),
+> + '_ {
+    [("stdout", "stdoutResource"), ("stderr", "stderrResource")]
+        .into_iter()
+        .filter_map(move |(stream, key)| {
+            if delivery.tool_id != "exec" {
+                return None;
+            }
+            let resource = delivery.output.details()?.get("command")?.get(key)?;
+            let reference: any_agent::context::ResourceReference =
+                serde_json::from_value(resource.clone()).ok()?;
+            reference.validate().ok()?;
+            if reference.byte_len() == 0 {
+                return None;
+            }
+            Some((
+                ToolOutputArtifactInfo {
+                    id: stream.to_owned(),
+                    agent_id,
+                    call_id: delivery.call_id.clone(),
+                    name: format!("{stream}.log"),
+                    stream: stream.to_owned(),
+                    size_bytes: reference.byte_len(),
+                    created_at,
+                },
+                reference,
+            ))
+        })
+}
+
 pub(crate) fn artifact_receipt(delivery: &ToolDelivery) -> Result<Option<ArtifactReceipt>> {
     let via_stdin = match delivery.tool_id.as_str() {
         "github_api_request" | "exec_command" => false,

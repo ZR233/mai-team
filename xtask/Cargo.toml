@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 ctrlc.workspace = true
+
+mai-protocol = { path = "../crates/mai-protocol", features = ["typescript"] }
+ts-rs.workspace = true

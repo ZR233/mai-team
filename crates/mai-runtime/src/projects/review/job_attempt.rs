@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mai_protocol::{
     AgentId, ProjectReviewJobStatus, ProjectReviewJobSummary, ProjectReviewOutcome,
-    ProjectReviewRunStatus, ProjectReviewRunSummary, TurnId, now,
+    ProjectReviewRunStatus, ProjectReviewRunSummary, now,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -19,7 +19,7 @@ use super::runs::FinishReviewRun;
 use super::target::ProjectReviewRequest;
 use crate::{Result, RuntimeError};
 
-const REVIEW_CONTINUATION_PROMPT: &str = "Continue the same pull request review after a retryable interruption. Keep using the existing session note as the append-only findings ledger. Re-check the fixed PR head before submission and do not repeat completed investigation unnecessarily. Treat a GitHub review as already submitted by this logical Job only when it targets the fixed head and contains the exact `mai-review-job:<current job UUID>` marker identified by your system prompt, or when this same Job's final submission call returned an ambiguous network result that you are actively reconciling. Existing reviews without that exact marker, including reviews from another Job or another head, are context only and do not fulfill this Job. Never return `review_submitted` unless this Job submitted the review or you confirmed its exact marker and head. Complete the review and return only the required final JSON object.";
+const REVIEW_CONTINUATION_PROMPT: &str = "在可重试中断后继续同一个 Pull Request 审查。继续将既有会话笔记作为仅追加的发现台账使用。提交前重新核验固定 PR head，不必重复已完成的调查。仅当某条 GitHub 审查同时指向固定 head 且包含系统提示词指定的精确 `mai-review-job:<current job UUID>` 标记，或者本逻辑 Job 的终审提交调用返回了不确定的网络结果且你正在核对时，才可视为本逻辑 Job 已提交审查。缺少该精确标记的既有审查（包括来自其他 Job 或其他 head 的审查）仅作上下文参考，不能履行本 Job。除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`。请完成审查并仅返回要求的最终 JSON 对象。";
 const REVIEW_PREPARING_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const REVIEW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
@@ -123,7 +123,6 @@ pub(crate) async fn run_project_review_job_attempt(
             &job,
             run_id,
             None,
-            None,
             AttemptCompletion {
                 status: ProjectReviewRunStatus::Interrupted,
                 outcome: None,
@@ -167,7 +166,6 @@ pub(crate) async fn run_project_review_job_attempt(
                 &job,
                 run_id,
                 job.reviewer_agent_id,
-                None,
                 AttemptCompletion {
                     status: ProjectReviewRunStatus::Interrupted,
                     outcome: None,
@@ -197,7 +195,6 @@ pub(crate) async fn run_project_review_job_attempt(
                 &job,
                 run_id,
                 job.reviewer_agent_id,
-                None,
                 AttemptCompletion {
                     status: ProjectReviewRunStatus::RetryableFailed,
                     outcome: Some(result.outcome.clone()),
@@ -225,7 +222,6 @@ pub(crate) async fn run_project_review_job_attempt(
                 &job,
                 run_id,
                 job.reviewer_agent_id,
-                None,
                 AttemptCompletion {
                     status,
                     outcome: Some(ProjectReviewOutcome::Failed),
@@ -256,6 +252,7 @@ pub(crate) async fn run_project_review_job_attempt(
         attempt_index: job.attempt_count,
         project_id: job.project_id,
         reviewer_agent_id: Some(reviewer_id),
+        input_id: None,
         turn_id: None,
         started_at,
         finished_at: None,
@@ -283,12 +280,6 @@ pub(crate) async fn run_project_review_job_attempt(
         &cancellation_token,
     )
     .await;
-    let turn_id = ops
-        .load_project_review_run(job.project_id, run_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|run| run.summary.turn_id);
     match &result {
         Ok(cycle) => {
             let status = if cycle.outcome == ProjectReviewOutcome::Failed {
@@ -309,7 +300,6 @@ pub(crate) async fn run_project_review_job_attempt(
                 &job,
                 run_id,
                 Some(reviewer_id),
-                turn_id,
                 AttemptCompletion {
                     status,
                     outcome: Some(cycle.outcome.clone()),
@@ -336,7 +326,6 @@ pub(crate) async fn run_project_review_job_attempt(
                 &job,
                 run_id,
                 Some(reviewer_id),
-                turn_id,
                 AttemptCompletion {
                     status,
                     outcome: Some(ProjectReviewOutcome::Failed),
@@ -373,15 +362,19 @@ async fn execute_turn(
         .await?
     };
     let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-    ops.update_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id)
+    ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, turn_id.clone())
         .await?;
-    let wait_outcome = ops.wait_agent_turn(reviewer_id, cancellation_token).await?;
+    let wait_outcome = ops
+        .wait_agent_turn(reviewer_id, &turn_id, cancellation_token)
+        .await?;
     if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
         return Err(RuntimeError::TurnCancelled);
     }
     let result = match super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
         Some(result) => result,
-        None => parse_reviewer_final_response(ops, reviewer_id, cancellation_token).await?,
+        None => {
+            parse_reviewer_final_response(ops, reviewer_id, &turn_id, cancellation_token).await?
+        }
     };
     validate_attempt_result(ops, reviewer_id, &prepared, result).await
 }
@@ -434,10 +427,9 @@ async fn finish_attempt(
     job: &ProjectReviewJobSummary,
     run_id: Uuid,
     reviewer_agent_id: Option<AgentId>,
-    turn_id: Option<TurnId>,
     completion: AttemptCompletion,
 ) -> Result<()> {
-    finish_attempt_inner(ops, job, run_id, reviewer_agent_id, turn_id, completion)
+    finish_attempt_inner(ops, job, run_id, reviewer_agent_id, completion)
         .await
         .map_err(|source| RuntimeError::ProjectReviewRunFinalization {
             run_id,
@@ -450,7 +442,6 @@ async fn finish_attempt_inner(
     job: &ProjectReviewJobSummary,
     run_id: Uuid,
     reviewer_agent_id: Option<AgentId>,
-    turn_id: Option<TurnId>,
     completion: AttemptCompletion,
 ) -> Result<()> {
     let receipt = match ops.load_project_review_job(job.project_id, job.id).await {
@@ -468,7 +459,6 @@ async fn finish_attempt_inner(
         run_id,
         project_id: job.project_id,
         reviewer_agent_id,
-        turn_id,
         status: completion.status,
         outcome: completion.outcome,
         review_event: completion.review_event,
@@ -491,12 +481,12 @@ mod tests {
     #[test]
     fn continuation_requires_the_current_job_marker_before_claiming_submission() {
         assert!(
-            REVIEW_CONTINUATION_PROMPT.contains("exact `mai-review-job:<current job UUID>` marker")
+            REVIEW_CONTINUATION_PROMPT.contains("精确 `mai-review-job:<current job UUID>` 标记")
         );
-        assert!(REVIEW_CONTINUATION_PROMPT.contains("Existing reviews without that exact marker"));
+        assert!(REVIEW_CONTINUATION_PROMPT.contains("缺少该精确标记的既有审查"));
         assert!(
             REVIEW_CONTINUATION_PROMPT
-                .contains("Never return `review_submitted` unless this Job submitted")
+                .contains("除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`")
         );
     }
 

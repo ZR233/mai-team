@@ -5,18 +5,11 @@ import type { ReviewJobSummary, ReviewRunSummary, TokenUsage } from "@/api/produ
 import { cacheHitRate, latestReviewAttempt, projectReviewUsage, reviewJobIsActive, reviewSkipReasonLabel } from "./review-job-model"
 
 describe("review job presentation model", () => {
-  it("keeps retry waiting jobs active", () => {
-    const jobs = [
-      job("retry_waiting"),
-      job("succeeded"),
-      job("failed"),
-      job("cancelled"),
-      job("superseded"),
-      job("skipped"),
-    ]
-
-    expect(reviewJobIsActive(jobs[0])).toBe(true)
-    expect(reviewJobIsActive(jobs[1])).toBe(false)
+  it("把 Review Job 的六个进行态和五个终态分开", () => {
+    const active: ReviewJobSummary["status"][] = ["queued", "preparing", "running", "retry_waiting", "submission_pending", "reconciling"]
+    const terminal: ReviewJobSummary["status"][] = ["succeeded", "failed", "cancelled", "superseded", "skipped"]
+    expect(active.map((status) => reviewJobIsActive(job(status)))).toEqual(active.map(() => true))
+    expect(terminal.map((status) => reviewJobIsActive(job(status)))).toEqual(terminal.map(() => false))
   })
 
   it("explains why a job was skipped before creating an attempt", () => {

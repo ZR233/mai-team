@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Thread 中一次由明确输入启动的执行。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
     /// 本轮次对应的已受理输入。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
     pub id: String,
@@ -36,6 +38,7 @@ impl Turn {
 }
 
 /// Turn 执行期间的可展示活动阶段。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnPhase {
@@ -48,6 +51,7 @@ pub enum TurnPhase {
 }
 
 /// Turn 正常完成的业务边界。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnCompletion {
@@ -56,6 +60,7 @@ pub enum TurnCompletion {
 }
 
 /// Turn 被取消的强类型原因。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum TurnCancellationCause {
@@ -72,6 +77,7 @@ pub enum TurnCancellationCause {
 }
 
 /// 预算终态后的上下文压缩结果。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum TurnRolloverOutcome {
@@ -81,6 +87,7 @@ pub enum TurnRolloverOutcome {
 }
 
 /// 轮次的生命周期状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum TurnState {
@@ -106,6 +113,7 @@ impl TurnState {
 }
 
 /// 排队等待执行的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedTurnState {
@@ -113,6 +121,7 @@ pub struct QueuedTurnState {
 }
 
 /// 正在执行的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningTurnState {
@@ -127,6 +136,7 @@ impl RunningTurnState {
 }
 
 /// 正常结束的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedTurnState {
@@ -146,6 +156,7 @@ impl CompletedTurnState {
 }
 
 /// 被显式取消的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelledTurnState {
@@ -172,6 +183,7 @@ impl CancelledTurnState {
 }
 
 /// 失败结束的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedTurnState {
@@ -195,6 +207,7 @@ impl FailedTurnState {
 }
 
 /// 达到预算上限后结束的 Turn。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetLimitedTurnState {
@@ -221,6 +234,7 @@ impl BudgetLimitedTurnState {
 }
 
 /// 达到上限的预算类别。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum BudgetLimitKind {
@@ -234,6 +248,7 @@ pub enum BudgetLimitKind {
 }
 
 /// 轮次已消耗的预算。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetUsage {
@@ -244,6 +259,7 @@ pub struct BudgetUsage {
 }
 
 /// 一次 budget 终止的类型化用量快照。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetLimitSnapshot {
@@ -252,6 +268,7 @@ pub struct BudgetLimitSnapshot {
 }
 
 /// Provider 失败的稳定语义类别；控制流不得从 message 或 provider code 反向推断。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderFailureKind {
@@ -265,6 +282,7 @@ pub enum ProviderFailureKind {
 }
 
 /// Turn 失败所属的稳定领域类别。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnFailureCategory {
@@ -277,10 +295,12 @@ pub enum TurnFailureCategory {
 }
 
 /// 宿主调度器应如何处理一次 turn 失败。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RetryDisposition {
     Retryable {
+        #[cfg_attr(feature = "typescript", ts(optional))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_after_ms: Option<u64>,
     },
@@ -303,14 +323,18 @@ impl RetryDisposition {
 }
 
 /// 跨 runtime 与宿主边界保存的结构化 turn 失败。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnFailure {
     pub category: TurnFailureCategory,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_kind: Option<ProviderFailureKind>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     pub message: String,

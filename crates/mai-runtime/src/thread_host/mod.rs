@@ -6,6 +6,7 @@ mod fatal;
 mod instructions;
 mod route;
 mod tools;
+pub(crate) use tools::CommandWorkspaceGeneration;
 
 pub(crate) use fatal::wait_for_fatal;
 pub(crate) use instructions::with_initial_instructions;

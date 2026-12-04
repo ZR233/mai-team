@@ -7,7 +7,9 @@ use std::{
 
 use any_agent::{
     AgentHost, AgentState, ThreadError,
-    thread::{ThreadLifecycle, current::CurrentSaveGate, history_sink::HistorySinkHandle},
+    thread::{
+        ThreadLifecycle, current::ProcessObservationPersistence, history_sink::HistorySinkHandle,
+    },
 };
 use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -146,7 +148,7 @@ struct Binding {
     host: Arc<AgentHost>,
     current: Arc<CurrentWriter>,
     history: Arc<HistoryWriter>,
-    gate_installed: bool,
+    observation_installed: bool,
     history_installed: bool,
     current_follow: Option<(CancellationToken, JoinHandle<()>)>,
     history_follow: Option<JoinHandle<()>>,
@@ -198,10 +200,11 @@ impl Writer {
                         paths: self.paths.clone(),
                         receipt: Mutex::default(),
                         stopped: CancellationToken::new(),
+                        stop_retries: CancellationToken::new(),
                     }),
                     history_follow: Some(history.follow()),
                     history,
-                    gate_installed: false,
+                    observation_installed: false,
                     history_installed: false,
                     current_follow: None,
                     closing: false,
@@ -210,31 +213,25 @@ impl Writer {
                 binding.as_mut().expect("已注册写端")
             }
         };
-        if !binding.gate_installed {
+        if !binding.observation_installed {
             // 弱引用避免 SDK owner 经回调保活自身。宿主关闭任务负责写端生命周期。
             let current = Arc::downgrade(&binding.current);
             let source_ref = Arc::downgrade(&binding.host);
-            host.attach_current_save_gate(CurrentSaveGate::new(move |epoch, revision| {
-                let current = current.upgrade();
-                let source = source_ref.upgrade();
-                Box::pin(async move {
-                    let current = current.ok_or_else(|| cold_error(SessionStoreError::Inactive))?;
-                    let host = source.ok_or_else(|| cold_error(SessionStoreError::Inactive))?;
-                    current
-                        .save(
-                            host.as_ref().clone(),
-                            Some(CurrentReceipt {
-                                runtime_epoch: epoch,
-                                revision,
-                            }),
-                        )
-                        .await
-                        .map_err(cold_error)?;
-                    Ok(())
-                })
-            }))
+            host.attach_process_observation_persistence(ProcessObservationPersistence::new(
+                move |save| {
+                    let current = current.upgrade();
+                    let source = source_ref.upgrade();
+                    async move {
+                        let current = current
+                            .ok_or_else(|| Arc::new(cold_error(SessionStoreError::Inactive)))?;
+                        let host = source
+                            .ok_or_else(|| Arc::new(cold_error(SessionStoreError::Inactive)))?;
+                        current.save_observation(host.as_ref().clone(), save).await
+                    }
+                },
+            ))
             .await?;
-            binding.gate_installed = true;
+            binding.observation_installed = true;
         }
         if binding.current_follow.is_none() {
             binding.current.save(host.clone(), None).await?;
@@ -255,6 +252,7 @@ impl Writer {
         let mut binding = self.binding.lock().await;
         if let Some(state) = binding.as_mut() {
             state.closing = true;
+            state.current.stop_retries.cancel();
             if !state.owner_closed {
                 match state.host.close().await {
                     Ok(()) => {}

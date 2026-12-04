@@ -1,6 +1,8 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { CircleStop, Send, Sparkles } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { useStore } from "zustand"
+import { useShallow } from "zustand/react/shallow"
 
 import type { AgentDetail } from "@/api/product-types"
 import { activeThreadTurnQuery, threadTurnsQuery } from "@/api/queries"
@@ -12,7 +14,8 @@ import { Progress } from "@/components/ui/progress"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { WorkspaceHeader, type WorkspaceCrumb } from "@/components/workspace-header"
 import type { ThreadItem, ThreadTurnHistory, ThreadTurnPage } from "@/events/thread-events.generated"
-import { useThreadEvents } from "@/events/use-thread-events"
+import type { ThreadStore } from "@/events/thread-store"
+import { useThreadStore } from "@/events/use-thread-events"
 import { agentCanRunThread, agentPresentationStatus } from "@/features/agents/agent-lifecycle"
 import { AgentModelDialog } from "@/features/agents/agent-model-dialog"
 import { ActiveSkillsStatus } from "@/features/thread/active-skills-status"
@@ -34,33 +37,44 @@ interface ThreadWorkspaceProps {
 export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerActions, skillsEndpoint = "/skills", workspaceCrumbs }: ThreadWorkspaceProps) {
   // 产品 Thread 的身份就是 Agent 身份：`/threads/{id}/*` 以 agent id 作为 thread id。
   const threadId = agent.id
-  const live = useThreadEvents(threadId)
+  const store = useThreadStore(threadId)
+  const live = useStore(store, useShallow(({ snapshot, connection, connectionMessage }) => ({
+    activeTurnId: snapshot?.activeTurn?.id ?? null,
+    turnRevision: snapshot?.activeTurn?.revision,
+    activityKind: snapshot?.activity?.kind,
+    latestCallId: snapshot?.activity?.tools?.latestStarted?.callId,
+    runtime: snapshot?.runtime,
+    threadStatus: snapshot?.thread.status,
+    connection,
+    connectionMessage,
+  })))
   const history = useInfiniteQuery(threadTurnsQuery(threadId))
-  const activeTurnId = live.snapshot?.activeTurn?.id ?? null
+  const { activeTurnId } = live
   const activeHistory = useQuery(activeThreadTurnQuery(threadId, activeTurnId))
   const [draft, setDraft] = useState("")
   const [sending, setSending] = useState(false)
   const [selectedSkills, setSelectedSkills] = useState<string[]>([])
   const scroller = useRef<HTMLDivElement>(null)
-  const canRun = agentCanRunThread(agent)
-  const activeSkills = live.snapshot?.runtime?.activeSkills ?? NO_ACTIVE_SKILLS
-  const presentationStatus = agentPresentationStatus(agent, live.snapshot?.thread.status)
+  const canRun = agentCanRunThread(agent, live.threadStatus)
+  const activeSkills = live.runtime?.activeSkills ?? NO_ACTIVE_SKILLS
+  const presentationStatus = agentPresentationStatus(agent, live.threadStatus ? { status: live.threadStatus, activityKind: live.activityKind } : undefined)
   const items = useMemo(
     () => composeTimelineItems(history.data?.pages, activeHistory.data?.turn.id === activeTurnId ? activeHistory.data : null),
     [history.data, activeHistory.data, activeTurnId],
   )
-  const totalTokens = live.snapshot?.runtime?.usage.totalTokens ?? agent.usage.totalTokens
+  const totalTokens = live.runtime?.usage.totalTokens ?? agent.usage.totalTokens
 
   // 切换 Thread 或出现新的已完成 Turn 时回到最新位置；加载更早的历史不应打断阅读。
   const headTurnId = history.data?.pages[0]?.turns[0]?.turn.id ?? ""
-  const scrollAnchor = `${threadId}:${live.snapshot?.revision ?? 0}:${headTurnId}`
+  const scrollAnchor = `${threadId}:${headTurnId}:${items.at(-1)?.id ?? ""}`
   const lastScrollAnchor = useRef<string | null>(null)
   useEffect(() => {
     if (lastScrollAnchor.current === scrollAnchor) return
+    const threadChanged = !lastScrollAnchor.current?.startsWith(`${threadId}:`)
     lastScrollAnchor.current = scrollAnchor
     const viewport = scroller.current?.querySelector("[data-radix-scroll-area-viewport]") as HTMLElement | null
-    if (viewport) viewport.scrollTop = viewport.scrollHeight
-  }, [scrollAnchor])
+    if (viewport && (threadChanged || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 160)) viewport.scrollTop = viewport.scrollHeight
+  }, [scrollAnchor, threadId])
 
   // 活动 Turn 结束后刷新终态分页；运行中条目则来自 `/active-turn`。
   const previousActiveTurn = useRef<{ threadId: string; turnId: string | null }>({ threadId, turnId: activeTurnId })
@@ -72,6 +86,15 @@ export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerA
     if (previous.threadId !== threadId) return
     if (previous.turnId && !activeTurnId) void refetchHistory.current()
   }, [threadId, activeTurnId])
+
+  // 活动边界到达后刷新已提交内容；摘要流式变化不触发请求。
+  const refetchActiveHistory = useRef(activeHistory.refetch)
+  refetchActiveHistory.current = activeHistory.refetch
+  useEffect(() => {
+    if (!activeTurnId) return
+    const timer = window.setTimeout(() => void refetchActiveHistory.current(), 180)
+    return () => window.clearTimeout(timer)
+  }, [activeTurnId, live.turnRevision, live.activityKind, live.latestCallId])
 
   const submit = async () => {
     const message = draft.trim()
@@ -91,11 +114,16 @@ export function ThreadWorkspace({ agent, onSend, onStop, onAgentUpdated, headerA
 
   return <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background">
     {workspaceCrumbs ? <WorkspaceHeader crumbs={workspaceCrumbs} actions={<><StatusBadge status={presentationStatus} />{onAgentUpdated && <AgentModelDialog agent={agent} onSaved={onAgentUpdated} />}{headerActions}</>} /> : <header className="flex min-h-14 shrink-0 items-center gap-3 border-b px-4 md:px-6"><div className="flex size-8 items-center justify-center rounded-lg bg-primary font-semibold text-primary-foreground">{agent.name.slice(0, 1).toUpperCase()}</div><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><h2 className="truncate text-sm font-semibold">{agent.name}</h2><StatusBadge status={presentationStatus} /></div><p className="truncate text-xs text-muted-foreground">{agent.role || "agent"} · {agent.provider_name} / {agent.model}</p></div>{onAgentUpdated && <AgentModelDialog agent={agent} onSaved={onAgentUpdated} />}{headerActions}</header>}
-    <ScrollArea ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]>div]:!block"><div className="mx-auto w-full max-w-5xl px-5 md:px-8">{history.isPending ? <LoadingState rows={4} /> : history.isError ? <ErrorState error={history.error} retry={() => void history.refetch()} /> : <>{activeTurnId && activeHistory.isError && <ErrorState error={activeHistory.error} retry={() => void activeHistory.refetch()} />}{history.hasNextPage && <div className="flex justify-center pt-5"><Button variant="outline" size="sm" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading earlier history…" : "Load earlier history"}</Button></div>}<ThreadTimeline snapshot={live.snapshot} items={items} /></>}</div></ScrollArea>
-    <div className="shrink-0 border-t bg-background px-3 py-3 md:px-6"><div className="mx-auto max-w-5xl"><div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><ConnectionStatus status={live.connection} message={live.connectionMessage} /><div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1"><ActiveSkillsStatus skills={activeSkills} /><span className="whitespace-nowrap">Model <strong className="font-medium text-foreground">{live.snapshot?.runtime?.usage.model || agent.model}</strong></span><span className="whitespace-nowrap">Tokens <strong className="font-medium text-foreground">{totalTokens.toLocaleString()}</strong></span><span className="flex items-center gap-2 whitespace-nowrap">Context <strong className="font-medium text-foreground">{contextLabel(live.snapshot?.runtime?.usage.latestContextTokens, live.snapshot?.runtime?.usage.contextWindow)}</strong><Progress className="w-16" value={contextPercent(live.snapshot?.runtime?.usage.latestContextTokens, live.snapshot?.runtime?.usage.contextWindow)} /></span></div></div>
-      <InputGroup className="h-auto flex-col items-stretch"><InputGroupAddon align="block-start" className="justify-start"><SkillMentionPicker endpoint={skillsEndpoint} selected={selectedSkills} onChange={setSelectedSkills} /></InputGroupAddon><InputGroupTextarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submit() } }} placeholder="Send a command or message…" className="max-h-40 min-h-16" /><InputGroupAddon align="block-end" className="justify-between border-t"><span className="hidden text-xs text-muted-foreground sm:inline">Enter to send · Shift+Enter for a new line</span><span className="ml-auto flex items-center gap-2">{activeTurnId && onStop ? <Button variant="outline" className="text-destructive" onClick={() => void onStop(activeTurnId)}><CircleStop data-icon="inline-start" /> Stop</Button> : <Button disabled={!canRun || !draft.trim() || sending} onClick={() => void submit()}>{sending ? <Sparkles data-icon="inline-start" className="animate-pulse" /> : <Send data-icon="inline-start" />} Send</Button>}</span></InputGroupAddon></InputGroup>
+    <ScrollArea ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]>div]:!block"><div className="mx-auto w-full max-w-5xl px-5 md:px-8">{history.isPending ? <LoadingState rows={4} /> : history.isError ? <ErrorState error={history.error} retry={() => void history.refetch()} /> : <>{activeTurnId && activeHistory.isError && <ErrorState error={activeHistory.error} retry={() => void activeHistory.refetch()} />}{history.hasNextPage && <div className="flex justify-center pt-5"><Button variant="outline" size="sm" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading earlier history…" : "Load earlier history"}</Button></div>}<LiveTimeline store={store} items={items} /></>}</div></ScrollArea>
+    <div className="shrink-0 border-t bg-background px-3 py-3 md:px-6"><div className="mx-auto max-w-5xl"><div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><ConnectionStatus status={live.connection} message={live.connectionMessage} /><div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1"><ActiveSkillsStatus skills={activeSkills} /><span className="whitespace-nowrap">Model <strong className="font-medium text-foreground">{live.runtime?.usage.model || agent.model}</strong></span><span className="whitespace-nowrap">Tokens <strong className="font-medium text-foreground">{totalTokens.toLocaleString()}</strong></span><span className="flex items-center gap-2 whitespace-nowrap">Context <strong className="font-medium text-foreground">{contextLabel(live.runtime?.usage.latestContextTokens, live.runtime?.usage.contextWindow)}</strong><Progress className="w-16" value={contextPercent(live.runtime?.usage.latestContextTokens, live.runtime?.usage.contextWindow)} /></span></div></div>
+      <InputGroup className="h-auto flex-col items-stretch"><InputGroupAddon align="block-start" className="justify-start"><SkillMentionPicker endpoint={skillsEndpoint} selected={selectedSkills} onChange={setSelectedSkills} /></InputGroupAddon><InputGroupTextarea aria-label="Message" aria-keyshortcuts="Enter Shift+Enter" value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() } }} placeholder="Send a command or message…" className="max-h-40 min-h-16" /><InputGroupAddon align="block-end" className="justify-between border-t"><span className="ml-auto flex items-center gap-2">{activeTurnId && onStop ? <Button variant="outline" className="text-destructive" onClick={() => void onStop(activeTurnId)}><CircleStop data-icon="inline-start" /> Stop</Button> : <Button disabled={!canRun || !draft.trim() || sending} onClick={() => void submit()}>{sending ? <Sparkles data-icon="inline-start" className="animate-pulse" /> : <Send data-icon="inline-start" />} Send</Button>}</span></InputGroupAddon></InputGroup>
     </div></div>
   </section>
+}
+
+function LiveTimeline({ store, items }: { store: ThreadStore; items: ThreadItem[] }) {
+  const snapshot = useStore(store, (state) => state.snapshot)
+  return <ThreadTimeline snapshot={snapshot} items={items} />
 }
 
 /**

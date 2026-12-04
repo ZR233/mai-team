@@ -1,21 +1,21 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-pub(crate) const SAVE_TASK_PLAN_DESCRIPTION: &str = "Save or update the task plan. Each call replaces the previous plan and increments the version. \
-     Plans must be decision-complete: the Executor should not need to make design decisions. \
-     Use request_user_input to resolve any remaining ambiguity before saving.";
+pub(crate) const SAVE_TASK_PLAN_DESCRIPTION: &str = "保存或更新任务计划。每次调用都会替换上一版计划并递增版本号。\
+     计划必须决策完备，确保 Executor 实施时无需再做设计拍板。\
+     保存前如仍有歧义，请先调用 `request_user_input` 向用户澄清。";
 
-pub(crate) const SUBMIT_REVIEW_RESULT_DESCRIPTION: &str = "Submit the structured review result for a task workflow. Only reviewer agents attached to a task may call this.";
+pub(crate) const SUBMIT_REVIEW_RESULT_DESCRIPTION: &str = "为任务工作流提交结构化审查结论。仅绑定到任务的审查 Agent 可调用。";
 
-pub(crate) const SAVE_ARTIFACT_DESCRIPTION: &str = "Register a file as a downloadable artifact for the user. \
-     Use this when you have produced a deliverable file (report, code output, data export, generated document, etc.) \
-     that the user should be able to download from the web interface.";
+pub(crate) const SAVE_ARTIFACT_DESCRIPTION: &str = "将文件注册为可供用户下载的交付物。\
+     当你生成了报告、代码产物、导出数据或文档等可供用户在 Web 界面下载的交付文件时，请调用此工具。";
 
-pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "Read one bounded range from a full output artifact returned by exec_command, write_stdin, or github_api_request. \
-     Copy outputArtifacts[].call_id to callId. Omit artifactId for github_api_request, which returns one artifact per call. \
-     For exec_command and write_stdin, also copy outputArtifacts[].id to artifactId. Use the receipt values, not outputFile, a tool item ID, or a provider call ID. \
-     Select exactly one range kind: lines are UTF-8 text with a 1-based offset and a limit of at most 500; \
-     bytes are base64 with a 0-based offset and a limit of at most 65536.";
+pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "从已归档的输出附件中读取一段有界区间。\
+     `callId` 必须使用 `outputArtifacts` 回执中的 `call_id`，不要传 `outputFile`、PID、路径、tool item ID 或 provider call ID。\
+     `artifactId` 使用回执中的 `id`（对 `exec` 为 `stdout` 或 `stderr`）；仅 `github_api_request` 可省略 `artifactId`。\
+     托管进程仍在运行时，请用 `proc.read` 读取输出流。\
+     仅选择一种范围模式：`lines` 为 UTF-8 文本（起始行号从 1 开始，`limit` 最多 500）；\
+     `bytes` 为 base64 字节（起始偏移从 0 开始，`limit` 最多 65536）。";
 
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -51,7 +51,7 @@ pub(crate) struct SaveArtifactInput {
 pub(crate) struct ReadToolArtifactInput {
     /// Call id copied from outputArtifacts[].call_id.
     pub(crate) call_id: String,
-    /// Omit for github_api_request. For exec_command or write_stdin, copy outputArtifacts[].id.
+    /// Omit for github_api_request; otherwise use the archived attachment receipt ID.
     pub(crate) artifact_id: Option<String>,
     /// Use lines for text output and bytes for binary output.
     pub(crate) range: ToolArtifactRange,

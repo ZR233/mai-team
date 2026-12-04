@@ -221,6 +221,9 @@ impl AgentRuntime {
             .self_ref
             .set(Arc::downgrade(&runtime))
             .expect("a new runtime has no prior self reference");
+        if let Err(error) = crate::turn::sweep_archived_raw(&runtime.artifact_files_root).await {
+            tracing::warn!(%error, "命令捕获启动扫尾未完成");
+        }
         runtime.start_reference_services().await?;
         // 收据恢复先保护仍被引用的资源；孤儿清理必须在任何审查 worker 启动之前完成。
         let cleaned = runtime.cleanup_orphaned_containers().await?;

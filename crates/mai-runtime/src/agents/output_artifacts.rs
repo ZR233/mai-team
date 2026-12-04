@@ -15,6 +15,41 @@ pub(crate) enum ArtifactSelection<'a> {
     OnlyGithub,
 }
 
+/// 仅允许持有同一 Agent 会话并提供原调用 ID 的读取者访问新版命令附件。
+pub(crate) async fn find_command(
+    reader: &SessionReadLease,
+    call_id: &str,
+    selection: ArtifactSelection<'_>,
+) -> Result<
+    Option<(
+        ToolOutputArtifactInfo,
+        any_agent::context::ResourceReference,
+    )>,
+> {
+    let ArtifactSelection::ById(id @ ("stdout" | "stderr")) = selection else {
+        return Ok(None);
+    };
+    let Some(record) = reader.tool_task(call_id).await? else {
+        return Ok(None);
+    };
+    if record.task.call_id != call_id || record.task.tool_id != "exec" {
+        return Ok(None);
+    }
+    let Some(delivery) = record.delivery else {
+        return Ok(None);
+    };
+    let created_at = record
+        .task
+        .finished_at_ms
+        .and_then(|value| i64::try_from(value).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .unwrap_or_default();
+    let result =
+        crate::thread_projection::command_artifacts(&delivery, reader.agent_id(), created_at)
+            .find(|(artifact, _)| artifact.call_id == call_id && artifact.id == id);
+    Ok(result)
+}
+
 /// `write_stdin` 的附件可由原 exec 的调用 ID 读取。目标任务必须在同一份历史中确认为该 exec 的 SDK 任务。
 pub(crate) async fn find(
     reader: &SessionReadLease,
@@ -104,61 +139,74 @@ pub(crate) async fn find(
 mod tests {
     use super::*;
     use any_agent::{
-        AgentHost, ModelStepLimit, Tool, ToolDefinition,
-        context::OpaquePayload,
-        model::{
-            DynModelSession, ModelError, ModelRequest, ModelSession, ModelStepOutput,
-            ModelToolCall, PreparedModelCall,
+        thread::{
+            ThreadEffectBatch, ThreadSnapshot, ToolDelivery, ToolDeliveryTarget, ToolOutcome,
+            current::RuntimeEpoch, task::TaskRecord,
         },
-        thread::TurnInput,
-        tool::{
-            ToolOutput,
-            opaque::{CallContext, Registration, RuntimeTool, ToolError},
-        },
+        tool::ToolOutput,
     };
-    use serde_json::{Value, json};
-    use tokio_util::sync::CancellationToken;
+    use rusqlite::params;
+    use serde_json::json;
+    use std::sync::Arc;
 
-    struct FixturePlan(Vec<ModelToolCall>);
-    impl ModelSession for FixturePlan {
-        async fn prepare(
-            &mut self,
-            request: ModelRequest,
-        ) -> std::result::Result<PreparedModelCall, ModelError> {
-            let tool_calls = std::mem::take(&mut self.0);
-            Ok(PreparedModelCall::new(async move {
-                Ok(ModelStepOutput {
-                    attempt_id: request.attempt_id,
-                    base_context_revision: request.context.revision,
-                    content: vec![],
-                    tool_calls,
-                    turn_action: Default::default(),
-                    private_context: None,
-                    usage: Default::default(),
-                })
-            }))
+    async fn fixture_archive(
+        directory: &std::path::Path,
+        agent: AgentId,
+        task: TaskRecord,
+        deliveries: Vec<ToolDelivery>,
+    ) -> mai_sessions::SessionStores {
+        let stores = mai_sessions::SessionStores::new(directory.to_owned());
+        stores.open(agent).await.unwrap().close().await.unwrap();
+        let db = rusqlite::Connection::open(
+            directory
+                .join("any-agent-v1/agents")
+                .join(agent.to_string())
+                .join("archive-v1.sqlite3"),
+        )
+        .unwrap();
+        let effect = ThreadEffectBatch {
+            thread_id: agent.to_string(),
+            sequence: 1,
+            committed_at: 1_760_000_000,
+            deliveries: deliveries.clone().into(),
+            tasks: Arc::from([task.clone()]),
+            ..Default::default()
+        };
+        let state = ThreadSnapshot {
+            commit_sequence: 1,
+            ..Default::default()
+        };
+        db.execute(
+            "INSERT INTO events VALUES (1,?1,1,?2,?3)",
+            params![
+                RuntimeEpoch::new().to_string(),
+                serde_json::to_vec(&effect).unwrap(),
+                serde_json::to_vec(&state).unwrap(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO terminal_tasks VALUES (?1,?2,?3)",
+            params![task.id, task.call_id, serde_json::to_vec(&task).unwrap(),],
+        )
+        .unwrap();
+        for delivery in deliveries {
+            db.execute(
+                "INSERT INTO tool_deliveries VALUES (?1,?2)",
+                params![delivery.call_id, serde_json::to_vec(&delivery).unwrap(),],
+            )
+            .unwrap();
         }
-        async fn close(&mut self) -> std::result::Result<(), ModelError> {
-            Ok(())
-        }
+        stores
     }
 
-    struct FixtureOutput(ToolDefinition, Value);
-    impl Tool for FixtureOutput {
-        type Input = OpaquePayload;
-        type Context = CallContext;
-        type Output = ToolOutput;
-        type Error = ToolError;
-        fn definition(&self) -> &ToolDefinition {
-            &self.0
-        }
-        async fn execute(
-            &self,
-            _: Self::Input,
-            _: Self::Context,
-        ) -> std::result::Result<ToolOutput, ToolError> {
-            Ok(ToolOutput::from_data(self.1.clone(), vec![]))
-        }
+    fn completed_task(call: &str, tool: &str) -> TaskRecord {
+        serde_json::from_value(json!({
+            "id": format!("task:{call}"), "callId": call, "toolId": tool,
+            "turnId":"review-turn", "revision":1, "status":"succeeded",
+            "kind":"process", "finishedAtMs":1760000000000_u64,
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
@@ -176,56 +224,37 @@ mod tests {
         };
         let github = artifact("github", "actions-log");
         let stdout = artifact("task:origin", "exec-log");
-        let mut calls = Vec::new();
-        let mut registrations = Vec::new();
-        for (call, tool, result) in [
+        let deliveries = [
             ("origin", "exec_command", json!({"stdout":"start"})),
             (
                 "poll",
                 "write_stdin",
-                json!({"targetTaskId":"task:origin", "outputArtifacts":[&stdout]}),
+                json!({"targetTaskId":"task:origin","outputArtifacts":[&stdout]}),
             ),
             (
                 "github",
                 "github_api_request",
                 json!({"outputArtifacts":[&github]}),
             ),
-        ] {
-            calls.push(ModelToolCall {
-                call_id: call.into(),
-                tool_id: tool.into(),
-                arguments: OpaquePayload::new("application/json", 1, "{}").unwrap(),
-                presentation_contract: None,
-                rejection: None,
-            });
-            let definition =
-                ToolDefinition::json(tool, "测试固定的输出收据", json!({"type":"object"})).unwrap();
-            registrations.push(
-                Registration::prepare(tool.into(), definition.clone(), false)
-                    .unwrap()
-                    .attach(RuntimeTool::new(FixtureOutput(definition, result)))
-                    .foreground_coexisting(),
-            );
-        }
-        let store = mai_sessions::SessionStores::new(directory.path().to_owned());
-        let lease = store.open(agent).await.unwrap();
-        let host = AgentHost::start_current(
-            agent.to_string(),
-            Some(DynModelSession::new(FixturePlan(calls))),
-        )
-        .unwrap();
-        lease.attach(&host).await.unwrap();
-        host.register_tools(registrations).await.unwrap();
-        host.run_turn(TurnInput {
-            turn_id: "review-turn".into(),
-            attempt_prefix: "review".into(),
-            content: vec![],
-            max_model_steps: ModelStepLimit::Limited(1.try_into().unwrap()),
-            cancellation: CancellationToken::new(),
+        ]
+        .into_iter()
+        .map(|(call, tool, data)| ToolDelivery {
+            target: ToolDeliveryTarget::CallResult,
+            call_id: call.into(),
+            tool_id: tool.into(),
+            output: ToolOutput::from_data(data, vec![]),
+            delivered_context: vec![],
+            outcome: ToolOutcome::Succeeded,
+            cancellation_cause: None,
         })
-        .await
-        .unwrap();
-        lease.flush_history().await.unwrap();
+        .collect();
+        let store = fixture_archive(
+            directory.path(),
+            agent,
+            completed_task("origin", "exec_command"),
+            deliveries,
+        )
+        .await;
         let reader = store.read(agent).await.unwrap();
         let value = find(&reader, agent, "github", ArtifactSelection::OnlyGithub)
             .await
@@ -235,7 +264,6 @@ mod tests {
             serde_json::to_value(&github).unwrap()
         );
         drop(reader);
-        lease.close().await.unwrap();
         let reopened = mai_sessions::SessionStores::new(directory.path().to_owned());
         let reader = reopened.read(agent).await.unwrap();
         let value = find(&reader, agent, "github", ArtifactSelection::OnlyGithub)
@@ -297,6 +325,65 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn archived_exec_download_needs_the_original_call_and_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let agent = AgentId::new_v4();
+        let store = crate::thread_resources::MaiResourceStore::new(directory.path().join("cas"));
+        let reference = store
+            .retain_bytes(Arc::from(&b"output"[..]), "application/octet-stream")
+            .await
+            .unwrap();
+        let delivery = ToolDelivery {
+            target: ToolDeliveryTarget::CallResult,
+            call_id: "nested-exec".into(),
+            tool_id: "exec".into(),
+            output: ToolOutput::text(String::new())
+                .with_details(json!({"command":{"stdoutResource": reference}})),
+            delivered_context: vec![],
+            outcome: ToolOutcome::Succeeded,
+            cancellation_cause: None,
+        };
+        let stores = fixture_archive(
+            directory.path(),
+            agent,
+            completed_task("nested-exec", "exec"),
+            vec![delivery],
+        )
+        .await;
+        let reader = stores.read(agent).await.unwrap();
+        let selection = ArtifactSelection::ById("stdout");
+        let (artifact, authorized) = find_command(&reader, "nested-exec", selection)
+            .await
+            .unwrap()
+            .unwrap();
+        let (path, _) = store
+            .verified_resource(authorized, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        pretty_assertions::assert_eq!(
+            (
+                artifact.agent_id,
+                artifact.call_id.as_str(),
+                tokio::fs::read(path).await.unwrap()
+            ),
+            (agent, "nested-exec", b"output".to_vec())
+        );
+        assert!(
+            find_command(&reader, "task:nested-exec", selection)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let other_agent = stores.read(AgentId::new_v4()).await.unwrap();
+        assert!(
+            find_command(&other_agent, "nested-exec", selection)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

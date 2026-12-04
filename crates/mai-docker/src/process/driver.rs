@@ -3,29 +3,18 @@
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use pl_tool_command::process::{CommandOutputSnapshot, CommandTerminationReason, ProcessRequest};
+use pl_tool_command::process::CommandTerminationReason;
 use tokio::process::Command;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{ProcessEntry, observation, process_error};
 use crate::capture::{
     CaptureSession, ContainerTerminationOutcome, ExecCaptureFailure, ExecCaptureStream,
-    MAX_EXEC_CAPTURE_BYTES, StreamCapture, await_capture_task, capture_stream,
-    captured_exec_shell_args, terminate_captured_exec,
+    StreamCapture, await_capture_task, capture_stream, captured_exec_shell_args,
+    terminate_captured_exec,
 };
 use crate::exec::managed_exec_pid_file;
 use crate::{DockerClient, Result};
-
-pub(crate) enum ShellMode {
-    Login,
-    Plain,
-}
-
-pub(crate) enum CaptureStorage {
-    LocalOnly,
-    Published,
-}
 
 pub(crate) struct CaptureRequest<'a> {
     pub process_id: &'a str,
@@ -39,8 +28,6 @@ pub(crate) struct CaptureRequest<'a> {
     pub stderr: &'a std::path::Path,
     pub model_limit: usize,
     pub capture_limit: u64,
-    pub shell: ShellMode,
-    pub storage: CaptureStorage,
 }
 
 pub(crate) struct Completion {
@@ -51,63 +38,11 @@ pub(crate) struct Completion {
     pub reason: Option<CommandTerminationReason>,
 }
 
-pub(super) async fn execute(
-    docker: &DockerClient,
-    container_id: &str,
-    entry: &ProcessEntry,
-    request: ProcessRequest,
-) -> Result<CommandOutputSnapshot> {
-    let cwd = request
-        .cwd
-        .as_deref()
-        .map(|path| {
-            path.to_str()
-                .ok_or_else(|| process_error("命令 cwd 必须是 UTF-8"))
-        })
-        .transpose()?;
-    if !request.interactive {
-        entry.stdin_ready.cancel();
-    }
-    let completion = capture_command(
-        docker,
-        container_id,
-        CaptureRequest {
-            process_id: &entry.process_id,
-            command: &request.command,
-            cwd,
-            env: &[],
-            timeout: Some(request.timeout),
-            cancellation: &request.cancellation,
-            owner_cancellation: &entry.cancellation,
-            stdout: &entry.paths.stdout,
-            stderr: &entry.paths.stderr,
-            model_limit: request.max_output_bytes.min(32 * 1024),
-            capture_limit: MAX_EXEC_CAPTURE_BYTES,
-            shell: ShellMode::Plain,
-            storage: CaptureStorage::Published,
-        },
-        request
-            .interactive
-            .then_some((&entry.stdin, &entry.stdin_ready)),
-    )
-    .await?;
-    entry.stdin_ready.cancel();
-    Ok(observation::completed(
-        entry,
-        completion,
-        request.max_output_bytes,
-    ))
-}
-
 /// 该函数只在拥有独立清理任务的调用者中运行；不能直接放进可能被丢弃的工具 future。
 pub(crate) async fn capture_command(
     docker: &DockerClient,
     container_id: &str,
     request: CaptureRequest<'_>,
-    stdin: Option<(
-        &tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
-        &CancellationToken,
-    )>,
 ) -> Result<Completion> {
     let admitted = Instant::now();
     let deadline_at = request
@@ -128,42 +63,25 @@ pub(crate) async fn capture_command(
     let pid_file = managed_exec_pid_file(request.process_id)?;
     let mut command = Command::new(&docker.binary);
     command.arg("exec");
-    if stdin.is_some() {
-        command.arg("-i");
-    }
     if let Some(cwd) = request.cwd {
         command.args(["-w", cwd]);
     }
     for (key, value) in request.env {
         command.arg("-e").arg(key).env(key, value);
     }
-    let args = match request.shell {
-        ShellMode::Login => captured_exec_shell_args(&pid_file, request.command),
-        ShellMode::Plain => crate::exec::managed_exec_shell_args(&pid_file, request.command),
-    };
+    let args = captured_exec_shell_args(&pid_file, request.command);
     command
         .args([container_id, "/bin/sh"])
         .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn()?;
+    let mut child = super::spawn(&mut command)?;
     let host_pid = child.id();
-    if let Some((stdin, ready)) = stdin {
-        *stdin.lock().await = child.stdin.take();
-        ready.cancel();
-    }
-    let session = match request.storage {
-        CaptureStorage::LocalOnly => CaptureSession::new(request.capture_limit),
-        CaptureStorage::Published => CaptureSession::with_publication(request.capture_limit),
-    };
+    let session = CaptureSession::new(request.capture_limit);
     // 标准管道由上面的构造保证存在，不在 spawn 后引入可能漏清理的返回分支。
     let stdout = capture_stream(
         child.stdout.take().expect("stdout 已配置为管道"),
@@ -247,4 +165,8 @@ pub(crate) async fn capture_command(
         failure: session.fault(),
         reason,
     })
+}
+
+fn process_error(error: impl std::fmt::Display) -> crate::DockerError {
+    crate::DockerError::CommandFailed(error.to_string())
 }
