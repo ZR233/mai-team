@@ -46,7 +46,7 @@ export function GitAccountsSection() {
   }
 
   return <>
-    <SettingsHeader title="Git Accounts" description="Manage server-side GitHub credentials used for repositories and MCP tools." status={<Badge variant="outline">{accounts.length} connected</Badge>} />
+    <SettingsHeader title="Git Accounts" status={<Badge variant="outline">{accounts.length} connected</Badge>} />
     <SettingsBody>
       <div className="grid gap-5 lg:grid-cols-[1fr_1.15fr]">
         <div className="divide-y overflow-hidden rounded-lg border">
@@ -55,7 +55,7 @@ export function GitAccountsSection() {
             <span className="min-w-0 flex-1"><span className="flex items-center gap-2"><strong className="truncate text-sm">{account.label}</strong>{account.is_default && <Badge variant="secondary">Default</Badge>}</span><small className="block truncate text-xs text-muted-foreground">{account.login || "Unverified"} · {account.token_kind}</small></span>
             <StatusBadge status={account.status} />
           </button>)}
-          {!accounts.length && <EmptyState title="No Git accounts" description="Add a GitHub personal access token to connect repositories." />}
+          {!accounts.length && <EmptyState title="No Git accounts" />}
         </div>
         <div className="rounded-lg border p-5">
           <div className="mb-5 flex items-center justify-between"><div><h2 className="text-sm font-semibold">{form.id ? "Edit account" : "Add account"}</h2><p className="mt-1 text-xs text-muted-foreground">Stored secrets are write-only. A blank token keeps the current value.</p></div>{form.id && <Button size="sm" variant="ghost" onClick={() => setForm({ id: "", label: "", token: "" })}><Plus data-icon="inline-start" /> New</Button>}</div>

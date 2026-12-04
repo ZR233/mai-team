@@ -2,9 +2,8 @@ use any_agent::TypedTool;
 use any_agent::binding::{CallContext, Registration, ToolError, ToolOutput, prepare_native_tool};
 use any_agent::context::{ContextContent, ContextSource};
 use any_agent::model::{
-    AgentModelConfig, HostedTool, HostedWebSearchDialect, HostedWebSearchOptions,
-    ResolvedModelRoute, ToolPresentationContract, WebSearchContextSize, WebSearchFilters,
-    WebSearchUserLocation, WebSearchUserLocationType, WireApi,
+    AgentModelConfig, ResolvedModelRoute, ToolPresentationContract, WebSearchContextSize,
+    WebSearchFilters, WebSearchUserLocation, WebSearchUserLocationType,
     openai_search::{
         ExternalWebAccess, ExternalWebAccessMode, SEARCH_DIALECT, SearchAllowedCaller,
         SearchEndpoint, SearchRequest, SearchSettings, WebSearchClient, WebSearchError,
@@ -81,7 +80,6 @@ impl WebSearchConfig {
 
 #[derive(Default, Debug)]
 pub(crate) struct SearchBinding {
-    pub(crate) hosted_tools: Vec<HostedTool>,
     pub(crate) registrations: Vec<Registration>,
 }
 
@@ -96,7 +94,6 @@ enum SearchPath {
         model: String,
         max_output_tokens: Option<u64>,
     },
-    Hosted,
 }
 
 /// 选路供设置页和 Thread 装配共用。Mai 的 DeepSeek 路由通过 OpenAI 独立服务搜索。
@@ -164,22 +161,6 @@ pub(super) fn plan_search(
         });
         break;
     }
-    let hosted = &route.endpoint.service_capabilities.web_search;
-    if plan.path.is_none()
-        && hosted.hosted_responses
-        && hosted.hosted_dialect == HostedWebSearchDialect::RESPONSES
-        && route.model.extra.binding.transport.protocol == WireApi::Responses
-        && route.model.extra.capabilities.supports_web_search()
-    {
-        if route.endpoint.bearer_token.is_some() {
-            plan.descriptor.path = Some("hosted".into());
-            plan.descriptor.provider_id = Some(route.account_id.to_string());
-            plan.descriptor.model = Some(route.model.base.slug.clone());
-            plan.path = Some(SearchPath::Hosted);
-        } else {
-            availability = "missing_credential";
-        }
-    }
     if plan.path.is_some() {
         plan.descriptor.effective_mode = configured_mode;
         plan.descriptor.availability = "available".into();
@@ -193,21 +174,6 @@ impl SearchPlan {
     pub(super) fn bind(self, config: &WebSearchConfig) -> Result<SearchBinding> {
         let mut binding = SearchBinding::default();
         match self.path {
-            Some(SearchPath::Hosted) => {
-                binding
-                    .hosted_tools
-                    .push(HostedTool::WebSearch(HostedWebSearchOptions::OpenAi {
-                        external_web_access: matches!(
-                            config.mode,
-                            WebSearchMode::Live | WebSearchMode::Indexed
-                        ),
-                        indexed_web_access: (config.mode == WebSearchMode::Indexed).then_some(true),
-                        filters: config.filters(),
-                        user_location: config.user_location(),
-                        search_context_size: config.context_size,
-                        search_content_types: None,
-                    }))
-            }
             Some(SearchPath::Standalone {
                 endpoint,
                 model,
@@ -245,7 +211,8 @@ impl SearchPlan {
                 .attach(RuntimeTool::new(
                     author.attach(SearchTool(web_search::WebSearch::new(service))),
                 ))
-                .with_presentation_contract(ToolPresentationContract::new("builtin.web_search@1"));
+                .with_exposure(any_agent::tool::opaque::ToolExposure::Program { parallel: true })
+                .with_presentation_contract(ToolPresentationContract::new("mai.search@1"));
                 binding.registrations.push(registration);
             }
             None => {}
@@ -420,11 +387,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["web_search"]
         );
-        assert!(binding.hosted_tools.is_empty());
     }
 
     #[test]
-    fn responses_route_can_host_search_and_respects_disabled_mode() {
+    fn hosted_only_route_has_no_program_search_and_respects_disabled_mode() {
         let (models, openai, _) = fixture();
         let route = models.resolve(&openai).unwrap();
         let config = WebSearchConfig {
@@ -432,23 +398,14 @@ mod tests {
             ..Default::default()
         };
         let plan = plan_search(&AgentModelConfig::default(), &route, &config).unwrap();
-        assert_eq!(plan.descriptor.path.as_deref(), Some("hosted"));
-        let binding = plan.bind(&config).unwrap();
-        let [HostedTool::WebSearch(options)] = binding.hosted_tools.as_slice() else {
-            panic!("expected one hosted web search tool");
-        };
         assert_eq!(
-            options,
-            &HostedWebSearchOptions::OpenAi {
-                external_web_access: true,
-                indexed_web_access: Some(true),
-                filters: None,
-                user_location: None,
-                search_context_size: None,
-                search_content_types: None,
-            }
+            (
+                plan.descriptor.path.as_deref(),
+                plan.descriptor.availability.as_str()
+            ),
+            (None, "provider_unsupported")
         );
-        assert!(binding.registrations.is_empty());
+        assert!(plan.bind(&config).unwrap().registrations.is_empty());
         let disabled = WebSearchConfig {
             mode: WebSearchMode::Disabled,
             ..config
@@ -465,6 +422,6 @@ mod tests {
                 model: None,
             }
         );
-        assert!(plan.bind(&disabled).unwrap().hosted_tools.is_empty());
+        assert!(plan.bind(&disabled).unwrap().registrations.is_empty());
     }
 }

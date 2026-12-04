@@ -48,7 +48,7 @@ describe("buildToolActivity 原生状态映射", () => {
   })
 
   it("已知工具使用专属标题与参数摘要", () => {
-    const activity = buildToolActivity(toolCallItem(succeeded(), { name: "exec", arguments: JSON.stringify({ command: "cargo test" }) }))
+    const activity = buildToolActivity(toolCallItem(succeeded(), { name: "exec_command", arguments: JSON.stringify({ command: "cargo test" }) }))
 
     expect(activity.title).toBe("Run command")
     expect(activity.summary).toBe("cargo test")
@@ -63,8 +63,7 @@ describe("buildToolActivity 原生状态映射", () => {
 
     expect(activity.sections).toEqual([
       { kind: "code", title: "Command", text: "cargo test" },
-      { kind: "fields", title: "Result", items: [{ label: "Status", value: "exit" }, { label: "Exit code", value: "0" }] },
-      { kind: "code", title: "Standard output", text: "test passed" },
+      { kind: "code", title: "stdout", text: "test passed" },
     ])
     expect(activity.rawResult).toBe(result)
   })
@@ -77,5 +76,67 @@ describe("buildToolActivity 原生状态映射", () => {
     expect(failed.sections.at(-1)).toEqual({ kind: "text", title: "Error", text: "connection lost" })
     expect(denied.sections.at(-1)).toEqual({ kind: "text", title: "Denied", text: "outside workspace" })
     expect(output.artifacts).toEqual([{ id: "artifact-1", label: "report.md" }])
+  })
+})
+
+describe("工具呈现契约", () => {
+  it("结果省略空附件数组时仍展示命令输出", () => {
+    const activity = buildToolActivity(toolCallItem(succeeded({ result: '{"stdout":"done"}' })))
+    expect(activity.artifacts).toEqual([])
+    expect(activity.sections).toEqual([{ kind: "code", title: "stdout", text: "done" }])
+  })
+
+  it("优先使用显式契约及后端单行摘要，按需拆出 Lua 与返回值", () => {
+    const activity = buildToolActivity(toolCallItem(
+      succeeded({ result: '{"returnValue":{"ok":true}}' }),
+      { name: "legacy_alias", presentationContract: "builtin.run_code@3", summary: " Inspect\n files ", arguments: '{"code":"local x = 1\\nreturn x"}' },
+    ))
+    expect({ title: activity.title, summary: activity.summary, sections: activity.sections }).toEqual({
+      title: "Run program", summary: "Inspect files", sections: [
+        { kind: "code", title: "Lua 5.4", text: "local x = 1\nreturn x" },
+        { kind: "code", title: "Return value", text: '{\n  "ok": true\n}' },
+      ],
+    })
+  })
+
+  it("分开 stdout/stderr，保留完整命令且退出码不重复", () => {
+    const activity = buildToolActivity(toolCallItem(
+      succeeded({ exitCode: 1, result: '{"stdout":"plain\\n","stderr":"failed\\n","execution":{"domain":"host","cwd":"/tmp"}}' }),
+      { name: "shell", presentationContract: "builtin.exec@3", arguments: '{"command":"echo 1\\necho 2"}' },
+    ))
+    expect(activity.exitCode).toBe(1)
+    expect(activity.sections).toEqual([
+      { kind: "code", title: "Command", text: "echo 1\necho 2" },
+      { kind: "fields", title: "Execution", items: [{ label: "Domain", value: "host" }, { label: "Working directory", value: "/tmp" }] },
+      { kind: "code", title: "stdout", text: "plain\n" },
+      { kind: "code", title: "stderr", text: "failed\n" },
+    ])
+  })
+
+  it("不将流式原文中的 JSON 字样解释为执行协议", () => {
+    const activity = buildToolActivity(toolCallItem({ kind: "running", data: { streamedOutput: '{"stderr":"plain"}' } }))
+    expect(activity.sections).toEqual([{ kind: "code", title: "Output", text: '{"stderr":"plain"}' }])
+  })
+
+  it("补丁差异与路由域分开；MCP 使用独立参数和结果分区", () => {
+    const patch = "*** Begin Patch\n*** Domain: workspace\n*** Update File: hi.txt\n@@\n-old\n+new\n*** End Patch"
+    const diff = buildToolActivity(toolCallItem(succeeded({ result: '{"changedFiles":["hi.txt"]}' }),
+      { name: "patch", presentationContract: "builtin.apply_patch@1", arguments: patch }))
+    expect(diff.sections).toEqual([
+      { kind: "fields", title: "Target", items: [{ label: "Requested domain", value: "workspace" }] },
+      { kind: "diff", title: "Patch", text: patch.replace("*** Domain: workspace\n", "") },
+      { kind: "list", title: "Changed files", items: ["hi.txt"] },
+    ])
+    const mcp = buildToolActivity(toolCallItem(succeeded({ result: "plain payload" }),
+      { name: "mcp-tool", presentationContract: "mcp.call@1", arguments: '{"tool":"example","arguments":{}}' }))
+    expect(mcp.sections.map(({ title }) => title)).toEqual(["MCP arguments", "MCP arguments body", "MCP result"])
+  })
+
+  it("未知版本不按旧名字猜测格式，保留原始参数和损坏结果", () => {
+    const unknown = buildToolActivity(toolCallItem(succeeded({ result: "  {incomplete\n" }),
+      { name: "exec", presentationContract: "builtin.exec@999", arguments: '{"command":"opaque"}' }))
+    expect(unknown.contract).toBe("generic@1")
+    expect(unknown.sections.map(({ title }) => title)).toEqual(["Arguments", "Result"])
+    expect(unknown.rawResult).toBe("  {incomplete\n")
   })
 })

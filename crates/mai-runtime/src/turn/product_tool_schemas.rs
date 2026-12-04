@@ -56,7 +56,7 @@ mod tests {
             properties.get("body").and_then(|schema| schema.get("type")),
             Some(&json!(["object", "null"]))
         );
-        assert!(description.contains("single POST"));
+        assert!(description.contains("单次 POST"));
         assert!(description.contains("event"));
         assert!(description.contains("pending review"));
         assert!(
@@ -107,7 +107,7 @@ mod tests {
                 "description must identify receipt field {receipt_field}"
             );
         }
-        assert!(description.contains("not outputFile"));
+        assert!(description.contains("不要传 `outputFile`"));
     }
 
     #[test]

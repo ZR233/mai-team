@@ -1,48 +1,8 @@
 //! SDK 写入与 patch capability；文件匹配算法只由 pl-patch 实施。
 
 use super::*;
-use base64::Engine;
 use pl_patch::{PatchBackend, PatchError, PatchPathDisplay, PatchResult};
 use pl_tool_filesystem::apply_patch::PatchExecutor;
-use pl_tool_filesystem::{WriteBackend, WriteMode, WriteRequest};
-
-impl WriteBackend for MaiWorkspaceFileBackend {
-    type Error = PureError;
-    async fn write_text(&self, request: WriteRequest) -> std::result::Result<(), PureError> {
-        let path = self
-            .resolve_write(&request.path, request.cwd.as_deref())
-            .await?;
-        let (redirect, prefix) = match request.mode {
-            WriteMode::Create => (">", "set -C; "),
-            WriteMode::Append => (">>", ""),
-            WriteMode::Overwrite => {
-                return self
-                    .backend
-                    .write_bytes(&path, request.content.as_bytes())
-                    .await
-                    .map_err(|error| file_error("apply_patch", error));
-            }
-        };
-        let parent = Path::new(&path).parent().unwrap_or_else(|| Path::new("/"));
-        let encoded = base64::engine::general_purpose::STANDARD.encode(request.content);
-        let command = format!(
-            "mkdir -p -- {parent} && {{ {prefix}printf '%s' {encoded} | base64 -d {redirect} {path}; }}",
-            parent = shell_quote_word(&parent.to_string_lossy()),
-            encoded = shell_quote_word(&encoded),
-            path = shell_quote_word(&path),
-        );
-        let output = self
-            .backend
-            .exec(&command)
-            .await
-            .map_err(|error| file_error("write_file", error))?;
-        if output.status != 0 {
-            return Err(file_error("write_file", output.stderr));
-        }
-        Ok(())
-    }
-}
-
 impl PatchExecutor for MaiWorkspaceFileBackend {
     async fn execute_patch(
         &self,
@@ -86,10 +46,7 @@ impl PatchBackend for WorkspacePatch<'_> {
             .await
             .map_err(patch_error)?;
         self.backend
-            .stat_optional(StatRequest {
-                path: path.clone(),
-                cwd: None,
-            })
+            .stat_optional(&path)
             .await
             .map_err(patch_error)?
             .ok_or_else(|| PatchError::new(format!("文件不存在：{path}")))?;
@@ -115,10 +72,7 @@ impl PatchBackend for WorkspacePatch<'_> {
     async fn ensure_file<'a>(&'a self, path: &'a Path) -> PatchResult<()> {
         let stat = self
             .backend
-            .stat_optional(StatRequest {
-                path: self.display_path(path),
-                cwd: None,
-            })
+            .stat_optional(&self.display_path(path))
             .await
             .map_err(patch_error)?;
         if stat.is_some_and(|stat| stat.is_file) {
@@ -130,21 +84,20 @@ impl PatchBackend for WorkspacePatch<'_> {
 
     async fn read_to_string<'a>(&'a self, path: &'a Path) -> PatchResult<String> {
         self.backend
-            .read_text(WorkspaceFileReadRequest {
+            .read_bytes(WorkspaceFileReadBytesRequest {
                 path: self.display_path(path),
                 cwd: None,
+                max_bytes: None,
             })
             .await
             .map_err(patch_error)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(patch_error))
     }
 
     async fn read_optional_text<'a>(&'a self, path: &'a Path) -> PatchResult<Option<String>> {
         let stat = self
             .backend
-            .stat_optional(StatRequest {
-                path: self.display_path(path),
-                cwd: None,
-            })
+            .stat_optional(&self.display_path(path))
             .await
             .map_err(patch_error)?;
         match stat {
@@ -160,17 +113,16 @@ impl PatchBackend for WorkspacePatch<'_> {
     }
 
     async fn write_text<'a>(&'a self, path: &'a Path, content: &'a str) -> PatchResult<()> {
-        WriteBackend::write_text(
-            self.backend,
-            WriteRequest {
-                mode: WriteMode::Overwrite,
-                path: self.display_path(path),
-                cwd: None,
-                content: content.to_owned(),
-            },
-        )
-        .await
-        .map_err(patch_error)
+        let path = self
+            .backend
+            .resolve_write(&self.display_path(path), None)
+            .await
+            .map_err(patch_error)?;
+        self.backend
+            .backend
+            .write_bytes(&path, content.as_bytes())
+            .await
+            .map_err(patch_error)
     }
 
     async fn remove_file<'a>(&'a self, path: &'a Path) -> PatchResult<()> {

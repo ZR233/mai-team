@@ -14,7 +14,7 @@ pub(crate) fn with_initial_instructions(
 ) -> AgentBuilder {
     let runtime = crate::instructions::build_instructions(system_prompt, &[]);
     let runtime = runtime
-        .split_once("\n\n## MCP Tools")
+        .split_once("\n\n## MCP 工具")
         .map_or(runtime.as_str(), |(prompt, _)| prompt);
     builder = builder.system_prompt(runtime);
     if summary.review_run_id.is_some() {

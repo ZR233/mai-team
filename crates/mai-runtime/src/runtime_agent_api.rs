@@ -106,7 +106,7 @@ impl AgentRuntime {
         agent_id: AgentId,
         message: String,
         skill_mentions: Vec<String>,
-    ) -> Result<TurnId> {
+    ) -> Result<mai_protocol::InputId> {
         let agent = self.agent(agent_id).await?;
         let summary = agent.summary.read().await.clone();
         if summary.resource.state != AgentResourceState::Ready {
@@ -416,7 +416,7 @@ impl AgentRuntime {
         self: &Arc<Self>,
         agent_id: AgentId,
         message: String,
-    ) -> Result<TurnId> {
+    ) -> Result<mai_protocol::InputId> {
         self.send_message(agent_id, message, Vec::new()).await
     }
 
@@ -431,23 +431,70 @@ impl AgentRuntime {
         Ok(self.get_agent(agent_id).await?.summary)
     }
 
-    /// 等待一个 Thread 进入稳定状态并返回最近的终态 Turn。
-    ///
-    /// 稳定状态是“空闲”或“故障”：两者都表示当前已经没有可继续推进的执行，调用方必须
-    /// 从 typed 事实（例如最后一条终态 Turn）判断成败，而不是把故障当成仍在运行。取消令牌
-    /// 命中时返回 [`RuntimeError::TurnCancelled`]，不消费任何未返回的 Turn。
+    /// 等待指定受理输入，绝不从其他输入的轮次推断完成。
     pub(super) async fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &mai_protocol::InputId,
         cancellation_token: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
-        self.wait_thread_settled(agent_id, Some(cancellation_token))
-            .await?;
-        let last_turn = self
-            .completed_thread_turn(agent_id, None)
-            .await?
-            .map(|history| history.turn);
-        Ok(ThreadWaitOutcome { last_turn })
+        use any_agent::thread::{ThreadLifecycle, TurnState as CoreState, input::InputState};
+        let resident = self.ensure_thread(agent_id).await?;
+        let mut snapshots = resident.handle.subscribe();
+        loop {
+            let snapshot = tokio::select! {
+                biased;
+                () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
+                next = snapshots.next() => next.ok_or_else(|| RuntimeError::ThreadNotFound(agent_id.to_string()))?,
+            };
+            let turn = snapshot
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.input_id.as_ref() == Some(input_id));
+            let input = snapshot
+                .inputs
+                .iter()
+                .find(|entry| &entry.input.id == input_id)
+                .map(|entry| &entry.state)
+                .or_else(|| {
+                    snapshot
+                        .terminal_inputs
+                        .iter()
+                        .find(|entry| &entry.id == input_id)
+                        .map(|entry| &entry.state)
+                });
+            if matches!(input, Some(InputState::Discarded)) && turn.is_none() {
+                return Err(RuntimeError::TurnCancelled);
+            }
+            if turn.is_some_and(|turn| turn.state != CoreState::Running)
+                || (turn.is_none() && !matches!(input, Some(InputState::Pending)))
+            {
+                let history = tokio::select! {
+                    biased;
+                    () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
+                    history = self.completed_thread_turn_for_input(agent_id, input_id) => history?,
+                };
+                if let Some(history) = history {
+                    return Ok(ThreadWaitOutcome {
+                        last_turn: Some(history.turn),
+                    });
+                }
+                if turn.is_none() && input.is_none() {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "找不到已受理输入 {input_id}"
+                    )));
+                }
+            }
+            if snapshot.lifecycle == ThreadLifecycle::Closed {
+                return Err(RuntimeError::ThreadNotFound(agent_id.to_string()));
+            }
+            if thread_projection::status(&snapshot) == ThreadStatus::Faulted {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "输入 {input_id} 未完成：Thread 已故障"
+                )));
+            }
+        }
     }
 
     /// 订阅一个驻留 Thread，直到它空闲或故障；取消令牌命中则立即返回取消。
@@ -509,16 +556,14 @@ impl AgentRuntime {
     }
 }
 
-/// 一次“等待到稳定”的 canonical 结果。
-///
-/// 最近一条已提交的终态 Turn（core typed 投影，不从工具文本猜测）。
+/// 指定输入所对应的已提交终态轮次（core typed 投影）。
 pub(crate) struct ThreadWaitOutcome {
     /// 最近一条终态 Turn；没有可读终态时为 `None`。
     pub last_turn: Option<Turn>,
 }
 
 impl ThreadWaitOutcome {
-    /// 最近一条终态 Turn 是否被取消。
+    /// 对应的终态 Turn 是否被取消。
     pub(crate) fn last_turn_cancelled(&self) -> bool {
         matches!(
             self.last_turn.as_ref().map(|turn| &turn.state),

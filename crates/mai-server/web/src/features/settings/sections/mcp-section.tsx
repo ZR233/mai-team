@@ -87,24 +87,24 @@ export function McpSection() {
 
   return (
     <>
-      <SettingsHeader title="MCP Servers" description="Built-in and custom tool servers reconciled by the PL generation runtime." status={<Badge variant="outline">{servers.filter((server) => server.enabled).length} enabled</Badge>} />
+      <SettingsHeader title="MCP Servers" status={<Badge variant="outline">{servers.filter((server) => server.enabled).length} enabled</Badge>} />
       <SettingsBody>
         <section className="overflow-hidden rounded-lg border">
           <div className="flex items-center justify-between gap-3 border-b px-4 py-3">
-            <div><h2 className="text-sm font-semibold">Built-in services</h2><p className="text-xs text-muted-foreground">Identity and endpoint are owned by PL; Mai controls availability.</p></div>
+            <h2 className="text-sm font-semibold">Built-in services</h2>
             <Button variant="outline" disabled={recheck.isPending} onClick={() => recheck.mutate()}>{recheck.isPending ? <Spinner data-icon="inline-start" /> : <RefreshCw data-icon="inline-start" />} Recheck</Button>
           </div>
-          {builtins.length === 0 ? <EmptyState title="No built-in services" description="PL did not publish any built-in MCP descriptors." /> : <Table><TableHeader><TableRow><TableHead>Service</TableHead><TableHead>Availability</TableHead><TableHead>Runtime</TableHead><TableHead className="text-right">Enabled</TableHead></TableRow></TableHeader><TableBody>
+          {builtins.length === 0 ? <EmptyState title="No built-in services" /> : <Table><TableHeader><TableRow><TableHead>Service</TableHead><TableHead>Availability</TableHead><TableHead>Runtime</TableHead><TableHead className="text-right">Enabled</TableHead></TableRow></TableHeader><TableBody>
             {builtins.map((server) => <TableRow key={server.descriptor.id}><TableCell><ServerIdentity server={server} /></TableCell><TableCell><StatusBadge status={server.availability} /></TableCell><TableCell><ServerRuntime server={server} /></TableCell><TableCell className="text-right"><Switch aria-label={`Enable ${server.descriptor.id}`} checked={server.enabled} onCheckedChange={(checked: boolean) => void toggleBuiltin(server.descriptor.id, checked)} /></TableCell></TableRow>)}
           </TableBody></Table>}
         </section>
 
         <section className="mt-6 overflow-hidden rounded-lg border">
           <div className="flex items-center justify-between gap-3 border-b px-4 py-3">
-            <div><h2 className="text-sm font-semibold">Custom servers</h2><p className="text-xs text-muted-foreground">Stdio runs in the agent container; Streamable HTTP connects from Mai.</p></div>
+            <h2 className="text-sm font-semibold">Custom servers</h2>
             <Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add server</Button>
           </div>
-          {custom.length === 0 ? <EmptyState title="No custom MCP servers" description="Add an agent, project, or system-scoped server." /> : <Table><TableHeader><TableRow><TableHead>Server</TableHead><TableHead>Scope</TableHead><TableHead>Availability</TableHead><TableHead className="w-24 text-right">Actions</TableHead></TableRow></TableHeader><TableBody>
+          {custom.length === 0 ? <EmptyState title="No custom MCP servers" /> : <Table><TableHeader><TableRow><TableHead>Server</TableHead><TableHead>Scope</TableHead><TableHead>Availability</TableHead><TableHead className="w-24 text-right">Actions</TableHead></TableRow></TableHeader><TableBody>
             {custom.map((server) => <TableRow key={server.descriptor.id}><TableCell><ServerIdentity server={server} /></TableCell><TableCell><Badge variant="outline">{server.config?.scope}</Badge></TableCell><TableCell><StatusBadge status={server.availability} /></TableCell><TableCell><div className="flex justify-end gap-1"><Button size="icon" variant="ghost" aria-label={`Edit ${server.descriptor.id}`} onClick={() => setEditing(server)}><Pencil data-icon="inline-start" /></Button><AlertDialog><AlertDialogTrigger asChild><Button size="icon" variant="ghost" aria-label={`Delete ${server.descriptor.id}`}><Trash2 data-icon="inline-start" /></Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {server.descriptor.id}?</AlertDialogTitle><AlertDialogDescription>This removes the server from future agent MCP generations. Active turns keep their current lease.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => void remove(server.descriptor.id)}>Delete server</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog></div></TableCell></TableRow>)}
           </TableBody></Table>}
         </section>
@@ -162,8 +162,8 @@ function McpEditor({ server, onClose, onSave }: { server: McpServerAggregate | n
       <FormField label="Bearer token env"><Input value={form.bearerTokenEnv} onChange={(event) => setForm({ ...form, bearerTokenEnv: event.target.value })} /></FormField>
     </div>
     <div className="grid gap-3 sm:grid-cols-2">
-      <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Enabled</FieldTitle><FieldDescription>Expose this server to eligible agents.</FieldDescription></FieldContent><Switch aria-label="Enable MCP server" checked={form.enabled} onCheckedChange={(enabled: boolean) => setForm({ ...form, enabled })} /></Field>
-      <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Required</FieldTitle><FieldDescription>Block provisioning when connection fails.</FieldDescription></FieldContent><Switch aria-label="Require MCP server" checked={form.required} onCheckedChange={(required: boolean) => setForm({ ...form, required })} /></Field>
+      <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Enabled</FieldTitle></FieldContent><Switch aria-label="Enable MCP server" checked={form.enabled} onCheckedChange={(enabled: boolean) => setForm({ ...form, enabled })} /></Field>
+      <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Required</FieldTitle><FieldDescription>Blocks provisioning if unavailable.</FieldDescription></FieldContent><Switch aria-label="Require MCP server" checked={form.required} onCheckedChange={(required: boolean) => setForm({ ...form, required })} /></Field>
     </div>
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
   </FieldGroup><DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button><Button disabled={saving} onClick={() => void save()}>{saving && <Spinner data-icon="inline-start" />} Save server</Button></DialogFooter></DialogContent></Dialog>

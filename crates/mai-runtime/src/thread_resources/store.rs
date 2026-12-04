@@ -132,6 +132,19 @@ impl ResourceReader for MaiResourceStore {
         reference: ResourceReference,
         cancellation: CancellationToken,
     ) -> Result<Arc<[u8]>, ResourceReadError> {
+        self.verified_resource(reference, cancellation)
+            .await
+            .map(|(_, bytes)| bytes)
+    }
+}
+
+impl MaiResourceStore {
+    /// 只为已授权的资源引用返回通过长度和摘要检查的本地 CAS 路径。
+    pub(crate) async fn verified_resource(
+        &self,
+        reference: ResourceReference,
+        cancellation: CancellationToken,
+    ) -> Result<(PathBuf, Arc<[u8]>), ResourceReadError> {
         if cancellation.is_cancelled() {
             return Err(ResourceReadError::Cancelled);
         }
@@ -173,12 +186,12 @@ impl ResourceReader for MaiResourceStore {
         }
 
         let bytes = tokio::fs::read(&canonical).await;
-        let bytes = bytes.map_err(|source| unavailable(io_error(canonical, source)))?;
+        let bytes = bytes.map_err(|source| unavailable(io_error(canonical.clone(), source)))?;
         if cancellation.is_cancelled() {
             return Err(ResourceReadError::Cancelled);
         }
         reference.verify(&bytes)?;
-        Ok(Arc::from(bytes))
+        Ok((canonical, Arc::from(bytes)))
     }
 }
 

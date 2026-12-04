@@ -162,24 +162,28 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
 
     fn recover_expired_project_review_jobs(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<usize>> + Send;
 
     /// 归档 lease 已失效且仍由非终态 Job 持有的 Run，再恢复 Job ownership。
     fn archive_expired_project_review_runs(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<usize>> + Send;
 
     /// 释放 lease 已失效的终态 Job 对已归档 Run 遗留的 ownership。
     fn release_expired_archived_terminal_project_review_ownership(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<usize>> + Send;
 
     /// 结束 lease 已失效且 Job 已终态的 active Run，恢复跨表生命周期不变量。
     fn recover_expired_terminal_project_review_runs(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<usize>> + Send;
 
@@ -229,20 +233,21 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
 }
 
 pub(crate) async fn start_enabled_project_review_workers(ops: impl ProjectReviewWorkerOps) {
-    let recovered_at = Utc::now();
-    let recovery = match recover_expired_project_review_lifecycles(&ops, recovered_at).await {
-        Ok(recovery) => recovery,
-        Err(error) => {
-            tracing::error!("failed to recover expired Review lifecycles: {error}");
-            return;
+    let projects = ops.project_ids().await;
+    futures::future::join_all(projects.into_iter().map(|project_id| {
+        let ops = ops.clone();
+        async move {
+            // 各项目各自恢复；不可用的历史不能阻塞其它项目启动。
+            match recover_expired_project_review_lifecycles(&ops, project_id, Utc::now()).await {
+                Ok(recovery) => recovery.log(),
+                Err(error) => tracing::warn!(%project_id, %error, "项目审查启动恢复失败"),
+            }
+            if let Err(error) = start_project_review_loop_if_ready(ops, project_id).await {
+                tracing::warn!(%project_id, %error, "启动项目审查 worker 失败");
+            }
         }
-    };
-    recovery.log();
-    for project_id in ops.project_ids().await {
-        if let Err(err) = start_project_review_loop_if_ready(ops.clone(), project_id).await {
-            tracing::warn!(project_id = %project_id, "failed to start project review loop: {err}");
-        }
-    }
+    }))
+    .await;
 }
 
 #[derive(Default)]
@@ -273,19 +278,21 @@ impl ProjectReviewRecoverySummary {
 
 async fn recover_expired_project_review_lifecycles(
     ops: &impl ProjectReviewWorkerOps,
+    project_id: ProjectId,
     recovered_at: DateTime<Utc>,
 ) -> Result<ProjectReviewRecoverySummary> {
+    // Run 的永久历史缺失由过期恢复持久隔离；此处的错误仍然是应重试的存储或所有权故障。
     let terminal_runs = ops
-        .recover_expired_terminal_project_review_runs(recovered_at)
+        .recover_expired_terminal_project_review_runs(project_id, recovered_at)
         .await?;
     let active_runs = ops
-        .archive_expired_project_review_runs(recovered_at)
+        .archive_expired_project_review_runs(project_id, recovered_at)
         .await?;
     let terminal_ownership = ops
-        .release_expired_archived_terminal_project_review_ownership(recovered_at)
+        .release_expired_archived_terminal_project_review_ownership(project_id, recovered_at)
         .await?;
     let jobs = ops
-        .recover_expired_project_review_jobs(recovered_at)
+        .recover_expired_project_review_jobs(project_id, recovered_at)
         .await?;
     Ok(ProjectReviewRecoverySummary {
         terminal_runs,
@@ -395,6 +402,13 @@ pub(crate) async fn stop_project_review_loop(
     if let Some(reviewer_id) = reviewer_id {
         reviewer_ids.insert(reviewer_id);
     }
+    let targets = ops
+        .load_active_project_review_runs(project_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|run| Some((run.reviewer_agent_id?, run.accepted_input_id()?.to_owned())))
+        .collect::<Vec<_>>();
     let _ = ops
         .cancel_active_project_review_runs(project_id, None)
         .await;
@@ -402,7 +416,14 @@ pub(crate) async fn stop_project_review_loop(
     // 项目可见的 review 终态，不能静默当作清理成功。已经删除过的 reviewer 视为幂等完成。
     let mut reviewer_cleanup_failures = Vec::new();
     for reviewer_id in reviewer_ids {
-        if let Ok(Some(turn_id)) = ops.agent_current_turn(reviewer_id).await {
+        let mut cancelled_input = false;
+        for (agent, input_id) in &targets {
+            if *agent == reviewer_id {
+                cancelled_input = true;
+                let _ = ops.cancel_agent_turn(reviewer_id, input_id.clone()).await;
+            }
+        }
+        if !cancelled_input && let Ok(Some(turn_id)) = ops.agent_current_turn(reviewer_id).await {
             let _ = ops.cancel_agent_turn(reviewer_id, turn_id).await;
         }
         match ops.delete_agent(reviewer_id).await {
@@ -554,7 +575,8 @@ async fn run_project_review_pool_worker(
         }
 
         let claimed_at = Utc::now();
-        match recover_expired_project_review_lifecycles(&ops.ops, claimed_at).await {
+        match recover_expired_project_review_lifecycles(&ops.ops, ops.project_id, claimed_at).await
+        {
             Ok(recovery) => recovery.log(),
             Err(err) => {
                 tracing::warn!(project_id = %ops.project_id, "failed to recover expired Review lifecycles: {err}");
@@ -1293,11 +1315,12 @@ mod tests {
 
         async fn recover_expired_project_review_jobs(
             &self,
+            project_id: mai_protocol::ProjectId,
             now: chrono::DateTime<chrono::Utc>,
         ) -> crate::Result<usize> {
             let mut jobs = self.review_jobs.lock().await;
             let mut recovered = 0;
-            for job in jobs.iter_mut() {
+            for job in jobs.iter_mut().filter(|job| job.project_id == project_id) {
                 let lease_expired = job
                     .lease_expires_at
                     .is_none_or(|expires_at| expires_at <= now);
@@ -1347,6 +1370,7 @@ mod tests {
 
         async fn archive_expired_project_review_runs(
             &self,
+            _project_id: mai_protocol::ProjectId,
             _now: chrono::DateTime<chrono::Utc>,
         ) -> crate::Result<usize> {
             Ok(0)
@@ -1354,6 +1378,7 @@ mod tests {
 
         async fn release_expired_archived_terminal_project_review_ownership(
             &self,
+            _project_id: mai_protocol::ProjectId,
             _now: chrono::DateTime<chrono::Utc>,
         ) -> crate::Result<usize> {
             Ok(0)
@@ -1361,6 +1386,7 @@ mod tests {
 
         async fn recover_expired_terminal_project_review_runs(
             &self,
+            _project_id: mai_protocol::ProjectId,
             _now: chrono::DateTime<chrono::Utc>,
         ) -> crate::Result<usize> {
             Ok(0)
@@ -2773,6 +2799,7 @@ mod tests {
             attempt_index: 1,
             project_id,
             reviewer_agent_id,
+            input_id: None,
             turn_id,
             started_at: now(),
             finished_at: None,

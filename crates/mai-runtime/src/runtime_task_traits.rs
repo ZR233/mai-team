@@ -113,7 +113,11 @@ impl tasks::TaskWorkflowOps for Arc<AgentRuntime> {
         AgentRuntime::create_task_phase_agent(self, parent_agent_id, role, name).await
     }
 
-    async fn start_agent_turn(&self, agent_id: AgentId, message: String) -> Result<TurnId> {
+    async fn start_agent_turn(
+        &self,
+        agent_id: AgentId,
+        message: String,
+    ) -> Result<mai_protocol::InputId> {
         AgentRuntime::start_agent_turn(self, agent_id, message).await
     }
 
@@ -163,7 +167,7 @@ impl tasks::TaskArtifactOps for AgentRuntime {
 
 impl tasks::TaskCreateOps for Arc<AgentRuntime> {
     async fn planner_model(&self) -> Result<AgentModelPreference> {
-        Ok(self.resolve_role_agent_model(AgentRole::Planner).await?)
+        self.resolve_role_agent_model(AgentRole::Planner).await
     }
 
     async fn create_task_planner_agent(

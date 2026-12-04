@@ -1,163 +1,116 @@
-/**
- * 时间轴投影：ThreadItem[] → TimelineEntry[]。
- *
- * 核心规则（Codex 风格）：同一 turn 内连续的工具调用合并为一个
- * toolGroup 条目；任何可见的非工具条目（文字、思考、计划、技能激活）
- * 或 turn 边界都会打断分组。连续段长度为 1 时退化为单个 tool 条目。
- *
- * key 从条目 id 派生且流式更新期间稳定，保证分组折叠状态不被 React 重置。
- */
-
-import type { ThreadItem } from "@/events/thread-events.generated"
+import type { ThreadItem, TimelineRole } from "@/events/thread-events.generated"
 
 import { formatDuration } from "./duration"
-import { buildToolActivity, isFailedOutcome, type ToolActivity, type ToolCallItem } from "./tool-activity"
+import { buildToolActivity, isFailedOutcome, type ToolActivity } from "./tool-activity"
+
+export type ReasoningItem = ThreadItem & { state: Extract<ThreadItem["state"], { kind: "thinking" }> }
+export interface WorkMember {
+  item: ThreadItem
+  tool?: ToolActivity
+  children: WorkMember[]
+}
+
+export interface WorkGroup {
+  members: WorkMember[]
+  count: number
+  duration: string | null
+  failedCount: number
+  active: boolean
+  reasoningActive: boolean
+}
 
 export type TimelineEntry =
   | { kind: "item"; key: string; item: ThreadItem }
-  | { kind: "tool"; key: string; activity: ToolActivity }
-  | { kind: "toolGroup"; key: string; group: ToolActivityGroup }
-  | { kind: "reasoningGroup"; key: string; group: ReasoningActivityGroup }
+  | { kind: "workGroup"; key: string; group: WorkGroup }
 
-export interface ToolActivityGroup {
-  activities: ToolActivity[]
-  /** "Used 4 tools" / "Using 4 tools"。 */
-  countLabel: string
-  /** 分组整体时长；仍有工具在运行时为 null。 */
-  durationLabel: string | null
-  active: boolean
-  failedCount: number
-}
-
-export type ReasoningItem = ThreadItem & { state: Extract<ThreadItem["state"], { kind: "thinking" }> }
-
-export interface ReasoningActivityGroup {
-  items: ReasoningItem[]
-  latestSummary: string | null
-  durationLabel: string | null
-  active: boolean
-}
-
-export function buildTimelineEntries(items: ThreadItem[]): TimelineEntry[] {
+export function buildTimelineEntries(items: readonly ThreadItem[]): TimelineEntry[] {
   const entries: TimelineEntry[] = []
-  let pendingTools: ToolCallItem[] = []
-  let pendingReasoning: ReasoningItem[] = []
-
-  const flushTools = () => {
-    if (pendingTools.length === 0) return
-    const [first] = pendingTools
-    if (pendingTools.length === 1) {
-      entries.push({ kind: "tool", key: first.id, activity: buildToolActivity(first) })
-    } else {
-      entries.push({ kind: "toolGroup", key: `tool-group:${first.id}`, group: buildToolActivityGroup(pendingTools) })
-    }
-    pendingTools = []
+  let pending: ThreadItem[] = []
+  const flush = () => {
+    if (pending.length === 0) return
+    entries.push({ kind: "workGroup", key: `work:${pending[0].id}`, group: workGroup(pending) })
+    pending = []
   }
 
-  const flushReasoning = () => {
-    if (pendingReasoning.length === 0) return
-    const [first] = pendingReasoning
-    entries.push({
-      kind: "reasoningGroup",
-      key: `reasoning-group:${first.id}`,
-      group: buildReasoningActivityGroup(pendingReasoning),
-    })
-    pendingReasoning = []
-  }
-
-  const ordered = [...items].sort((left, right) => left.ordinal - right.ordinal || left.id.localeCompare(right.id))
-  for (const item of ordered) {
-    if (!isVisibleItem(item)) continue
-    const currentTurnId = pendingTools[0]?.turnId
-    // 只有与当前待分组段同 turn 的 toolCall 才能继续并入。
-    if (isToolCallItem(item) && (currentTurnId === undefined || item.turnId === currentTurnId)) {
-      flushReasoning()
-      pendingTools.push(item)
-      continue
-    }
-    flushTools()
-    if (isToolCallItem(item)) {
-      flushReasoning()
-      pendingTools.push(item)
-    } else if (isReasoningItem(item)) {
-      const reasoningTurnId = pendingReasoning[0]?.turnId
-      if (reasoningTurnId !== undefined && item.turnId !== reasoningTurnId) flushReasoning()
-      pendingReasoning.push(item)
-    } else {
-      flushReasoning()
-      entries.push({ kind: "item", key: item.id, item })
+  for (const item of [...items].sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id))) {
+    switch (timelineRole(item)) {
+      case "hidden": break
+      case "work": pending.push(item); break
+      case "boundary":
+        flush()
+        entries.push({ kind: "item", key: `item:${item.id}`, item })
+        break
     }
   }
-  flushTools()
-  flushReasoning()
-
+  flush()
   return entries
 }
 
-function isToolCallItem(item: ThreadItem): item is ToolCallItem {
-  return item.state.kind === "tool"
-}
-
-function isReasoningItem(item: ThreadItem): item is ReasoningItem {
-  return item.state.kind === "thinking"
-}
-
-function isVisibleItem(item: ThreadItem): boolean {
-  switch (item.state.kind) {
+function timelineRole(item: ThreadItem): TimelineRole {
+  const role = item.timelineRole
+  if (role === "hidden" || role === "work" || role === "boundary") return role
+  switch (item.state?.kind) {
     case "agent":
-    case "turn":
-    case "inference":
-    case "raw":
     case "file":
-    case "contextCompaction":
-      return false
-    case "thinking":
-      return [...(item.state.data.summary ?? []), ...(item.state.data.content ?? [])].some((part) => part.trim().length > 0)
-    case "text":
     case "skill":
-    case "tool":
-      return true
+    case "thinking":
+    case "tool": return "work"
+    case "inference":
+    case "turn": return "hidden"
+    case "contextCompaction":
+    case "raw":
+    case "text": return "boundary"
   }
+  return "boundary"
 }
 
-function buildReasoningActivityGroup(items: ReasoningItem[]): ReasoningActivityGroup {
-  const active = items.some((item) => !isTerminalItem(item))
-  const startedAt = Math.min(...items.map((item) => item.createdAt))
-  const endedAt = Math.max(...items.map((item) => item.updatedAt))
-  return {
-    items: [...items],
-    latestSummary: [...items]
-      .reverse()
-      .flatMap((item) => [...(item.state.data.summary ?? [])].reverse())
-      .map((summary) => summary.trim())
-      .find(Boolean) ?? null,
-    durationLabel: active ? null : formatDuration(startedAt, endedAt),
-    active,
+export function reasoningPreview(item: ReasoningItem) {
+  const summary = [...(Array.isArray(item.state.data?.summary) ? item.state.data.summary : [])].reverse().find((part) => typeof part === "string" && part.trim())
+  return summary?.split(/\r?\n/).reverse().find((line) => line.trim())?.trim() ?? ""
+}
+
+function workGroup(items: ThreadItem[]): WorkGroup {
+  const members: WorkMember[] = items.map((item) => ({
+    item,
+    tool: item.state?.kind === "tool" ? buildToolActivity({ ...item, state: item.state }) : undefined,
+    children: [],
+  }))
+  // 只关联同一组中身份唯一的 Program；跨边界、歧义或循环均保持原位。
+  const parents = new Map<string, WorkMember | null>()
+  for (const member of members) {
+    if (member.tool?.contract !== "builtin.run_code@3") continue
+    for (const id of member.tool.callIds) parents.set(id, parents.has(id) ? null : member)
   }
-}
-
-function isTerminalItem(item: ReasoningItem): boolean {
-  return item.state.data.lifecycle.kind !== "streaming"
-}
-
-function buildToolActivityGroup(items: ToolCallItem[]): ToolActivityGroup {
-  const activities = items.map(buildToolActivity)
-  const active = activities.some((activity) => activity.outcome === "active")
-  const failedCount = activities.filter((activity) => isFailedOutcome(activity.outcome)).length
-  const count = activities.length
-  const countLabel = `${active ? "Using" : "Used"} ${count} tool${count === 1 ? "" : "s"}`
-
-  return {
-    activities,
-    countLabel,
-    durationLabel: active ? null : groupDuration(items),
-    active,
-    failedCount,
+  const parentOf = new Map<WorkMember, WorkMember>()
+  for (const member of members) {
+    const id = member.tool?.parentToolCallId
+    const parent = id && parents.get(id)
+    if (parent && parent !== member) parentOf.set(member, parent)
   }
-}
+  const roots = members.filter((member) => {
+    const parent = parentOf.get(member)
+    if (!parent) return true
+    const seen = new Set([member])
+    for (let cursor: WorkMember | undefined = parent; cursor; cursor = parentOf.get(cursor)) {
+      if (seen.has(cursor)) return true
+      seen.add(cursor)
+    }
+    parent.children.push(member)
+    return false
+  })
 
-function groupDuration(items: ToolCallItem[]): string | null {
-  const startedAt = Math.min(...items.map((item) => item.createdAt))
-  const endedAt = Math.max(...items.map((item) => item.updatedAt))
-  return formatDuration(startedAt, endedAt)
+  const reasoningActive = items.some((item) => item.state?.kind === "thinking" && item.state.data?.lifecycle?.kind === "streaming")
+  const active = reasoningActive || members.some((member) => {
+    const state = member.item.state
+    return member.tool?.outcome === "active" || (state?.kind === "agent" && ["queued", "running"].includes(state.data?.state?.kind))
+  })
+  const failedCount = members.filter(({ item, tool }) => {
+    if (tool) return isFailedOutcome(tool.outcome)
+    const state = item.state
+    return (state?.kind === "agent" && state.data?.state?.kind === "failed")
+      || (state?.kind === "thinking" && state.data?.lifecycle?.kind === "failed")
+  }).length
+  const start = items.reduce((value, item) => Math.min(value, item.createdAt), Infinity)
+  const end = items.reduce((value, item) => Math.max(value, item.updatedAt), -Infinity)
+  return { members: roots, count: items.length, failedCount, active, reasoningActive, duration: active ? null : formatDuration(start, end) }
 }

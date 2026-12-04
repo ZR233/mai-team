@@ -24,6 +24,8 @@ pl-agent-tool = { workspace = true, features = ["typed"] }
 pl-output.workspace = true
 pl-patch.workspace = true
 pl-skill-core.workspace = true
+pl-tool.workspace = true
+pl-tool-lua.workspace = true
 pl-tool-command.workspace = true
 pl-tool-filesystem.workspace = true
 pl-tool-git.workspace = true

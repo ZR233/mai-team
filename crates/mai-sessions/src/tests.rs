@@ -1,4 +1,5 @@
-mod save_gate;
+#[cfg(target_os = "linux")]
+mod process_observation;
 
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
@@ -8,11 +9,8 @@ use any_agent::{
     model::InferenceBillingRecord,
     thread::{
         HistoryExport, ThreadEffectBatch, ThreadSnapshot, ToolDelivery, ToolDeliveryTarget,
-        ToolOutcome, TurnRecord, TurnState,
-        cold::OutputRepair,
-        current::RuntimeEpoch,
-        inbox::ThreadMessage,
-        task::{TaskRecord, TaskStatus},
+        ToolOutcome, TurnRecord, TurnState, cold::OutputRepair, current::RuntimeEpoch,
+        inbox::ThreadMessage, task::TaskRecord,
     },
     tool::ToolOutput,
 };
@@ -400,19 +398,12 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
     let lock = paths.writer().unwrap();
     archive::initialize(&paths).unwrap();
     let epoch = RuntimeEpoch::new();
-    let task = TaskRecord {
-        id: "task:original".into(),
-        parent_call_id: None,
-        invocation: None,
-        call_id: "original".into(),
-        tool_id: "exec".into(),
-        turn_id: "turn".into(),
-        revision: 2,
-        status: TaskStatus::Succeeded,
-        cancel_requested: false,
-        acknowledgement: None,
-        started_sequence: Some(1),
-    };
+    // 旧归档中的 TaskRecord 没有新版的进程观察或调度字段。
+    let task: TaskRecord = serde_json::from_value(serde_json::json!({
+        "id": "task:original", "callId": "original", "toolId": "exec",
+        "turnId": "turn", "revision": 2, "status": "succeeded", "startedSequence": 1
+    }))
+    .unwrap();
     let delivery = ToolDelivery {
         target: ToolDeliveryTarget::CallResult,
         call_id: task.call_id.clone(),
@@ -504,6 +495,30 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         output_claim: None,
     };
     archive::append(&paths, epoch, 0, &repair).unwrap();
+    let later = TurnRecord {
+        turn_id: "later-turn".into(),
+        input_id: Some("later-input".into()),
+        ..turn.clone()
+    };
+    archive::append(
+        &paths,
+        epoch,
+        0,
+        &HistoryExport {
+            effect: Arc::new(ThreadEffectBatch {
+                thread_id: id.to_string(),
+                sequence: 3,
+                turn: Some(later.clone()),
+                ..Default::default()
+            }),
+            state: ThreadSnapshot {
+                commit_sequence: 3,
+                ..Default::default()
+            },
+            output_claim: None,
+        },
+    )
+    .unwrap();
     drop(lock);
 
     let result = stores.tool_task(id, &task.call_id).await.unwrap().unwrap();
@@ -521,14 +536,24 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
             .unwrap(),
         Some(reference)
     );
-    assert_eq!(
-        stores.latest_completed_turn(id).await.unwrap(),
-        Some(turn.clone())
-    );
+    assert_eq!(stores.latest_completed_turn(id).await.unwrap(), Some(later));
     assert_eq!(
         stores.completed_turn(id, &turn.turn_id).await.unwrap(),
         Some(turn.clone())
     );
+    let reader = stores.read(id).await.unwrap();
+    assert_eq!(
+        reader.completed_turn_for_input("input").await.unwrap(),
+        Some(turn.clone())
+    );
+    assert_eq!(
+        reader
+            .completed_turn_for_input(&turn.turn_id)
+            .await
+            .unwrap(),
+        None
+    );
+    drop(reader);
     assert!(stores.delete(id).await.unwrap());
     assert_eq!(
         stores.billing(id).await.unwrap().as_slice(),

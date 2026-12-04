@@ -18,6 +18,7 @@ pub(crate) const REVIEW_MODE_CONTENT: &str = r#"# Review 模式
 - 当前会话禁止创建、委派或等待子代理；所有审查工作都由当前 Reviewer 完成。
 - 只报告当前 head 仍然成立的问题，明确严重度、位置、影响与可执行的修复方向。
 - 没有阻塞问题时明确说明；不得为了产生结论而臆造问题。
+- 审查过程包含多阶段调用时，在发起工具调用的同一轮回复中用 1–3 句简明可见文本同步阶段进展（如初始化与 Skill 激活、CI 与 diff 初筛、核心代码核验与测试前后、汇总提交前）；不要输出字面 `<commentary>`/`<final>` 标签，也不要把过程说明作为无工具调用的结束回复发出。
 - Review 的外部提交、回执和最终状态由 mai 产品流程负责，不要绕过该流程直接写入 GitHub。
 "#;
 
@@ -36,5 +37,7 @@ mod tests {
         assert!(REVIEW_MODE_CONTENT.contains("调用 `skill_view`"));
         assert!(REVIEW_MODE_CONTENT.contains("`rust-code-quality` 时必须先加载"));
         assert!(REVIEW_MODE_CONTENT.contains("目录存在或工具可见不等于技能已加载"));
+        assert!(REVIEW_MODE_CONTENT.contains("用 1–3 句简明可见文本同步阶段进展"));
+        assert!(REVIEW_MODE_CONTENT.contains("不要把过程说明作为无工具调用的结束回复发出"));
     }
 }

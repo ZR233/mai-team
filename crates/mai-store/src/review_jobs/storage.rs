@@ -127,6 +127,34 @@ pub(super) fn load_first_reviewer_owned_active_job(
         .optional()?)
 }
 
+/// 旧版本可能留下已经不存在的 reviewer。只修复本项目无有效租约的活动任务，
+/// 不清除历史 Run 的身份，不写提交意图或回执，也不推进任务状态。
+pub(super) fn detach_missing_reviewers(
+    connection: &Connection,
+    project_id: ProjectId,
+    now: &str,
+) -> Result<()> {
+    connection.execute(
+        "UPDATE project_review_jobs AS job SET reviewer_agent_id = NULL
+         WHERE project_id = ?1 AND reviewer_agent_id IS NOT NULL
+           AND (lease_expires_at IS NULL OR lease_expires_at <= ?2)
+           AND status IN ('queued','preparing','running','retry_waiting','submission_pending','reconciling')
+           AND NOT EXISTS (SELECT 1 FROM agents WHERE id = job.reviewer_agent_id)",
+        params![project_id.to_string(), now],
+    )?;
+    Ok(())
+}
+
+/// reviewer 的 Job 归属与 Agent 删除在同一事务移除；Run 保留用于计费和历史。
+pub(crate) fn detach_deleted_reviewer(connection: &Connection, reviewer_id: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE project_review_jobs SET reviewer_agent_id = NULL WHERE reviewer_agent_id = ?1
+         AND status IN ('queued','preparing','running','retry_waiting','submission_pending','reconciling')",
+        [reviewer_id],
+    )?;
+    Ok(())
+}
+
 pub(super) fn project_review_job_record(row: &Row<'_>) -> rusqlite::Result<ProjectReviewJobRecord> {
     Ok(ProjectReviewJobRecord {
         id: row.get(0)?,
@@ -179,6 +207,7 @@ pub(crate) fn project_review_run_summary_record(
         history_status: row.get(16)?,
         history_archive_id: row.get(17)?,
         history_archived_at: row.get(18)?,
+        input_id: row.get(19)?,
     })
 }
 

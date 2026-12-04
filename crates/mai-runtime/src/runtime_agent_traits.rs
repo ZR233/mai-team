@@ -211,22 +211,36 @@ impl agents::AgentObservabilityOps for AgentRuntime {
         agent_id: AgentId,
         call_id: &str,
         selection: agents::ArtifactSelection<'_>,
-    ) -> Result<Option<ToolOutputArtifactInfo>> {
+    ) -> Result<Option<(ToolOutputArtifactInfo, PathBuf)>> {
         if let Some(resident) = self.resident_thread(agent_id) {
             crate::session_history::flush_resident_history(&resident).await?;
         }
         let reader = self.session_history.read(agent_id).await?;
-        agents::find_tool_output_artifact(&reader, agent_id, call_id, selection).await
-    }
-
-    fn tool_output_artifact_file_path(
-        &self,
-        agent_id: AgentId,
-        call_id: &str,
-        artifact_id: &str,
-        name: &str,
-    ) -> PathBuf {
-        AgentRuntime::tool_output_artifact_file_path(self, agent_id, call_id, artifact_id, name)
+        if let Some((artifact, reference)) =
+            agents::find_command_output_artifact(&reader, call_id, selection).await?
+        {
+            let store = crate::thread_resources::MaiResourceStore::new(
+                crate::thread_resources::thread_resources_root(&self.artifact_files_root),
+            );
+            let (path, _) = store
+                .verified_resource(reference, CancellationToken::new())
+                .await
+                .map_err(|error| RuntimeError::InvalidInput(format!("命令归档不可读：{error}")))?;
+            return Ok(Some((artifact, path)));
+        }
+        Ok(
+            agents::find_tool_output_artifact(&reader, agent_id, call_id, selection)
+                .await?
+                .map(|artifact| {
+                    let path = self.tool_output_artifact_file_path(
+                        agent_id,
+                        &artifact.call_id,
+                        &artifact.id,
+                        &artifact.name,
+                    );
+                    (artifact, path)
+                }),
+        )
     }
 }
 

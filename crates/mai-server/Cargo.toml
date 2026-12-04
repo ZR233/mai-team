@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 any-agent.workspace = true
+pl-tool.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

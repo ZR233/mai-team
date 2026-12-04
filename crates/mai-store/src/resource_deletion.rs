@@ -11,6 +11,7 @@ pub(crate) async fn delete_agent(store: &MaiStore, agent_id: AgentId) -> Result<
         let id = agent_id.to_string();
         tx.execute("DELETE FROM reference_apply_operations WHERE agent_id=?1", [&id])?;
         tx.execute("DELETE FROM agent_reference_bindings WHERE agent_id=?1", [&id])?;
+        crate::review_jobs::storage::detach_deleted_reviewer(&tx, &id)?;
         tx.execute("DELETE FROM agents WHERE id=?1", [&id])?;
         tx.execute("INSERT INTO retired_agent_sessions(agent_id,retired_at) VALUES(?1,?2) ON CONFLICT(agent_id) DO UPDATE SET retired_at=excluded.retired_at", params![id,Utc::now().to_rfc3339()])?;
         tx.execute("DELETE FROM agent_log_entries WHERE agent_id=?1", [&id])?;

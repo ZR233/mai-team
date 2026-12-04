@@ -22,6 +22,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 uuid.workspace = true
 
 [dev-dependencies]
+pl-tool.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
 

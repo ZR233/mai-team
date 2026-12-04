@@ -93,74 +93,83 @@ impl AgentRuntime {
         }
         let admission = self.references.admissions.agent(id);
         let _lifecycle = admission.lifecycle.lock().await;
-        let (agent, projection, clear_reference_fact) = if let Some(route) = route {
-            let lease = self
-                .references
-                .leases
-                .acquire(id)
-                .await
-                .map_err(RuntimeError::from)?;
-            let mcp = product.mcp.read().await.clone().ok_or_else(|| {
-                RuntimeError::InvalidInput(format!("Agent {id} 的工作区 MCP 尚未装配"))
-            })?;
-            let ThreadToolAssembly {
-                hosted_tools,
-                registrations,
-                projection,
-            } = thread_host::assemble_thread_tools(ThreadToolRequest {
-                runtime: Arc::clone(self),
-                agent: Arc::clone(&product),
-                lease: Arc::clone(&lease),
-                mcp,
-                route: &route,
-            })
-            .await?;
-            let mut builder =
-                Agent::builder(ModelTarget::from_route(route.clone())).id(id.to_string());
-            if let Some(policy) = compaction(&route) {
-                builder = builder.compaction(policy);
-            }
-            for tool in hosted_tools {
-                builder = builder.hosted_tool(tool);
-            }
-            for registration in registrations {
-                builder = builder.register_tool(registration);
-            }
-            let manifest = mai_references::render_model_manifest(&lease.shared_references());
-            let clear_reference_fact = restoring && manifest.is_none();
-            if let Some(manifest) = manifest {
-                builder = builder.runtime_fact(
-                    crate::runtime_reference_context::REFERENCE_FACT_SOURCE,
-                    manifest,
-                );
-            }
-            let agent = match saved {
-                Some(state) => builder.restore(state).await,
-                None => {
-                    thread_host::with_initial_instructions(
-                        builder,
-                        &summary,
-                        product.system_prompt.as_deref(),
-                        &config.instructions,
-                    )
-                    .build()
+        let (agent, projection, clear_reference_fact, initial_registrations) =
+            if let Some(route) = route {
+                let lease = self
+                    .references
+                    .leases
+                    .acquire(id)
                     .await
+                    .map_err(RuntimeError::from)?;
+                let mcp = product.mcp.read().await.clone().ok_or_else(|| {
+                    RuntimeError::InvalidInput(format!("Agent {id} 的工作区 MCP 尚未装配"))
+                })?;
+                let ThreadToolAssembly {
+                    registrations,
+                    projection,
+                } = thread_host::assemble_thread_tools(ThreadToolRequest {
+                    runtime: Arc::clone(self),
+                    agent: Arc::clone(&product),
+                    lease: Arc::clone(&lease),
+                    mcp,
+                    route: &route,
+                })
+                .await?;
+                let mut builder =
+                    Agent::builder(ModelTarget::from_route(route.clone())).id(id.to_string());
+                if let Some(policy) = compaction(&route) {
+                    builder = builder.compaction(policy);
                 }
-            }
-            .map_err(|error| failed_sdk_build(error, input_driver))?;
-            (agent, Some(projection), clear_reference_fact)
-        } else {
-            let state = saved.ok_or_else(|| RuntimeError::ThreadNotFound(id.to_string()))?;
-            let agent = Agent::restore_without_model(state)
-                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-            (agent, None, false)
-        };
+                // Builder 先建立不可见的 owner（会自带两个 Native 控制）；发布前用完整产品目录
+                // 原子替换。引导控制没有任何物理命令或文件能力，也不会收到产品输入。
+                builder = builder.register_tool(
+                    pl_tool::lua::LuaTool::new()
+                        .registration()
+                        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?,
+                );
+                let manifest = mai_references::render_model_manifest(&lease.shared_references());
+                let clear_reference_fact = restoring && manifest.is_none();
+                if let Some(manifest) = manifest {
+                    builder = builder.runtime_fact(
+                        crate::runtime_reference_context::REFERENCE_FACT_SOURCE,
+                        manifest,
+                    );
+                }
+                let agent = match saved {
+                    Some(state) => builder.restore(state).await,
+                    None => {
+                        thread_host::with_initial_instructions(
+                            builder,
+                            &summary,
+                            product.system_prompt.as_deref(),
+                            &config.instructions,
+                        )
+                        .build()
+                        .await
+                    }
+                }
+                .map_err(|error| failed_sdk_build(error, input_driver))?;
+                (
+                    agent,
+                    Some(projection),
+                    clear_reference_fact,
+                    Some(registrations),
+                )
+            } else {
+                let state = saved.ok_or_else(|| RuntimeError::ThreadNotFound(id.to_string()))?;
+                let agent = Agent::restore_without_model(state)
+                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                (agent, None, false, None)
+            };
         let resident = ResidentAgent {
             handle: agent.host().clone(),
             input_driver,
             storage: Some(Arc::new(storage)),
         };
         let setup = async {
+            if let Some(registrations) = initial_registrations {
+                resident.handle.register_tools(registrations).await?;
+            }
             resident
                 .handle
                 .set_resources(ResourceAccess::new(
@@ -202,7 +211,10 @@ impl AgentRuntime {
                     Some(resident)
                 }
             };
-            return Err(AgentLaunchFailure { error, cleanup });
+            return Err(AgentLaunchFailure {
+                error,
+                cleanup: cleanup.map(Box::new),
+            });
         }
         Ok(resident)
     }
@@ -236,6 +248,6 @@ fn failed_sdk_build(
     };
     AgentLaunchFailure {
         error: RuntimeError::InvalidInput(description),
-        cleanup,
+        cleanup: cleanup.map(Box::new),
     }
 }

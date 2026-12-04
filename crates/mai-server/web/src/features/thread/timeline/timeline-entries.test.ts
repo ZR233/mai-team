@@ -1,102 +1,73 @@
 import { describe, expect, it } from "vitest"
 
-import type { ThreadItem, ThreadItemState, ThreadToolState } from "@/events/thread-events.generated"
+import type { ThreadItem, ThreadItemState, ThreadToolInvocation, TimelineRole } from "@/events/thread-events.generated"
 
 import { formatDuration } from "./duration"
 import { buildTimelineEntries } from "./timeline-entries"
 
-let sequence = 0
-
-function item(state: ThreadItemState, overrides: Partial<ThreadItem> = {}): ThreadItem {
-  sequence += 1
-  return { id: `item-${sequence}`, threadId: "thread-1", turnId: "turn-1", ordinal: sequence, revision: 1, createdAt: 0, updatedAt: 18, state, ...overrides }
+function item(ordinal: number, state: ThreadItemState, timelineRole?: TimelineRole): ThreadItem {
+  return { id: String(ordinal), threadId: "thread", turnId: "turn", ordinal, revision: 1, createdAt: 1, updatedAt: 21, state, timelineRole }
 }
 
-function toolCall(state: ThreadToolState = succeeded(), overrides: Partial<ThreadItem> = {}, result = ""): ThreadItem {
-  return item({ kind: "tool", data: { invocation: { toolCallId: "call", name: "exec" }, state: result ? succeeded(result) : state } }, overrides)
+const completed = { kind: "completed", data: { completedAt: 21 } } as const
+const text = (ordinal: number, role?: TimelineRole) => item(ordinal, {
+  kind: "text", data: { channel: "final", text: String(ordinal), lifecycle: completed },
+}, role)
+const tool = (ordinal: number, name: string, parentToolCallId?: string) => {
+  const invocation: ThreadToolInvocation = { toolCallId: String(ordinal), name, parentToolCallId }
+  return item(ordinal, { kind: "tool", data: { invocation, state: { kind: "running", data: {} } } })
 }
 
-function succeeded(result = ""): ThreadToolState {
-  return { kind: "succeeded", data: { completedAt: 18, output: { result, exitCode: 0 } } }
-}
-
-const completed = { kind: "completed", data: { completedAt: 18 } } as const
-const message = (text: string, turnId = "turn-1") => item({ kind: "text", data: { channel: "final", text, lifecycle: completed } }, { turnId })
-
-describe("buildTimelineEntries PL v2 投影", () => {
-  it("合并同 turn 连续工具，并由文字打断", () => {
-    const first = toolCall()
-    const entries = buildTimelineEntries([first, toolCall(), message("working"), toolCall()])
-
-    expect(entries.map((entry) => entry.kind)).toEqual(["toolGroup", "item", "tool"])
-    expect(entries[0]).toMatchObject({ kind: "toolGroup", key: `tool-group:${first.id}`, group: { countLabel: "Used 2 tools", active: false } })
-  })
-
-  it("turn 边界打断工具和思考分组", () => {
-    const tools = buildTimelineEntries([toolCall(succeeded(), { turnId: "turn-1" }), toolCall(succeeded(), { turnId: "turn-2" })])
-    const thoughts = buildTimelineEntries([
-      item({ kind: "thinking", data: { summary: ["one"], lifecycle: completed } }, { turnId: "turn-1" }),
-      item({ kind: "thinking", data: { summary: ["two"], lifecycle: completed } }, { turnId: "turn-2" }),
-    ])
-
-    expect(tools.map((entry) => entry.kind)).toEqual(["tool", "tool"])
-    expect(thoughts.map((entry) => entry.kind)).toEqual(["reasoningGroup", "reasoningGroup"])
-  })
-
-  it("技能加载可见并打断工具分组，其余空内容和内部条目保持隐藏", () => {
-    const first = toolCall()
-    const entries = buildTimelineEntries([
-      first,
-      item({ kind: "skill", data: { activation: { name: "review", source: "system", providerId: "local", resourceBase: { kind: "directory", path: "/skills/review" }, turnId: "turn-1", cause: { kind: "tool", toolCallId: "call" }, activatedAt: 1 } } }),
-      item({ kind: "thinking", data: { summary: ["  "], lifecycle: completed } }),
-      item({ kind: "raw", data: { payloads: [{ format: "legacy", version: 1, content: "{}" }], notice: "unsupported codec", recordedAt: 1 } }),
-      item({ kind: "file", data: { path: "README.md", completedAt: 1 } }),
-      toolCall(),
-    ])
-
-    expect(entries).toEqual([
-      expect.objectContaining({ kind: "tool", key: first.id }),
-      expect.objectContaining({ kind: "item", item: expect.objectContaining({ state: expect.objectContaining({ kind: "skill" }) }) }),
-      expect.objectContaining({ kind: "tool" }),
+describe("时间线工作组", () => {
+  it("按序自然封组，hidden 不产生行也不切断工作组", () => {
+    const first = tool(1, "exec")
+    const hidden = text(2, "hidden")
+    const thinking = item(3, { kind: "thinking", data: { lifecycle: completed, summary: ["verify"] } })
+    const boundary = text(4, "boundary")
+    const last = text(5, "work")
+    expect(buildTimelineEntries([last, hidden, boundary, thinking, first])).toEqual([
+      { kind: "workGroup", key: "work:1", group: expect.objectContaining({
+        count: 2, active: true, duration: null,
+        members: [expect.objectContaining({ item: first }), expect.objectContaining({ item: thinking })],
+      }) },
+      { kind: "item", key: "item:4", item: boundary },
+      { kind: "workGroup", key: "work:5", group: expect.objectContaining({ count: 1, duration: "20s" }) },
     ])
   })
 
-  it("运行中的工具分组标记为 active，失败输出计数", () => {
-    const active = buildTimelineEntries([toolCall(), toolCall({ kind: "running", data: {} })])
-    const failed = buildTimelineEntries([
-      toolCall(),
-      toolCall({ kind: "failed", data: { failedAt: 18, failure: { kind: "execution", message: "exit" }, output: { result: JSON.stringify({ exitCode: 1 }), exitCode: 1 } } }),
-    ])
-
-    expect(active[0]).toMatchObject({ kind: "toolGroup", group: { countLabel: "Using 2 tools", durationLabel: null, active: true } })
-    expect(failed[0]).toMatchObject({ kind: "toolGroup", group: { failedCount: 1 } })
+  it("可见显式边界覆盖工具的旧默认角色，旧文字仍独立展示", () => {
+    expect(buildTimelineEntries([
+      { ...tool(1, "exec"), timelineRole: "boundary" }, text(2), item(3, {
+        kind: "inference", data: { inferenceId: "inference", model: "example", state: { kind: "running", data: null } },
+      }),
+    ]).map(({ key }) => key)).toEqual(["item:1", "item:2"])
   })
 
-  it("按 ordinal 与 id 稳定排序", () => {
-    const later = message("later")
-    const sameB = message("same-b")
-    const sameA = message("same-a")
-    later.ordinal = 2
-    sameB.ordinal = 1
-    sameB.id = "b"
-    sameA.ordinal = 1
-    sameA.id = "a"
+  it("只关联同一组内有明确身份的 Program，不吞掉孤立或跨边界调用", () => {
+    const child = tool(1, "exec", "2")
+    const program = tool(2, "run_code")
+    const unknown = tool(3, "exec", "missing")
+    const later = tool(5, "exec", "2")
+    const result = buildTimelineEntries([child, program, unknown, text(4), later])
+    expect(result[0]).toMatchObject({ group: { count: 3, members: [
+      { item: program, children: [{ item: child }] }, { item: unknown, children: [] },
+    ] } })
+    expect(result[2]).toMatchObject({ group: { members: [{ item: later, children: [] }] } })
+  })
 
-    expect(buildTimelineEntries([later, sameB, sameA]).map((entry) => entry.key)).toEqual(["a", "b", later.id])
+  it("自关联及相互关联不会递归或吞条目", () => {
+    const a = tool(1, "run_code", "2")
+    const b = tool(2, "run_code", "1")
+    const self = tool(3, "run_code", "3")
+    expect(buildTimelineEntries([a, b, self])[0]).toMatchObject({ group: {
+      members: [a, b, self].map((item) => ({ item, children: [] })),
+    } })
   })
 })
 
-describe("formatDuration", () => {
-  it("按 PL 秒级时间戳格式化时长", () => {
-    expect(formatDuration(0, 0.5)).toBe("<1s")
-    expect(formatDuration(0, 18)).toBe("18s")
-    expect(formatDuration(0, 125)).toBe("2m 5s")
-    expect(formatDuration(0, 180)).toBe("3m")
-  })
-
-  it("缺失或非法时间返回 null", () => {
-    expect(formatDuration(undefined, 1)).toBeNull()
-    expect(formatDuration(2, undefined)).toBeNull()
-    expect(formatDuration(2, 1)).toBeNull()
+describe("格式化真实时长", () => {
+  it("按秒级时间戳格式化，拒绝非法时间", () => {
+    expect([formatDuration(0, 0.5), formatDuration(0, 18), formatDuration(0, 125), formatDuration(0, 180)]).toEqual(["<1s", "18s", "2m 5s", "3m"])
+    expect([formatDuration(undefined, 1), formatDuration(2), formatDuration(2, 1)]).toEqual([null, null, null])
   })
 })

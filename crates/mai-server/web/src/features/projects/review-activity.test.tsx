@@ -79,8 +79,8 @@ describe("Review PL Thread activity", () => {
 
     render(<ReviewActivityList activity={buildReviewActivity(detail)} />)
 
-    expect(screen.getByText(/PL turn is still running/)).toBeVisible()
-    expect(screen.getByText(/conclusion will appear/)).toBeVisible()
+    expect(screen.queryByLabelText("Review conclusion")).not.toBeInTheDocument()
+    expect(screen.queryByText("Submitted")).not.toBeInTheDocument()
     expect(screen.queryByText(/without a written summary/)).not.toBeInTheDocument()
   })
 

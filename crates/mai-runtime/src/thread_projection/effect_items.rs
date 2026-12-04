@@ -63,6 +63,11 @@ pub(super) fn failed_tool(at: i64, message: String) -> ThreadToolState {
 pub(super) fn task_state(task: &TaskRecord, at: i64) -> ThreadToolState {
     match task.status {
         TaskStatus::Running | TaskStatus::Succeeded => running_tool(),
+        TaskStatus::Queued => ThreadToolState::Queued(mai_protocol::QueuedThreadTool),
+        TaskStatus::Cancelling => ThreadToolState::Cancelling(mai_protocol::CancellingThreadTool {
+            streamed_output: String::new(),
+        }),
+        TaskStatus::TimedOut => failed_tool(at, "工具任务超时".to_owned()),
         TaskStatus::Failed => failed_tool(at, "tool task failed".to_owned()),
         TaskStatus::Cancelled => ThreadToolState::Cancelled(CancelledThreadTool::new(
             at,
@@ -85,7 +90,7 @@ pub(super) fn delivery_state(
     match &delivery.outcome {
         ToolOutcome::Succeeded => ThreadToolState::Succeeded(SucceededThreadTool::new(
             at,
-            tool_output(delivery, thread_id, exec_task_calls),
+            tool_output(delivery, at, thread_id, exec_task_calls),
         )),
         ToolOutcome::Cancelled => ThreadToolState::Cancelled(CancelledThreadTool::new(
             at,
@@ -95,16 +100,22 @@ pub(super) fn delivery_state(
             at,
             "tool call interrupted".to_owned(),
         )),
+        ToolOutcome::TimedOut => ThreadToolState::Failed(FailedThreadTool::new(
+            at,
+            ThreadToolFailure::new(ThreadToolFailureKind::Execution, "工具调用超时".to_owned()),
+            Some(tool_output(delivery, at, thread_id, exec_task_calls)),
+        )),
         ToolOutcome::Failed(error) => ThreadToolState::Failed(FailedThreadTool::new(
             at,
             ThreadToolFailure::new(ThreadToolFailureKind::Execution, error.to_string()),
-            Some(tool_output(delivery, thread_id, exec_task_calls)),
+            Some(tool_output(delivery, at, thread_id, exec_task_calls)),
         )),
     }
 }
 
 fn tool_output(
     delivery: &ToolDelivery,
+    at: i64,
     thread_id: &str,
     exec_task_calls: Option<&BTreeMap<String, String>>,
 ) -> ThreadToolOutput {
@@ -133,6 +144,15 @@ fn tool_output(
         })
         .collect();
     let mut artifacts = Vec::new();
+    if let (Ok(agent), Some(created_at)) = (
+        thread_id.parse::<AgentId>(),
+        chrono::DateTime::from_timestamp(at, 0),
+    ) {
+        artifacts.extend(
+            super::command_artifacts(delivery, agent, created_at)
+                .filter_map(|(artifact, _)| serde_json::to_value(artifact).ok()),
+        );
+    }
     if let Ok(agent) = thread_id.parse::<AgentId>()
         && let Ok(Some(receipt)) = super::artifact_receipt(delivery)
     {

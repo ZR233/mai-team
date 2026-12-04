@@ -66,6 +66,7 @@ impl MaiStore {
             job_id: run.summary.job_id.map(|id| id.to_string()),
             attempt_index: i64::from(run.summary.attempt_index),
             reviewer_agent_id: run.summary.reviewer_agent_id.map(|id| id.to_string()),
+            input_id: run.summary.input_id.clone(),
             turn_id: run.summary.turn_id.clone(),
             started_at: run.summary.started_at.to_rfc3339(),
             finished_at: run.summary.finished_at.map(|time| time.to_rfc3339()),
@@ -125,7 +126,7 @@ impl MaiStore {
                     "SELECT id, project_id, job_id, attempt_index, reviewer_agent_id, turn_id, \
                      started_at, finished_at, status, outcome, review_event, pr, summary, error, \
                      failure_json, usage_json, history_status, history_archive_id, \
-                     history_archived_at \
+                     history_archived_at, input_id \
                      FROM project_review_runs WHERE project_id = ?1 AND started_at >= ?2 \
                      ORDER BY started_at DESC, id DESC LIMIT ?3 OFFSET ?4",
                 )?;
@@ -146,7 +147,7 @@ impl MaiStore {
                     "SELECT id, project_id, job_id, attempt_index, reviewer_agent_id, turn_id, \
                      started_at, finished_at, status, outcome, review_event, pr, summary, error, \
                      failure_json, usage_json, history_status, history_archive_id, \
-                     history_archived_at \
+                     history_archived_at, input_id \
                      FROM project_review_runs WHERE project_id = ?1 \
                      ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3",
                 )?;
@@ -184,7 +185,7 @@ impl MaiStore {
                 "SELECT id, project_id, job_id, attempt_index, reviewer_agent_id, turn_id, \
                  started_at, finished_at, status, outcome, review_event, pr, summary, error, \
                  failure_json, usage_json, history_status, history_archive_id, \
-                 history_archived_at \
+                 history_archived_at, input_id \
                  FROM project_review_runs \
                  WHERE project_id = ?1 AND finished_at IS NULL \
                    AND status IN ('syncing', 'running') \

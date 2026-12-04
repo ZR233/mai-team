@@ -1,3 +1,5 @@
+mod thread_types;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -14,8 +16,12 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     match (args.next().as_deref(), args.next().as_deref(), args.next()) {
         (Some("run-remote"), Some("relay"), None) => run_remote_relay(),
+        (Some("generate"), Some("thread-types"), None) => {
+            print!("{}", thread_types::generate());
+            Ok(())
+        }
         _ => {
-            eprintln!("usage: cargo xtask run-remote relay");
+            eprintln!("usage: cargo xtask run-remote relay | generate thread-types");
             bail!("unknown xtask command");
         }
     }

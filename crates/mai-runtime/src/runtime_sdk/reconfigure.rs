@@ -170,7 +170,7 @@ impl AgentRuntime {
         })
         .await?;
         let compaction = compaction(&route);
-        let model = ModelTarget::from_route(route).runtime_model(tools.hosted_tools, compaction)?;
+        let model = ModelTarget::from_route(route).runtime_model(compaction)?;
         Ok(PreparedRuntime {
             model,
             registrations: tools.registrations,

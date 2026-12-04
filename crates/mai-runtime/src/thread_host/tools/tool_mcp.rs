@@ -86,7 +86,12 @@ fn register(
     .map(|prepared| {
         prepared
             .attach(tool)
-            .deferred()
+            .with_exposure(any_agent::tool::opaque::ToolExposure::Program {
+                parallel: allow_programmatic,
+            })
+            .with_presentation_contract(any_agent::model::ToolPresentationContract::new(
+                "mcp.call@1",
+            ))
             .with_authorization(authorization.clone())
     })
     .map_err(invalid)

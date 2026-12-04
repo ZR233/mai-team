@@ -60,11 +60,12 @@ impl NativeGitToolRuntime {
     pub(crate) fn registrations(
         &self,
         workspace: crate::turn::workspace_registrations::MaiWorkspaceAccess,
+        summary: &mai_protocol::AgentSummary,
     ) -> Result<Vec<Registration>> {
         git_tools(&self.config, &self.backend, &self.credential_provider)
             .into_iter()
             .filter(|(definition, _)| {
-                !workspace.is_readonly()
+                (!workspace.is_readonly() && summary.review_run_id.is_none())
                     || matches!(
                         definition.name(),
                         status::NAME | diff::NAME | workspace_info::NAME
@@ -78,6 +79,12 @@ impl NativeGitToolRuntime {
                         prepared
                             .attach(tool)
                             .with_authorization(workspace.authorization())
+                            .with_exposure(any_agent::tool::opaque::ToolExposure::Program {
+                                parallel: programmatic,
+                            })
+                            .with_presentation_contract(
+                                any_agent::model::ToolPresentationContract::new("mai.git@1"),
+                            )
                     })
                     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
             })

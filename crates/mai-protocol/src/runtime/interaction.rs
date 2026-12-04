@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 /// 交互请求的业务用途。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum InteractionPurpose {
@@ -13,15 +14,19 @@ pub enum InteractionPurpose {
     AgentSessionPlanConfirmation(AgentSessionPlanConfirmationPurpose),
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InteractionScope {
     pub thread_id: String,
     pub turn_id: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_path: Option<String>,
     #[serde(default)]
@@ -29,6 +34,7 @@ pub struct InteractionScope {
 }
 
 /// 交互完成后生成下一条用户消息所需的预设。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InteractionContinuationPreset {
@@ -37,6 +43,7 @@ pub struct InteractionContinuationPreset {
 }
 
 /// 后续用户消息的内容来源。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InteractionContinuationMessage {
@@ -47,6 +54,7 @@ pub enum InteractionContinuationMessage {
 }
 
 /// 每种交互携带各自的内容和状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum InteractionContent {
@@ -55,6 +63,7 @@ pub enum InteractionContent {
 }
 
 /// 一个有 identity、revision 与 typed content 的 Interaction 聚合。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InteractionRequest {
@@ -62,6 +71,7 @@ pub struct InteractionRequest {
     pub scope: InteractionScope,
     pub revision: u64,
     pub content: InteractionContent,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<InteractionContinuationPreset>,
     pub created_at: i64,
@@ -93,6 +103,7 @@ impl InteractionRequest {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolApprovalResolution {
@@ -100,12 +111,14 @@ pub enum ToolApprovalResolution {
     Denied,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInteractionState {
     pub operation_id: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelledInteractionState {
@@ -114,6 +127,7 @@ pub struct CancelledInteractionState {
     pub reason: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpiredInteractionState {
@@ -121,6 +135,7 @@ pub struct ExpiredInteractionState {
     pub expired_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputInteraction {
@@ -128,6 +143,7 @@ pub struct UserInputInteraction {
     pub state: UserInputState,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum UserInputState {
@@ -137,6 +153,7 @@ pub enum UserInputState {
     Expired(ExpiredInteractionState),
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedUserInputState {
@@ -145,6 +162,7 @@ pub struct ResolvedUserInputState {
     pub answers: HashMap<String, UserInputAnswer>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolApprovalRequest {
@@ -154,6 +172,7 @@ pub struct ToolApprovalRequest {
     pub parent_agent_id: Option<String>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolApprovalInteraction {
@@ -161,6 +180,7 @@ pub struct ToolApprovalInteraction {
     pub state: ToolApprovalState,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum ToolApprovalState {
@@ -170,6 +190,7 @@ pub enum ToolApprovalState {
     Expired(ExpiredInteractionState),
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedToolApprovalState {
@@ -180,6 +201,7 @@ pub struct ResolvedToolApprovalState {
 }
 
 /// Plan confirmation Interaction 与状态机 submit 命令的 typed 绑定。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionPlanConfirmationPurpose {
@@ -189,6 +211,7 @@ pub struct AgentSessionPlanConfirmationPurpose {
     pub plan_hash: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserQuestionOption {
@@ -196,6 +219,7 @@ pub struct UserQuestionOption {
     pub description: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserQuestion {
@@ -206,10 +230,12 @@ pub struct UserQuestion {
     pub is_other: bool,
     #[serde(default)]
     pub is_secret: bool,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<UserQuestionOption>>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputAnswer {
@@ -219,6 +245,7 @@ pub struct UserInputAnswer {
 /// 一条模型消息是否应投影到产品 GUI。
 ///
 /// `Hidden` 只影响产品展示；消息仍属于 canonical AgentSession，必须照常持久化并发送给 provider。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MessagePresentation {

@@ -619,6 +619,8 @@ pub struct ProjectReviewRunSummary {
     #[serde(default)]
     pub reviewer_agent_id: Option<AgentId>,
     #[serde(default)]
+    pub input_id: Option<InputId>,
+    #[serde(default)]
     pub turn_id: Option<TurnId>,
     pub started_at: DateTime<Utc>,
     #[serde(default)]
@@ -647,6 +649,13 @@ pub struct ProjectReviewRunSummary {
     pub history_archived_at: Option<DateTime<Utc>>,
 }
 
+impl ProjectReviewRunSummary {
+    /// 旧 Review Run 在 turn_id 中保存的是受理输入 ID。
+    pub fn accepted_input_id(&self) -> Option<&str> {
+        self.input_id.as_deref().or(self.turn_id.as_deref())
+    }
+}
+
 /// Review Timeline 在 PL v2 升级后的唯一可读性状态。
 #[derive(
     Debug,
@@ -668,6 +677,8 @@ pub enum ProjectReviewHistoryStatus {
     /// 输入已受理，但 canonical effect 证明从未启动对应 Turn。
     NotStarted,
     PlV2Archived,
+    /// 审查历史已缺失或损坏，旧 Run 已结束恢复，但不改动提交事实。
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,8 +1,10 @@
 import type { AgentSummary } from "@/api/product-types"
 
-export function agentCanRunThread(agent: AgentSummary): boolean {
-  if (agent.resource.state !== "ready" || !agent.runtime) return false
-  switch (agent.runtime.thread.status) {
+import type { ThreadActivityKind, ThreadStatus } from "@/events/thread-events.generated"
+
+export function agentCanRunThread(agent: AgentSummary, liveStatus?: ThreadStatus): boolean {
+  if (agent.resource.state !== "ready") return false
+  switch (liveStatus ?? agent.runtime?.thread.status) {
     case "idle":
     case "queued":
     case "running":
@@ -13,24 +15,15 @@ export function agentCanRunThread(agent: AgentSummary): boolean {
     case "closing":
     case "closed":
     case "faulted":
+    case undefined:
       return false
   }
 }
 
-export function agentPresentationStatus(agent: AgentSummary, turnStatus?: string | null): string {
+export function agentPresentationStatus(agent: AgentSummary, live?: { status: ThreadStatus; activityKind?: ThreadActivityKind }): string {
   if (agent.resource.state !== "ready") return agent.resource.state
-  if (!agent.runtime) return "unavailable"
-  switch (agent.runtime.thread.status) {
-    case "idle":
-    case "queued":
-    case "running":
-    case "waitingTool":
-    case "waitingInteraction":
-    case "cancelling":
-      return turnStatus || agent.runtime.thread.status
-    case "closing":
-    case "closed":
-    case "faulted":
-      return agent.runtime.thread.status
-  }
+  const status = live?.status ?? agent.runtime?.thread.status
+  const activityKind = live ? live.activityKind : agent.runtime?.activity?.kind
+  if (status === "waitingTool" && activityKind === "awaitingApproval") return "awaitingApproval"
+  return status ?? "unavailable"
 }

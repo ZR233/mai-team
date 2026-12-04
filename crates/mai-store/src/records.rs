@@ -139,6 +139,7 @@ pub(crate) struct ProjectReviewRunRecord {
     pub(crate) job_id: Option<String>,
     pub(crate) attempt_index: i64,
     pub(crate) reviewer_agent_id: Option<String>,
+    pub(crate) input_id: Option<String>,
     pub(crate) turn_id: Option<String>,
     #[index]
     pub(crate) started_at: String,
@@ -164,6 +165,7 @@ pub(crate) struct ProjectReviewRunSummaryRecord {
     pub(crate) job_id: Option<String>,
     pub(crate) attempt_index: i64,
     pub(crate) reviewer_agent_id: Option<String>,
+    pub(crate) input_id: Option<String>,
     pub(crate) turn_id: Option<String>,
     pub(crate) started_at: String,
     pub(crate) finished_at: Option<String>,
@@ -188,6 +190,7 @@ impl From<ProjectReviewRunRecord> for ProjectReviewRunSummaryRecord {
             job_id: record.job_id,
             attempt_index: record.attempt_index,
             reviewer_agent_id: record.reviewer_agent_id,
+            input_id: record.input_id,
             turn_id: record.turn_id,
             started_at: record.started_at,
             finished_at: record.finished_at,
@@ -554,6 +557,7 @@ impl ProjectReviewRunSummaryRecord {
                 .as_deref()
                 .map(parse_agent_id)
                 .transpose()?,
+            input_id: self.input_id,
             turn_id: self.turn_id.as_deref().map(parse_turn_id).transpose()?,
             started_at: parse_utc(&self.started_at)?,
             finished_at: self.finished_at.as_deref().map(parse_utc).transpose()?,

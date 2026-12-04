@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
 /// 会话的模式标识。JSON 使用 `mode.<name>` 字符串。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ThreadModeId(String);

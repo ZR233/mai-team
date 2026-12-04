@@ -1,6 +1,5 @@
 import type { ReviewJobSummary, ReviewRunSummary, TokenUsage } from "@/api/product-types"
 
-const activeStatuses = new Set(["queued", "preparing", "running", "retry_waiting", "submission_pending", "reconciling"])
 const usageFields = ["promptTokens", "cachedPromptTokens", "cacheMissTokens", "cacheWriteTokens", "completionTokens", "reasoningTokens", "totalTokens"] as const
 
 export interface ReviewUsageProjection {
@@ -9,7 +8,19 @@ export interface ReviewUsageProjection {
 }
 
 export function reviewJobIsActive(job: ReviewJobSummary) {
-  return activeStatuses.has(job.status)
+  switch (job.status) {
+    case "queued":
+    case "preparing":
+    case "running":
+    case "retry_waiting":
+    case "submission_pending":
+    case "reconciling": return true
+    case "succeeded":
+    case "failed":
+    case "cancelled":
+    case "superseded":
+    case "skipped": return false
+  }
 }
 
 export function reviewSkipReasonLabel(reason?: ReviewJobSummary["skip_reason"]) {

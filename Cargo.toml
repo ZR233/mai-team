@@ -20,25 +20,27 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
+pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
 
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
-pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "cc1e9763e80e0c6b33c3e87f3b840546a8c3e4ce" }
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
 
 rmcp = { version = "3.10.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"
@@ -62,6 +64,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 tempfile = "3"
+ts-rs = { version = "12.0.1", features = ["serde-json-impl", "uuid-impl", "chrono-impl", "no-serde-warnings"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

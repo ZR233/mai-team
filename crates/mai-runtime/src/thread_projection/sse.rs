@@ -110,7 +110,8 @@ impl ThreadUpdateValidator {
                     return invalid_thread_update("runtime snapshot crossed Thread ownership");
                 }
             }
-            ThreadNotification::ActivityChanged { .. }
+            ThreadNotification::ThreadStatusChanged { .. }
+            | ThreadNotification::ActivityChanged { .. }
             | ThreadNotification::StorageChanged { .. }
             | ThreadNotification::Lagged { .. } => {}
         }
@@ -129,6 +130,11 @@ pub(crate) fn project_notifications(
     terminal_turn: Option<&Turn>,
 ) -> Vec<ThreadNotification> {
     let mut notifications = Vec::new();
+    if previous.thread.status != next.thread.status {
+        notifications.push(ThreadNotification::ThreadStatusChanged {
+            status: next.thread.status,
+        });
+    }
     match (previous.active_turn.as_ref(), next.active_turn.as_ref()) {
         (None, Some(turn)) => {
             notifications.push(ThreadNotification::TurnStarted { turn: turn.clone() })

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Weak, atomic::AtomicBool};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use crate::mcp::ContainerMcpRuntime;
-use mai_docker::{ContainerHandle, DockerProcessOwner};
+use mai_docker::ContainerHandle;
 use mai_protocol::{
     AgentId, AgentSummary, ArtifactInfo, PlanHistoryEntry, ProjectId,
     ProjectReviewDiscoverySnapshot, ProjectReviewDiscoveryState, ProjectSummary, TaskId, TaskPlan,
@@ -107,7 +107,7 @@ pub(crate) struct AgentRecord {
     /// 当前驻留 Thread 装配时冻结的 MCP generation 所含服务。
     pub(crate) active_mcp_servers: RwLock<Vec<String>>,
     /// 同一容器代次的运行包共享命令回执。驻留工具释放后不再持有进程表。
-    pub(crate) command_processes: Mutex<Option<(uuid::Uuid, Weak<DockerProcessOwner>)>>,
+    pub(crate) command_processes: Mutex<Option<crate::thread_host::CommandWorkspaceGeneration>>,
     pub(crate) review_context: RwLock<Option<Arc<ProjectReviewContext>>>,
     /// 与当前驻留 Agent 的 `skill_view` 工具共用的冻结目录。
     pub(crate) skill_catalog: RwLock<Option<Arc<crate::skills::FrozenSkillCatalog>>>,

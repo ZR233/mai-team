@@ -212,14 +212,14 @@ mod tests {
         let skill_path = target.join("reviewer-agent-review-pr").join("SKILL.md");
         let contents = fs::read_to_string(skill_path).expect("skill contents");
         assert!(contents.contains("name: reviewer-agent-review-pr"));
-        assert!(contents.contains("call `skills_list` once"));
-        assert!(contents.contains("call `skill_view`"));
-        assert!(contents.contains("loading `rust-code-quality` is mandatory"));
-        assert!(contents.contains("only after a successful `skill_view` activation"));
-        assert!(contents.contains("`write_session_note` once with `expectedRevision: 0`"));
-        assert!(contents.contains("Initialize the note with immutable metadata only"));
-        assert!(contents.contains("Do not add progress checkboxes"));
-        assert!(contents.contains("immediately append one complete Markdown block"));
+        assert!(contents.contains("调用一次 `skills_list`"));
+        assert!(contents.contains("调用 `skill_view`"));
+        assert!(contents.contains("加载 `rust-code-quality` 是强制要求"));
+        assert!(contents.contains("成功的 `skill_view` 激活记录"));
+        assert!(contents.contains("`write_session_note` 且传入 `expectedRevision: 0`"));
+        assert!(contents.contains("初始化笔记时仅写入不可变元数据"));
+        assert!(contents.contains("不要添加进度勾选框"));
+        assert!(contents.contains("将一个完整的 Markdown 记录块追加到虚拟路径 `session-note.md` 末尾"));
         assert!(contents.contains("`apply_session_note_patch`"));
         for field in [
             "- Status:",
@@ -234,27 +234,27 @@ mod tests {
         ] {
             assert!(contents.contains(field), "missing finding field {field}");
         }
-        assert!(contents.contains("must never replace or delete an existing line"));
-        assert!(contents.contains("using the real current head line"));
-        assert!(contents.contains("Never update a progress checklist"));
-        assert!(contents.contains("never patch the earlier block in place"));
-        assert!(contents.contains("read the entire findings ledger"));
+        assert!(contents.contains("绝不能替换或删除任何既有行"));
+        assert!(contents.contains("使用当前真实的 head 行"));
+        assert!(contents.contains("绝不要维护进度清单"));
+        assert!(contents.contains("绝不要原地修改旧记录块"));
+        assert!(contents.contains("通读整份发现台账"));
         assert!(contents.contains("`startLine: 1`"));
         assert!(contents.contains("`maxLines: 500`"));
-        assert!(contents.contains("latest known revision as `expectedRevision`"));
-        assert!(contents.contains("each non-empty `nextStartLine`"));
-        assert!(contents.contains("restart paginated reading from line 1"));
-        assert!(contents.contains("do not use its optional cursor"));
-        assert!(contents.contains("one logical final review request"));
+        assert!(contents.contains("已知最新版本号作为 `expectedRevision`"));
+        assert!(contents.contains("非空 `nextStartLine`"));
+        assert!(contents.contains("从第 1 行重新分页通读"));
+        assert!(contents.contains("不要把它的可选游标用于终审对账"));
+        assert!(contents.contains("一次逻辑终审请求"));
         assert!(contents.contains(
             "/tmp/.mai-team/skills/system/reviewer-agent-review-pr/scripts/review_pr_helper.py"
         ));
-        assert!(contents.contains("Do not probe `/workspace/repo/scripts`"));
-        assert!(contents.contains("Every `exec` call must use `/workspace/repo` as its `cwd`"));
+        assert!(contents.contains("不要先去探测 `/workspace/repo/scripts`"));
+        assert!(contents.contains("每次 `exec` 调用都必须使用 `/workspace/repo` 作为 `cwd`"));
         assert!(!contents.contains("skill:///reviewer-agent-review-pr/scripts"));
         assert!(contents.contains("<!-- mai-review-job:CURRENT_JOB_ID -->"));
-        assert!(contents.contains("An unmarked review, or a review for another head"));
-        assert!(contents.contains("Never return `review_submitted` merely because"));
+        assert!(contents.contains("无标记的审查或针对其他 head 的审查"));
+        assert!(contents.contains("绝不要仅仅因为存在早先的 Mai 审查就返回 `review_submitted`"));
         assert!(!contents.contains("POSIX `sh`"));
         assert!(!contents.contains("`bash -lc`"));
         assert!(!contents.contains("/tmp/mai-review-findings.md"));
@@ -276,14 +276,14 @@ mod tests {
         assert!(reviewer_contents.contains("`apply_session_note_patch`"));
         assert!(reviewer_contents.contains("`search_session_note`"));
         assert!(reviewer_contents.contains("`read_session_note`"));
-        assert!(reviewer_contents.contains("one logical final pull request review"));
-        assert!(reviewer_contents.contains("exact current Job marker"));
+        assert!(reviewer_contents.contains("一次逻辑终审请求"));
+        assert!(reviewer_contents.contains("精确当前 Job 标记"));
         assert!(
             reviewer_contents
-                .contains("Every `exec` call must keep `/workspace/repo` as its `cwd`")
+                .contains("每次 `exec` 调用都必须保持 `cwd` 为 `/workspace/repo`")
         );
         assert!(
-            reviewer_contents.contains("must never be reported as this Job's `review_submitted`")
+            reviewer_contents.contains("绝不能作为本 Job 的 `review_submitted` 结果上报")
         );
         assert!(!reviewer_contents.contains("POSIX `sh`"));
         assert!(!reviewer_contents.contains("`bash -lc`"));
@@ -318,7 +318,7 @@ mod tests {
 
         let skill_path = target.join("reviewer-agent-review-pr").join("SKILL.md");
         let contents = fs::read_to_string(skill_path).expect("skill contents");
-        assert!(contents.contains("system selector is responsible for choosing the PR"));
+        assert!(contents.contains("系统选择器（system selector）负责在本技能启动前选定目标 PR"));
         assert!(!contents.contains("select-pr --prs"));
     }
 
@@ -331,7 +331,7 @@ mod tests {
 
         let reviewer_path = target.join("project-reviewer").join("AGENT.md");
         let contents = fs::read_to_string(reviewer_path).expect("agent contents");
-        assert!(contents.contains("review the one pull request selected by Mai"));
+        assert!(contents.contains("审查 Mai 选定的那一个目标 Pull Request"));
         assert!(!contents.contains("one eligible pull request"));
     }
 

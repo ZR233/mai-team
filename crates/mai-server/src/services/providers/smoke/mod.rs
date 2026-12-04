@@ -115,8 +115,13 @@ enum Check {
 }
 
 async fn test_route(selection: ResolvedModelRoute, check: Check) -> Result<Turn, &'static str> {
+    // 连通性测试没有产品工具或物理执行域。
+    let control = pl_tool::lua::LuaTool::new()
+        .registration()
+        .map_err(|_| "SDK could not initialize the account connection")?;
     let agent = Agent::builder(ModelTarget::from_route(selection))
-        .instruction_block("You are a provider connectivity test. Reply with exactly: ok")
+        .register_tool(control)
+        .instruction_block("你正在执行模型连通性测试。请严格只回复：ok")
         .build()
         .await
         .map_err(|_| "SDK could not initialize the account connection")?;

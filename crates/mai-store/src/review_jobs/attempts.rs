@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use mai_protocol::{
-    ProjectReviewJobStatus, ProjectReviewJobSummary, ProjectReviewRunDetail,
+    ProjectId, ProjectReviewJobStatus, ProjectReviewJobSummary, ProjectReviewRunDetail,
     ProjectReviewRunSummary,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -18,9 +18,11 @@ enum ReviewRunFinalizationMode {
 impl MaiStore {
     pub async fn load_expired_unfinished_active_project_review_attempts(
         &self,
+        project_id: ProjectId,
         recovered_at: DateTime<Utc>,
     ) -> Result<Vec<(ProjectReviewJobSummary, ProjectReviewRunSummary)>> {
         self.load_expired_unfinished_project_review_attempts(
+            project_id,
             "AND job.active_run_id = run.id AND job.status IN \
              ('preparing','running','submission_pending','reconciling')",
             recovered_at,
@@ -30,9 +32,11 @@ impl MaiStore {
 
     pub async fn load_expired_unfinished_terminal_project_review_attempts(
         &self,
+        project_id: ProjectId,
         recovered_at: DateTime<Utc>,
     ) -> Result<Vec<(ProjectReviewJobSummary, ProjectReviewRunSummary)>> {
         self.load_expired_unfinished_project_review_attempts(
+            project_id,
             "AND job.active_run_id = run.id AND job.status IN \
              ('succeeded','failed','cancelled','superseded','skipped')",
             recovered_at,
@@ -42,6 +46,7 @@ impl MaiStore {
 
     async fn load_expired_unfinished_project_review_attempts(
         &self,
+        project_id: ProjectId,
         scope_clause: &'static str,
         recovered_at: DateTime<Utc>,
     ) -> Result<Vec<(ProjectReviewJobSummary, ProjectReviewRunSummary)>> {
@@ -54,15 +59,15 @@ impl MaiStore {
                      run.reviewer_agent_id, run.turn_id, run.started_at, run.finished_at, \
                      run.status, run.outcome, run.review_event, run.pr, run.summary, run.error, \
                      run.failure_json, run.usage_json, \
-                     run.history_status, run.history_archive_id, run.history_archived_at \
+                     run.history_status, run.history_archive_id, run.history_archived_at, run.input_id \
                      FROM project_review_runs run JOIN project_review_jobs job ON job.id = run.job_id \
-                     WHERE run.finished_at IS NULL {scope_clause} AND ( \
+                     WHERE run.project_id = ?2 AND job.project_id = ?2 AND run.finished_at IS NULL {scope_clause} AND ( \
                      job.lease_expires_at IS NULL OR job.lease_expires_at <= ?1) \
                      ORDER BY run.started_at ASC, run.id ASC"
                 ))?;
                 statement
                     .query_map(
-                        [recovered_at.to_rfc3339()],
+                        params![recovered_at.to_rfc3339(), project_id.to_string()],
                         project_review_run_summary_record,
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?
@@ -108,7 +113,7 @@ impl MaiStore {
                 "SELECT id, project_id, job_id, attempt_index, reviewer_agent_id, turn_id, \
                  started_at, finished_at, status, outcome, review_event, pr, summary, error, \
                  failure_json, usage_json, history_status, history_archive_id, \
-                 history_archived_at \
+                 history_archived_at, input_id \
                  FROM project_review_runs WHERE job_id = ?1 ORDER BY attempt_index ASC, started_at ASC",
             )?;
             let rows = statement.query_map(
@@ -135,6 +140,7 @@ impl MaiStore {
 
     pub async fn release_expired_archived_terminal_project_review_ownership(
         &self,
+        project_id: ProjectId,
         recovered_at: DateTime<Utc>,
     ) -> Result<usize> {
         let path = self.path.clone();
@@ -146,16 +152,17 @@ impl MaiStore {
                     Ok(connection.execute(
                         "UPDATE project_review_jobs AS job
                          SET active_run_id = NULL, lease_owner = NULL, lease_expires_at = NULL
-                         WHERE job.status IN
+                         WHERE job.project_id = ?2 AND job.status IN
                          ('succeeded','failed','cancelled','superseded','skipped')
                          AND job.active_run_id IS NOT NULL
                          AND (job.lease_expires_at IS NULL OR job.lease_expires_at <= ?1)
                          AND EXISTS (
                              SELECT 1 FROM project_review_runs run
                              WHERE run.id = job.active_run_id AND run.job_id = job.id
+                             AND run.project_id = job.project_id
                              AND run.finished_at IS NOT NULL
                          )",
-                        [recovered_at.to_rfc3339()],
+                        params![recovered_at.to_rfc3339(), project_id.to_string()],
                     )?)
                 })
                 .await
@@ -245,23 +252,23 @@ impl MaiStore {
         .await
     }
 
-    pub async fn update_active_project_review_run_turn(
+    pub async fn bind_active_project_review_run_input(
         &self,
         project_id: Uuid,
         run_id: Uuid,
         reviewer_agent_id: Uuid,
-        turn_id: String,
+        input_id: mai_protocol::InputId,
     ) -> Result<()> {
         let path = self.path.clone();
         crate::sqlite_busy::retry_sqlite_busy(|| {
             let path = path.clone();
-            let turn_id = turn_id.clone();
+            let input_id = input_id.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
                     let connection = open_review_job_connection(&path)?;
                     let changed = connection.execute(
                         "UPDATE project_review_runs AS run SET reviewer_agent_id = ?1,
-                         turn_id = ?2, status = 'running'
+                         input_id = ?2, status = 'running'
                          WHERE run.id = ?3 AND run.project_id = ?4 AND run.finished_at IS NULL
                          AND EXISTS (
                              SELECT 1 FROM project_review_jobs job
@@ -271,7 +278,7 @@ impl MaiStore {
                          )",
                         params![
                             reviewer_agent_id.to_string(),
-                            turn_id,
+                            input_id,
                             run_id.to_string(),
                             project_id.to_string(),
                         ],
@@ -395,7 +402,8 @@ impl MaiStore {
                             finished_at = ?3, status = ?4, outcome = ?5, review_event = ?6,
                             pr = ?7, summary = ?8, error = ?9, failure_json = ?10,
                             usage_json = ?11,
-                            history_json = COALESCE(?12, history_json), history_status = ?14
+                            history_json = COALESCE(?12, history_json), history_status = ?14,
+                            input_id = COALESCE(?15, input_id)
                          WHERE id = ?13 AND finished_at IS NULL",
                         params![
                             run.summary.reviewer_agent_id.map(|id| id.to_string()),
@@ -412,6 +420,7 @@ impl MaiStore {
                             run.history.map(|history| serde_json::to_string(&history)).transpose()?,
                             run.summary.id.to_string(),
                             run.summary.history_status.to_string(),
+                            run.summary.input_id,
                         ],
                     )?;
                     if changed != 1 {

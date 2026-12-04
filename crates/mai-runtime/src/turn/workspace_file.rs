@@ -2,7 +2,6 @@
 
 use any_agent::model::PureError;
 use mai_docker::shell_quote_word;
-use pl_tool_filesystem::{FileStat, StatBackend, StatRequest};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,20 +10,13 @@ use std::{
 use super::container::{
     ContainerWritePolicy, MaiContainerBackend, normalize_container_path, path_is_within,
 };
-use super::workspace_registrations::files::WorkspaceFileReader;
-pub(crate) use super::workspace_registrations::files::{
-    WorkspaceFileListRequest, WorkspaceFileListResult, WorkspaceFileReadRequest,
-};
 use super::workspace_registrations::{MaiWorkspaceAccess, WorkspaceReadScope};
-#[path = "workspace_file_list.rs"]
-mod listing;
 #[path = "workspace_file_sdk.rs"]
 mod sdk;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MaiWorkspaceFileBackend {
     backend: Arc<MaiContainerBackend>,
-    default_cwd: String,
     policy: WorkspaceFilePolicy,
 }
 
@@ -51,7 +43,6 @@ impl MaiWorkspaceFileBackend {
         );
         Self {
             backend,
-            default_cwd: workspace.root().to_string_lossy().into_owned(),
             policy: WorkspaceFilePolicy::from_workspace(workspace, read_only_roots),
         }
     }
@@ -69,10 +60,10 @@ impl MaiWorkspaceFileBackend {
                 path = shell_quote_word(&lexical),
             ))
             .await
-            .map_err(|error| file_error("read_file", error))?;
+            .map_err(|error| file_error("workspace_read", error))?;
         let resolved = PathBuf::from(output.stdout.trim());
         if output.status != 0 || !resolved.is_absolute() {
-            return Err(file_error("read_file", "容器路径不能解析"));
+            return Err(file_error("workspace_read", "容器路径不能解析"));
         }
         self.policy.authorize_read(&resolved)
     }
@@ -96,28 +87,25 @@ impl MaiWorkspaceFileBackend {
             .resolve_read(&request.path, request.cwd.as_deref())
             .await?;
         let stat = self
-            .stat_optional(StatRequest {
-                path: path.clone(),
-                cwd: None,
-            })
+            .stat_optional(&path)
             .await?
-            .ok_or_else(|| file_error("read_file", "文件不存在"))?;
+            .ok_or_else(|| file_error("workspace_read", "文件不存在"))?;
         if !stat.is_file {
-            return Err(file_error("read_file", "路径不是普通文件"));
+            return Err(file_error("workspace_read", "路径不是普通文件"));
         }
         if request
             .max_bytes
             .is_some_and(|cap| stat.len.is_some_and(|len| len > cap as u64))
         {
-            return Err(file_error("read_file", "文件超过读取上限"));
+            return Err(file_error("workspace_read", "文件超过读取上限"));
         }
         let bytes = self
             .backend
             .read_bytes(&path)
             .await
-            .map_err(|error| file_error("read_file", error))?;
+            .map_err(|error| file_error("workspace_read", error))?;
         if request.max_bytes.is_some_and(|cap| bytes.len() > cap) {
-            return Err(file_error("read_file", "文件在读取期间增大并超过上限"));
+            return Err(file_error("workspace_read", "文件在读取期间增大并超过上限"));
         }
         Ok(bytes)
     }
@@ -138,80 +126,45 @@ impl MaiWorkspaceFileBackend {
         }
         Ok(())
     }
-}
 
-impl StatBackend for MaiWorkspaceFileBackend {
-    type Error = PureError;
-
-    async fn stat_optional(
-        &self,
-        request: StatRequest,
-    ) -> std::result::Result<Option<FileStat>, PureError> {
-        let path = self
-            .resolve_read(&request.path, request.cwd.as_deref())
-            .await?;
+    /// 查询已经在冻结命名空间中解析过的容器物理路径。
+    async fn stat_optional(&self, path: &str) -> std::result::Result<Option<FileStat>, PureError> {
         let command = format!(
             "p={path}; if test -f \"$p\"; then printf 'file\\t'; wc -c < \"$p\"; elif test -d \"$p\"; then printf 'dir\\t0'; elif test -e \"$p\" || test -L \"$p\"; then printf 'other\\t0'; else parent=\"$p\"; while test \"$parent\" != /; do parent=$(dirname -- \"$parent\") || exit 14; if test -d \"$parent\"; then test -x \"$parent\" || exit 13; elif test -e \"$parent\" || test -L \"$parent\"; then exit 14; fi; done; printf 'missing\\t0'; fi",
-            path = shell_quote_word(&path),
+            path = shell_quote_word(path),
         );
         let output = self
             .backend
             .exec(&command)
             .await
-            .map_err(|error| file_error("stat_path", error))?;
+            .map_err(|error| file_error("workspace_metadata", error))?;
         if output.status != 0 {
-            return Err(file_error("stat_path", output.stderr));
+            return Err(file_error("workspace_metadata", output.stderr));
         }
         let mut values = output.stdout.split_whitespace();
         let kind = values
             .next()
-            .ok_or_else(|| file_error("stat_path", "缺少文件类型"))?;
+            .ok_or_else(|| file_error("workspace_metadata", "缺少文件类型"))?;
         let len = values
             .next()
             .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| file_error("stat_path", "缺少有效字节长度"))?;
+            .ok_or_else(|| file_error("workspace_metadata", "缺少有效字节长度"))?;
         if kind == "missing" {
             return Ok(None);
         }
         if !matches!(kind, "file" | "dir" | "other") {
-            return Err(file_error("stat_path", "未知文件类型"));
+            return Err(file_error("workspace_metadata", "未知文件类型"));
         }
         Ok(Some(FileStat {
-            path: request.path,
             is_file: kind == "file",
-            is_dir: kind == "dir",
             len: (kind == "file").then_some(len),
-            readonly: None,
-            modified_at: None,
         }))
     }
 }
 
-impl WorkspaceFileReader for MaiWorkspaceFileBackend {
-    fn default_cwd(&self) -> &str {
-        &self.default_cwd
-    }
-
-    async fn read_text(
-        &self,
-        request: WorkspaceFileReadRequest,
-    ) -> std::result::Result<String, PureError> {
-        let bytes = self
-            .read_bytes(WorkspaceFileReadBytesRequest {
-                path: request.path,
-                cwd: request.cwd,
-                max_bytes: None,
-            })
-            .await?;
-        String::from_utf8(bytes).map_err(|error| file_error("read_file", error))
-    }
-
-    async fn list(
-        &self,
-        request: WorkspaceFileListRequest,
-    ) -> std::result::Result<WorkspaceFileListResult, PureError> {
-        self.list_files(request).await
-    }
+struct FileStat {
+    is_file: bool,
+    len: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,7 +197,7 @@ impl WorkspaceFilePolicy {
         cwd: Option<&str>,
     ) -> std::result::Result<String, PureError> {
         let path = normalize_container_path(&self.default_cwd, cwd, path)
-            .map_err(|error| file_error("read_file", error))?;
+            .map_err(|error| file_error("workspace_read", error))?;
         self.authorize_read(&path)
     }
 
@@ -257,7 +210,7 @@ impl WorkspaceFilePolicy {
             return Ok(path.to_string_lossy().into_owned());
         }
         Err(file_error(
-            "read_file",
+            "workspace_read",
             "路径超出冻结的工作区或只读参考范围",
         ))
     }

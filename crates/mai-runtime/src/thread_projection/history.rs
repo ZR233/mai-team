@@ -324,21 +324,41 @@ impl TurnAccumulator {
         rank: u8,
     ) {
         let id = tool_item_id(call_id);
-        let (name, arguments) =
-            match self
-                .index
+        let previous =
+            self.index
                 .get(&id)
                 .and_then(|position| match self.items[*position].state() {
-                    ThreadItemState::Tool(tool) if arguments.is_empty() => Some((
-                        tool.invocation().name().to_owned(),
-                        tool.invocation().arguments().to_owned(),
-                    )),
-                    _ => None,
-                }) {
-                Some(previous) => previous,
-                None => (tool_id.to_owned(), arguments.to_owned()),
-            };
-        let invocation = ThreadToolInvocation::new(call_id.to_owned(), name, arguments);
+                    ThreadItemState::Tool(tool) => Some(tool.invocation()),
+                    ThreadItemState::Raw(_)
+                    | ThreadItemState::Text(_)
+                    | ThreadItemState::Thinking(_)
+                    | ThreadItemState::Agent(_)
+                    | ThreadItemState::Turn(_)
+                    | ThreadItemState::Inference(_)
+                    | ThreadItemState::Skill(_)
+                    | ThreadItemState::File(_)
+                    | ThreadItemState::ContextCompaction(_) => None,
+                });
+        let task = self.tasks.values().find(|task| task.call_id == call_id);
+        let call = task.and_then(|task| task.invocation.as_ref());
+        let arguments = if arguments.is_empty() {
+            call.map(|call| call.arguments.content())
+                .or_else(|| previous.map(ThreadToolInvocation::arguments))
+                .unwrap_or_default()
+        } else {
+            arguments
+        };
+        let mut invocation =
+            ThreadToolInvocation::new(call_id.to_owned(), tool_id.to_owned(), arguments.to_owned());
+        invocation.presentation_contract = call
+            .and_then(|call| call.presentation_contract.as_ref())
+            .map(|contract| contract.as_str().to_owned())
+            .or_else(|| previous.and_then(|tool| tool.presentation_contract.clone()));
+        invocation.summary = Some(super::tool_presentation::summary(tool_id, arguments).0);
+        if let Some(task) = task {
+            invocation.task_id = Some(task.id.clone());
+            invocation.parent_tool_call_id = task.parent_call_id.clone();
+        }
         let item = self.item(
             id,
             ThreadItemState::Tool(ThreadToolItem::new(invocation, state)),
@@ -382,7 +402,7 @@ impl TurnAccumulator {
         {
             return;
         }
-        if delivery.tool_id != any_agent::control::finish_turn::TOOL_FINISH_TURN {
+        if delivery.tool_id != crate::turn::tool_sets::TOOL_FINISH_TURN {
             return;
         }
         let Some(message) = delivery.output.data().and_then(serde_json::Value::as_str) else {
@@ -436,6 +456,12 @@ impl TurnAccumulator {
                 tool_state.clone(),
                 RANK_CALL,
             );
+            if let Some(contract) = &call.presentation_contract
+                && let Some(position) = self.index.get(&tool_item_id(&call.call_id))
+                && let ThreadItemState::Tool(tool) = &mut self.items[*position].state
+            {
+                tool.invocation.presentation_contract = Some(contract.as_str().to_owned());
+            }
         }
         // 已提交的正文由同一条 commit 的 context 记录投影，避免与 Attempt 重复。
         if let Some(lifecycle) = lifecycle {
@@ -832,6 +858,12 @@ impl TurnAccumulator {
                 running_tool(),
                 RANK_CALL,
             );
+            if let Some(contract) = &call.presentation_contract
+                && let Some(position) = self.index.get(&tool_item_id(&call.call_id))
+                && let ThreadItemState::Tool(tool) = &mut self.items[*position].state
+            {
+                tool.invocation.presentation_contract = Some(contract.as_str().to_owned());
+            }
         }
     }
 }
@@ -1276,8 +1308,9 @@ mod tests {
                     target: any_agent::thread::ToolDeliveryTarget::CallResult,
                     call_id: "finish-call".to_owned(),
                     tool_id: "finish_turn".to_owned(),
-                    output: any_agent::control::finish_turn::report_output(message.to_owned())
-                        .unwrap(),
+                    output: any_agent::control::submit_report::report_output(message.to_owned())
+                        .unwrap()
+                        .ending_turn(),
                     delivered_context: vec![text(message)],
                     outcome: ToolOutcome::Succeeded,
                     cancellation_cause: None,

@@ -184,7 +184,6 @@ pub(crate) enum CaptureAcceptance {
 /// 因此已受理（可能已写盘）的字节始终是有界的，且不会出现两个互相矛盾的失败原因。
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureSession {
-    storage_copies: u64,
     limit_bytes: u64,
     charged_bytes: Arc<AtomicU64>,
     refused_bytes: Arc<AtomicU64>,
@@ -195,20 +194,11 @@ pub(crate) struct CaptureSession {
 impl CaptureSession {
     pub(crate) fn new(limit_bytes: u64) -> Self {
         Self {
-            storage_copies: 1,
             limit_bytes,
             charged_bytes: Arc::new(AtomicU64::new(0)),
             refused_bytes: Arc::new(AtomicU64::new(0)),
             fault: Arc::new(Mutex::new(None)),
             capture_stopped: CancellationToken::new(),
-        }
-    }
-
-    /// 工具命令还要把每个流发布到容器；接纳前同时预留该副本的真实成本。
-    pub(crate) fn with_publication(limit_bytes: u64) -> Self {
-        Self {
-            storage_copies: 2,
-            ..Self::new(limit_bytes)
         }
     }
 
@@ -289,7 +279,6 @@ impl CaptureSession {
 /// 一个流已写盘的捕获结果。
 #[derive(Debug)]
 pub(crate) struct StreamCapture {
-    pub(crate) text_lossy: bool,
     /// 有界的内存观察视图（可能被截断，与容量终止无关）。
     pub(crate) text: String,
     /// 真实写入捕获文件的字节数；artifact 大小必须用它。
@@ -322,7 +311,6 @@ where
                     message: error.to_string(),
                 });
                 return StreamCapture {
-                    text_lossy: false,
                     text: String::new(),
                     total_bytes,
                     truncated: false,
@@ -346,7 +334,7 @@ where
             let bytes = &chunk[..read];
 
             // 接纳前计费：被拒绝的字节不写盘，真实磁盘占用因此不会超过共享额度。
-            match session.charge(capture_storage_cost(read) * session.storage_copies) {
+            match session.charge(capture_storage_cost(read)) {
                 CaptureAcceptance::Accepted => {}
                 CaptureAcceptance::OutputLimitExceeded {
                     limit_bytes,
@@ -412,7 +400,6 @@ where
         let bytes = view.into_bytes();
         let text = String::from_utf8_lossy(&bytes);
         StreamCapture {
-            text_lossy: matches!(text, std::borrow::Cow::Owned(_)),
             text: text.into_owned(),
             total_bytes,
             truncated,
@@ -505,8 +492,19 @@ pub(crate) async fn terminate_captured_exec(
     host_pid: Option<u32>,
     child: &mut Child,
 ) -> CapturedExecTermination {
+    let command = managed_exec_kill_command(pid_file);
+    terminate_exec_with(docker_binary, container_id, &command, host_pid, child).await
+}
+
+pub(crate) async fn terminate_exec_with(
+    docker_binary: &str,
+    container_id: &str,
+    stop_command: &str,
+    host_pid: Option<u32>,
+    child: &mut Child,
+) -> CapturedExecTermination {
     let (container_termination, (docker_exec_exited, status)) = tokio::join!(
-        terminate_container_process_group(docker_binary, container_id, pid_file),
+        terminate_container_process_group(docker_binary, container_id, stop_command),
         terminate_exec_process_group(host_pid, child),
     );
     CapturedExecTermination {
@@ -524,14 +522,13 @@ pub(crate) async fn terminate_captured_exec(
 async fn terminate_container_process_group(
     docker_binary: &str,
     container_id: &str,
-    pid_file: &str,
+    command: &str,
 ) -> ContainerTerminationOutcome {
-    let command = managed_exec_kill_command(pid_file);
     let mut kill = Command::new(docker_binary);
     kill.arg("exec")
         .arg(container_id)
         .arg("/bin/sh")
-        .args(["-c", command.as_str()])
+        .args(["-c", command])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

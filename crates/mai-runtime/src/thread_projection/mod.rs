@@ -17,14 +17,16 @@
 //! 消费入口见 [`project_snapshot`]（权威首帧）、[`project_turn`]（Turn 帧）、
 //! [`project_turn_history_from_effects`]（按 effect 归并的 Turn history 页）与 [`status`]。
 
+mod activity;
 mod artifacts;
 mod effect_items;
 mod history;
 mod snapshot;
 mod sse;
+mod tool_presentation;
 mod turns;
 
-pub(crate) use artifacts::artifact_receipt;
+pub(crate) use artifacts::{artifact_receipt, command_artifacts};
 pub(crate) use history::{
     project_active_turn_items_from_effects, project_completed_turn,
     project_turn_history_from_effects, turn_terminal_sequence,

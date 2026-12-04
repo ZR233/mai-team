@@ -15,7 +15,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
@@ -86,9 +86,8 @@ export default function ProvidersPage() {
   return <div className="flex h-full min-h-0 flex-col bg-background">
     <WorkspaceHeader crumbs={[{ label: "Providers" }]} actions={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
     <div className="min-h-0 flex-1 overflow-auto"><div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 md:p-6">
-      <div><h2 className="text-base font-semibold">Provider instances</h2><p className="text-sm text-muted-foreground">Manage account endpoints, credentials, and catalogs.</p></div>
       {providers.data.providers.length === 0
-        ? <EmptyState title="No providers configured" description="Create an account from a preset or define your own models." action={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
+        ? <EmptyState title="No providers configured" action={<Button onClick={() => setEditing("new")}><Plus data-icon="inline-start" /> Add provider</Button>} />
         : <>
         <div className="divide-y rounded-lg border md:hidden">{providers.data.providers.map((provider, index) => <div key={provider.id} className="space-y-2 p-3">
           <div className="flex items-center gap-3"><Avatar className="size-9 rounded-lg"><AvatarFallback className="rounded-lg">{provider.config.name.slice(0, 1).toUpperCase()}</AvatarFallback></Avatar><div className="min-w-0"><div className="text-sm font-medium">{provider.config.name}</div><div className="truncate text-xs text-muted-foreground">{provider.id} · {provider.config.base_url}</div></div></div>
@@ -123,10 +122,10 @@ function ProviderActions({ provider, testing, onInspect, onTest, onEdit, onRemov
 function ProviderModels({ provider, onClose }: { provider: ProviderInstance | null; onClose(): void }) {
   if (!provider) return null
   return <Sheet open onOpenChange={(open: boolean) => { if (!open) onClose() }}>
-    <SheetContent className="w-full gap-0 sm:max-w-2xl">
-      <SheetHeader><SheetTitle>{provider.config.name} models</SheetTitle><SheetDescription>Resolved model profiles and capabilities. {provider.models.length} models available.</SheetDescription></SheetHeader>
+    <SheetContent aria-describedby={undefined} className="w-full gap-0 sm:max-w-2xl">
+      <SheetHeader><SheetTitle>{provider.config.name} models</SheetTitle></SheetHeader>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-5">
-        {provider.models.length === 0 && <EmptyState title="No models available" description="Check the account catalog or custom model declarations." />}
+        {provider.models.length === 0 && <EmptyState title="No models available" />}
         {provider.models.map((model) => <section key={model.id} className="space-y-3 rounded-lg border p-4">
           <div><h3 className="text-sm font-semibold">{model.display_name}</h3><p className="font-mono text-xs text-muted-foreground">{model.id}</p>{model.description && <p className="mt-1 text-xs text-muted-foreground">{model.description}</p>}</div>
           <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
@@ -228,16 +227,16 @@ function ProviderEditor({ catalog, response, index, onClose, onSave }: {
   }
 
   return <Sheet open onOpenChange={(open: boolean) => { if (!open) onClose() }}>
-    <SheetContent className="w-full gap-0 sm:max-w-2xl">
-      <SheetHeader><SheetTitle>{existing ? `Edit ${existing.config.name}` : "Add provider"}</SheetTitle><SheetDescription>Configure the account endpoint and credentials.</SheetDescription></SheetHeader>
+    <SheetContent aria-describedby={undefined} className="w-full gap-0 sm:max-w-2xl">
+      <SheetHeader><SheetTitle>{existing ? `Edit ${existing.config.name}` : "Add provider"}</SheetTitle></SheetHeader>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2"><FieldGroup className="grid sm:grid-cols-2">
-        <Field><FieldLabel>Source</FieldLabel><Select value={form.source === "preset" ? form.presetId : "custom"} onValueChange={chooseSource}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{form.presetId && !preset && <SelectItem value={form.presetId}>{form.presetId}</SelectItem>}{catalog.presets.map((item) => <SelectItem key={item.id} value={item.id}>{item.display_name}</SelectItem>)}<SelectItem value="custom">Custom account</SelectItem></SelectGroup></SelectContent></Select></Field>
+        <Field><FieldLabel htmlFor="provider-source">Source</FieldLabel><Select value={form.source === "preset" ? form.presetId : "custom"} onValueChange={chooseSource}><SelectTrigger id="provider-source" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectGroup>{form.presetId && !preset && <SelectItem value={form.presetId}>{form.presetId}</SelectItem>}{catalog.presets.map((item) => <SelectItem key={item.id} value={item.id}>{item.display_name}</SelectItem>)}<SelectItem value="custom">Custom account</SelectItem></SelectGroup></SelectContent></Select></Field>
         <Field><FieldLabel htmlFor="provider-id">Provider ID</FieldLabel><Input id="provider-id" value={form.id} disabled={existing !== null} onChange={(event) => update({ id: event.target.value })} /></Field>
         <Field><FieldLabel htmlFor="provider-name">Display name</FieldLabel><Input id="provider-name" value={form.name} onChange={(event) => update({ name: event.target.value })} /></Field>
         <Field><FieldLabel htmlFor="provider-url">Base URL override</FieldLabel><Input id="provider-url" value={form.baseUrl} onChange={(event) => update({ baseUrl: event.target.value, ...(!existing && preset && form.bearerTokenEnv === preset.credential.env_var && event.target.value !== preset.base_url && { bearerTokenEnv: "" }) })} /></Field>
         {form.source === "custom" && <>
           <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-protocol">Protocol</FieldLabel><Input id="provider-protocol" list="provider-protocols" value={form.protocol} onChange={(event) => update({ protocol: event.target.value })} /><datalist id="provider-protocols">{[...new Set(catalog.presets.map((item) => item.protocol))].map((protocol) => <option key={protocol} value={protocol} />)}</datalist></Field>
-          <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-custom-models">Custom model declarations (JSON)</FieldLabel><Textarea id="provider-custom-models" className="min-h-28 font-mono text-xs" placeholder={'[{"id":"my-model"}]'} value={form.customModels} onChange={(event) => update({ customModels: event.target.value })} /><FieldDescription>Submit the full custom model list to replace it. Leave blank to keep existing declarations. Models accept optional metadata and options objects.</FieldDescription></Field>
+          <Field className="sm:col-span-2"><FieldLabel htmlFor="provider-custom-models">Custom model declarations (JSON)</FieldLabel><Textarea id="provider-custom-models" className="min-h-28 font-mono text-xs" placeholder={'[{"id":"my-model"}]'} value={form.customModels} onChange={(event) => update({ customModels: event.target.value })} /><FieldDescription>Replaces the entire model list. Leave blank to keep saved models.</FieldDescription></Field>
         </>}
         <Field><FieldLabel htmlFor="provider-api-key">{preset?.credential.label || "API key"}</FieldLabel><Input id="provider-api-key" type="password" value={form.bearerToken} disabled={form.clearBearerToken} onChange={(event) => update({ bearerToken: event.target.value })} placeholder={existing?.has_api_key ? "Credential available" : undefined} /></Field>
         <Field><FieldLabel htmlFor="provider-api-env">Credential environment</FieldLabel><Input id="provider-api-env" value={form.bearerTokenEnv} disabled={form.clearEnv} onChange={(event) => update({ bearerTokenEnv: event.target.value })} placeholder={existing?.has_bearer_token_env ? "Reference saved" : undefined} /></Field>

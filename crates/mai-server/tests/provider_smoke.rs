@@ -141,7 +141,7 @@ impl SmokeServer {
         let tool_turn = self
             .send_message(
                 agent_id,
-                "Use exactly one harmless tool call to inspect the current workspace, preferably list_files with max_files 3. After the tool result, reply with exactly: tool-smoke-ok",
+                "Discover exec and use run_code with Lua to inspect the workspace (for example `local r = proc.wait(tools.exec{command=\"pwd\"}); assert(r.code == 0, r.stderr); return r.stdout`). After the tool result, reply with exactly: tool-smoke-ok",
             )
             .await?;
         let tool_turn_id = required_string(&tool_turn, "/turn_id", provider)?;
@@ -242,7 +242,7 @@ impl SmokeServer {
                 && call
                     .get("tool_name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| matches!(name, "list_files" | "read_file" | "search_files"))
+                    .is_some_and(|name| matches!(name, "run_code" | "exec"))
         }) {
             return Ok(());
         }

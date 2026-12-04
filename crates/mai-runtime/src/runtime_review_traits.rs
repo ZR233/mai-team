@@ -4,13 +4,13 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
     async fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        turn_id: Option<&str>,
+        input_id: Option<&str>,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
             crate::session_history::flush_resident_history(&resident).await?;
         }
         let reader = self.session_history.read(reviewer_agent_id).await?;
-        projects::review::history::snapshot(&reader, turn_id).await
+        projects::review::history::snapshot(&reader, input_id).await
     }
 }
 
@@ -268,7 +268,7 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     }
 
     async fn reviewer_model(&self) -> Result<AgentModelPreference> {
-        Ok(self.resolve_role_agent_model(AgentRole::Reviewer).await?)
+        self.resolve_role_agent_model(AgentRole::Reviewer).await
     }
 
     fn project_reviewer_agents(
@@ -397,13 +397,17 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
         agent_id: AgentId,
         message: String,
         skill_mentions: Vec<String>,
-    ) -> impl std::future::Future<Output = Result<TurnId>> + Send {
+    ) -> impl std::future::Future<Output = Result<mai_protocol::InputId>> + Send {
         AgentRuntime::send_message(self, agent_id, message, skill_mentions)
     }
 
-    async fn last_turn_response(&self, agent_id: AgentId) -> Result<Option<String>> {
+    async fn last_turn_response(
+        &self,
+        agent_id: AgentId,
+        input_id: &mai_protocol::InputId,
+    ) -> Result<Option<String>> {
         Ok(self
-            .completed_thread_turn(agent_id, None)
+            .completed_thread_turn_for_input(agent_id, input_id)
             .await?
             .and_then(|history| last_final_text(&history.items)))
     }
@@ -557,19 +561,19 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
             .await?)
     }
 
-    async fn update_project_review_run_turn(
+    async fn bind_project_review_run_input(
         &self,
         project_id: ProjectId,
         run_id: Uuid,
         reviewer_agent_id: AgentId,
-        turn_id: TurnId,
+        input_id: mai_protocol::InputId,
     ) -> Result<()> {
-        projects::review::runs::update_project_review_run_turn(
+        projects::review::runs::bind_project_review_run_input(
             &self.deps.store,
             project_id,
             run_id,
             reviewer_agent_id,
-            turn_id,
+            input_id,
         )
         .await
     }
@@ -611,17 +615,18 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         &self,
         reviewer_id: AgentId,
         message: String,
-    ) -> impl std::future::Future<Output = Result<TurnId>> + Send {
+    ) -> impl std::future::Future<Output = Result<mai_protocol::InputId>> + Send {
         projects::review::reviewer::start_reviewer_turn(self, reviewer_id, message)
     }
 
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
+        input_id: &mai_protocol::InputId,
         cancellation_token: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<crate::runtime_agent_api::ThreadWaitOutcome>> + Send
     {
-        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, cancellation_token)
+        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, input_id, cancellation_token)
     }
 
     async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
@@ -633,8 +638,9 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
+        input_id: &mai_protocol::InputId,
     ) -> impl std::future::Future<Output = Result<String>> + Send {
-        projects::review::reviewer::last_turn_response(self, reviewer_id)
+        projects::review::reviewer::last_turn_response(self, reviewer_id, input_id)
     }
 
     async fn reviewer_target_is_stale(&self, reviewer_id: AgentId) -> Result<bool> {
@@ -1208,18 +1214,27 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             .await?)
     }
 
-    async fn recover_expired_project_review_jobs(&self, now: DateTime<Utc>) -> Result<usize> {
+    async fn recover_expired_project_review_jobs(
+        &self,
+        project_id: ProjectId,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         Ok(self
             .deps
             .store
-            .recover_expired_project_review_jobs(now)
+            .recover_expired_project_review_jobs(project_id, now)
             .await?)
     }
 
-    async fn archive_expired_project_review_runs(&self, now: DateTime<Utc>) -> Result<usize> {
+    async fn archive_expired_project_review_runs(
+        &self,
+        project_id: ProjectId,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         projects::review::runs::archive_expired_project_review_runs(
             &self.deps.store,
             self.as_ref(),
+            project_id,
             now,
         )
         .await
@@ -1227,22 +1242,25 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
 
     async fn release_expired_archived_terminal_project_review_ownership(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> Result<usize> {
         Ok(self
             .deps
             .store
-            .release_expired_archived_terminal_project_review_ownership(now)
+            .release_expired_archived_terminal_project_review_ownership(project_id, now)
             .await?)
     }
 
     async fn recover_expired_terminal_project_review_runs(
         &self,
+        project_id: ProjectId,
         now: DateTime<Utc>,
     ) -> Result<usize> {
         projects::review::runs::recover_expired_terminal_project_review_runs(
             &self.deps.store,
             self.as_ref(),
+            project_id,
             now,
         )
         .await

@@ -15,9 +15,7 @@ mod process;
 mod selection;
 mod shell;
 
-pub use process::{
-    DockerInputTarget, DockerProcessInvocation, DockerProcessOwner, ProcessCapturePaths,
-};
+pub use process::DockerCommand;
 pub use shell::shell_quote_word;
 
 pub use args::ContainerCreateOptions;

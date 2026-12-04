@@ -74,3 +74,68 @@ pub(crate) fn has_sqlite_header(path: &Path) -> Result<bool> {
     let bytes_read = std::io::Read::read(&mut std::fs::File::open(path)?, &mut header)?;
     Ok(bytes_read == SQLITE_HEADER.len() && header.as_slice() == SQLITE_HEADER)
 }
+
+/// 为 schema 39 增加兼容的可空列；不重写旧记录或放行其他 schema 版本。
+pub(crate) fn ensure_review_run_input_column(path: &Path) -> Result<()> {
+    let mut connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(SQLITE_POOL_WAIT_TIMEOUT_SECS))?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('project_review_runs') WHERE name = 'input_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        transaction.execute(
+            "ALTER TABLE project_review_runs ADD COLUMN input_id TEXT",
+            [],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn schema_39_without_input_column_reopens_without_rewriting_legacy_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mai.sqlite3");
+        let config = dir.path().join("config.toml");
+        drop(
+            crate::MaiStore::open_with_config_path(&path, &config)
+                .await
+                .unwrap(),
+        );
+        let project = uuid::Uuid::new_v4();
+        let run = uuid::Uuid::new_v4();
+        let db = Connection::open(&path).unwrap();
+        db.execute("ALTER TABLE project_review_runs DROP COLUMN input_id", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO project_review_runs (id, project_id, attempt_index, turn_id, started_at, status, usage_json, history_status)
+             VALUES (?1, ?2, 1, 'legacy-input', '2026-01-01T00:00:00Z', 'running', ?3, 'available')",
+            params![run.to_string(), project.to_string(), serde_json::to_string(&mai_protocol::RuntimeUsageSnapshot::default()).unwrap()],
+        ).unwrap();
+        drop(db);
+        let store = crate::MaiStore::open_with_config_path(&path, &config)
+            .await
+            .unwrap();
+        let row = store
+            .load_project_review_run(project, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                row.summary.input_id.as_deref(),
+                row.summary.accepted_input_id()
+            ),
+            (None, Some("legacy-input"))
+        );
+    }
+}

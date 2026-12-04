@@ -4,6 +4,7 @@ use crate::{ThreadToolItem, TokenUsageSnapshot, TurnState};
 use serde::{Deserialize, Serialize};
 
 /// Timeline 的唯一持久条目。`ordinal` 在首次插入时固定。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadItem {
@@ -15,6 +16,19 @@ pub struct ThreadItem {
     pub created_at: i64,
     pub updated_at: i64,
     pub state: ThreadItemState,
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_role: Option<TimelineRole>,
+}
+
+/// 时间线编组语义，与工具呈现契约独立。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TimelineRole {
+    Hidden,
+    Work,
+    Boundary,
 }
 
 impl ThreadItem {
@@ -29,6 +43,29 @@ impl ThreadItem {
         updated_at: i64,
         state: ThreadItemState,
     ) -> Self {
+        let timeline_role = match &state {
+            // 阶段性过程说明（Commentary）与最终回复（Final）同属主时间线边界，
+            // 让读者无需展开折叠工具组即可跟进进展并天然切分相邻工作组。
+            ThreadItemState::Text(text) => match text.channel {
+                ThreadTextChannel::User
+                | ThreadTextChannel::ParentAgent
+                | ThreadTextChannel::Commentary
+                | ThreadTextChannel::Final => TimelineRole::Boundary,
+            },
+            ThreadItemState::ContextCompaction(_) => TimelineRole::Boundary,
+            ThreadItemState::Tool(tool)
+                if matches!(tool.invocation().name(), "discover_tools" | "task") =>
+            {
+                TimelineRole::Hidden
+            }
+            ThreadItemState::Turn(_) | ThreadItemState::Inference(_) => TimelineRole::Hidden,
+            ThreadItemState::Raw(_)
+            | ThreadItemState::Tool(_)
+            | ThreadItemState::Thinking(_)
+            | ThreadItemState::Agent(_)
+            | ThreadItemState::Skill(_)
+            | ThreadItemState::File(_) => TimelineRole::Work,
+        };
         Self {
             id,
             thread_id,
@@ -38,6 +75,7 @@ impl ThreadItem {
             created_at,
             updated_at,
             state,
+            timeline_role: Some(timeline_role),
         }
     }
 
@@ -76,6 +114,7 @@ impl ThreadItem {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum ThreadItemState {
@@ -92,6 +131,7 @@ pub enum ThreadItemState {
 }
 
 /// 历史记录缺少可用解码器时展示的原始数据。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRawPayload {
@@ -101,6 +141,7 @@ pub struct ThreadRawPayload {
 }
 
 /// 原始历史条目的只读产品视图。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRawItem {
@@ -109,10 +150,12 @@ pub struct ThreadRawItem {
     pub recorded_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTurnItem {
     pub state: TurnState,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
 }
@@ -131,21 +174,26 @@ impl ThreadTurnItem {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadAttachment {
     pub id: String,
     pub modality: AttachmentModality,
     pub media_type: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     pub byte_size: u64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTextItem {
@@ -180,6 +228,7 @@ impl ThreadTextItem {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadTextChannel {
@@ -190,6 +239,7 @@ pub enum ThreadTextChannel {
     Final,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadThinkingItem {
@@ -200,6 +250,7 @@ pub struct ThreadThinkingItem {
     pub lifecycle: ThreadContentLifecycle,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum ThreadContentLifecycle {
@@ -230,16 +281,19 @@ impl ThreadContentLifecycle {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamingThreadContent;
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedThreadContent {
     pub completed_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedThreadContent {
@@ -247,6 +301,7 @@ pub struct FailedThreadContent {
     pub error: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelledThreadContent {
@@ -254,15 +309,18 @@ pub struct CancelledThreadContent {
     pub reason: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadFileItem {
     pub path: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
     pub completed_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadContextCompactionItem {
@@ -271,6 +329,7 @@ pub struct ThreadContextCompactionItem {
     pub compacted_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadAgentItem {
@@ -278,11 +337,13 @@ pub struct ThreadAgentItem {
     pub state: ThreadAgentState,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadAgentIdentity {
     pub id: String,
     pub path: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_path: Option<String>,
     pub role: String,
@@ -290,6 +351,7 @@ pub struct ThreadAgentIdentity {
     pub depth: u32,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum ThreadAgentState {
@@ -301,14 +363,17 @@ pub enum ThreadAgentState {
     Failed(FailedThreadAgent),
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedThreadAgent;
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningThreadAgent;
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SucceededThreadAgent {
@@ -316,6 +381,7 @@ pub struct SucceededThreadAgent {
     pub summary: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeniedThreadAgent {
@@ -323,6 +389,7 @@ pub struct DeniedThreadAgent {
     pub reason: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelledThreadAgent {
@@ -330,6 +397,7 @@ pub struct CancelledThreadAgent {
     pub reason: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedThreadAgent {
@@ -337,6 +405,7 @@ pub struct FailedThreadAgent {
     pub error: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadInferenceItem {
@@ -345,6 +414,7 @@ pub struct ThreadInferenceItem {
     pub state: ThreadInferenceState,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum ThreadInferenceState {
@@ -354,10 +424,12 @@ pub enum ThreadInferenceState {
     Cancelled(CancelledThreadInference),
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningThreadInference;
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedThreadInference {
@@ -365,6 +437,7 @@ pub struct CompletedThreadInference {
     pub usage: TokenUsageSnapshot,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedThreadInference {
@@ -372,6 +445,7 @@ pub struct FailedThreadInference {
     pub error: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelledThreadInference {
@@ -380,6 +454,7 @@ pub struct CancelledThreadInference {
 }
 
 /// 时间线中成功加载 Skill 的记录。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSkillItem {
@@ -392,6 +467,7 @@ impl ThreadSkillItem {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttachmentModality {
@@ -401,6 +477,7 @@ pub enum AttachmentModality {
 }
 
 /// 会话中成功加载到模型上下文的 Skill。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkillActivation {
@@ -413,6 +490,7 @@ pub struct SkillActivation {
     pub activated_at: i64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 pub enum SkillActivationResourceBase {
@@ -421,6 +499,7 @@ pub enum SkillActivationResourceBase {
     Opaque { description: String },
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     rename_all = "camelCase",
@@ -431,4 +510,53 @@ pub enum SkillActivationResourceBase {
 pub enum SkillActivationCause {
     Tool { tool_call_id: String },
     UserGesture { invocation_id: String },
+}
+
+#[cfg(test)]
+mod timeline_role_tests {
+    use pretty_assertions::assert_eq;
+
+    use super::{
+        CompletedThreadContent, ThreadContentLifecycle, ThreadContextCompactionItem, ThreadItem,
+        ThreadItemState, ThreadTextChannel, ThreadTextItem, TimelineRole,
+    };
+
+    #[test]
+    fn commentary_text_is_timeline_boundary() {
+        let item = ThreadItem::new(
+            "text-1".to_string(),
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            1,
+            1,
+            100,
+            100,
+            ThreadItemState::Text(ThreadTextItem::new(
+                ThreadTextChannel::Commentary,
+                "先检查提示词装配与时间线投影。".to_string(),
+                Vec::new(),
+                ThreadContentLifecycle::Completed(CompletedThreadContent { completed_at: 100 }),
+            )),
+        );
+        assert_eq!(item.timeline_role, Some(TimelineRole::Boundary));
+    }
+
+    #[test]
+    fn context_compaction_is_timeline_boundary() {
+        let item = ThreadItem::new(
+            "compact-1".to_string(),
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            2,
+            1,
+            200,
+            200,
+            ThreadItemState::ContextCompaction(ThreadContextCompactionItem {
+                before_tokens: Some(120_000),
+                after_tokens: Some(24_000),
+                compacted_at: 200,
+            }),
+        );
+        assert_eq!(item.timeline_role, Some(TimelineRole::Boundary));
+    }
 }

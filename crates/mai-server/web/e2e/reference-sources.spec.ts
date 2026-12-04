@@ -173,6 +173,9 @@ test("CAS 冲突显示服务端版本且不覆盖本地草稿", async ({ page })
 test("设置页登记参考源并显示验证进度", async ({ page }) => {
   await page.goto("/settings/reference-sources")
 
+  await expect(page.getByRole("heading", { name: "Reference Sources" })).toHaveCount(1)
+  await expect(page.getByText("Read-only source snapshots", { exact: true })).toHaveCount(0)
+
   await expect(page.getByRole("button", { name: "Register source" })).toBeVisible()
   await expect(page.getByRole("cell", { name: /^Linux reference \/srv\/mai-/ })).toContainText("/srv/mai-references/source-1/repo")
   await expect(page.getByText("scanning")).toBeVisible()

@@ -89,6 +89,7 @@ describe("provider catalog driven editor", () => {
     expect(screen.getAllByText("responses")[0]).toBeVisible()
     expect(screen.getAllByText("web_socket")[0]).toBeVisible()
     expect(screen.getAllByText("future-model")[0]).toBeVisible()
+    expect(screen.queryByText("Manage account endpoints, credentials, and catalogs.")).not.toBeInTheDocument()
     await userEvent.click(screen.getAllByRole("button", { name: "View Future Cloud models" })[0])
     expect(screen.getByText("Future Model")).toBeVisible()
     expect(screen.getByText("1,000,000")).toBeVisible()

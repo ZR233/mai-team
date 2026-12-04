@@ -15,7 +15,7 @@ use crate::client::DockerClient;
 use crate::error::{DockerError, Result};
 use crate::mount::{ContainerVolumeMount, validate_volume_mounts};
 use crate::naming::MANAGED_LABEL;
-use crate::process::driver::{CaptureRequest, CaptureStorage, ShellMode, capture_command};
+use crate::process::driver::{CaptureRequest, capture_command};
 
 #[cfg(test)]
 use crate::capture::captured_exec_shell_args;
@@ -224,10 +224,7 @@ impl DockerClient {
                     stderr: &stderr,
                     model_limit: limit,
                     capture_limit: capture_limit_bytes,
-                    shell: ShellMode::Login,
-                    storage: CaptureStorage::LocalOnly,
                 },
-                None,
             )
             .await
         });
@@ -301,7 +298,7 @@ impl DockerClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.kill_on_drop(true);
-        let mut child = cmd.spawn()?;
+        let mut child = crate::process::spawn(&mut cmd)?;
         let output =
             collect_child_output(&mut child, params.timeout_secs, "docker sidecar command").await?;
         Ok(ExecOutput {
@@ -332,7 +329,7 @@ impl DockerClient {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        Ok(cmd.spawn()?)
+        Ok(crate::process::spawn(&mut cmd)?)
     }
 
     /// 生成在宿主侧以 stdio 驱动容器内进程的 `docker exec -i` argv。
@@ -468,7 +465,7 @@ impl DockerClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        Ok(cmd.spawn()?)
+        Ok(crate::process::spawn(&mut cmd)?)
     }
 }
 

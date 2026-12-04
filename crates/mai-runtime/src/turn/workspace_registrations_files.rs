@@ -1,81 +1,42 @@
-//! JSON 文本读取采用 typed author；原始 patch 直接进入 SDK 的 grammar 工具。
-
-use super::{MaiWorkspaceAccess, files::WorkspaceFileReader, read};
-use any_agent::{Tool, ToolDefinition, TypedTool};
+//! 保持原始补丁格式，由 SDK 解析；修改路径由容器工作区租约核验。
+use super::MaiWorkspaceAccess;
 use any_agent::{
+    Tool, ToolDefinition,
     context::OpaquePayload,
     tool::{
         ToolOutput,
         opaque::{CallContext, ToolError},
     },
 };
+use pl_agent_tool::InputFormat;
 use pl_tool_filesystem::apply_patch::{ApplyPatchTool, PatchContext, PatchExecutor};
 use std::sync::Arc;
 
-pub(super) struct ReadBinding<B> {
-    backend: Arc<B>,
-    workspace: MaiWorkspaceAccess,
-}
-impl<B> ReadBinding<B> {
-    pub(super) fn new(backend: Arc<B>, workspace: MaiWorkspaceAccess) -> Self {
-        Self { backend, workspace }
-    }
-}
-
-impl<B: WorkspaceFileReader> TypedTool for ReadBinding<B> {
-    const NAME: &'static str = "read_file";
-    const DESCRIPTION: &'static str = "按行读取已知文件路径的 UTF-8 文本。路径不确定时，用 list_files 在目标目录中查找；一个仓库视图中的路径可能不存在于另一视图。startLine 从 1 开始，maxLines 默认 200。每页在响应大小内返回完整行，使用 nextStartLine 继续读取。超过文件末尾返回空文本，endLine 为文件总行数。单行超过响应大小时，用 exec_command 读取片段。contentHash 是整个原文件的摘要。";
-    type Args = read::ReadFileInput;
-    type Context = CallContext;
-    type Output = ToolOutput;
-    type Error = ToolError;
-    async fn execute(
-        &self,
-        input: Self::Args,
-        context: CallContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let _read = self.workspace.read(&context.cancellation).await?;
-        read::output(read::read_file(self.backend.as_ref(), input).await?)
-    }
-}
-
-pub(super) struct ListBinding<B> {
-    backend: Arc<B>,
-    workspace: MaiWorkspaceAccess,
-}
-impl<B> ListBinding<B> {
-    pub(super) fn new(backend: Arc<B>, workspace: MaiWorkspaceAccess) -> Self {
-        Self { backend, workspace }
-    }
-}
-
-impl<B: WorkspaceFileReader> TypedTool for ListBinding<B> {
-    const NAME: &'static str = "list_files";
-    const DESCRIPTION: &'static str = "列出工作区后代路径，可指定 glob 和 includeDirs。默认 100 条，最多 200 条；继续分页须原样使用 nextCursor，保持 path/cwd/glob/includeDirs 不变。命令或写操作会使游标失效。resultHash 是本页结果摘要；忽略规则可能隐藏 Git/build 内部路径，空结果不证明物理目录为空。";
-    type Args = read::ListFilesInput;
-    type Context = CallContext;
-    type Output = ToolOutput;
-    type Error = ToolError;
-    async fn execute(
-        &self,
-        input: Self::Args,
-        context: CallContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let _read = self.workspace.read(&context.cancellation).await?;
-        read::output(read::list_files(self.backend.as_ref(), &self.workspace, input).await?)
-    }
-}
-
 pub(super) struct PatchBinding<B> {
-    tool: ApplyPatchTool<FileLease<B>>,
+    definition: ToolDefinition,
     backend: Arc<B>,
     workspace: MaiWorkspaceAccess,
 }
 
-impl<B> PatchBinding<B> {
+impl<B: PatchExecutor + 'static> PatchBinding<B> {
     pub(super) fn new(backend: Arc<B>, workspace: MaiWorkspaceAccess) -> Self {
+        let tool = ApplyPatchTool::<FileLease<B>>::default();
+        let definition = tool.definition();
+        let InputFormat::Grammar {
+            syntax,
+            definition: grammar,
+        } = definition.input()
+        else {
+            unreachable!("SDK apply_patch 必须声明原始 patch grammar");
+        };
+        let definition = ToolDefinition::grammar(
+            definition.name(),
+            format!("{} Wait for in-flight commands (close interactive stdin first) before patching. If workspace_busy, retry after they settle.", definition.description()),
+            syntax.clone(),
+            grammar.clone(),
+        ).expect("复用 SDK 已验证的补丁语法");
         Self {
-            tool: ApplyPatchTool::default(),
+            definition,
             backend,
             workspace,
         }
@@ -93,13 +54,13 @@ impl<B: PatchExecutor> PatchExecutor for FileLease<B> {
     }
 }
 
-impl<B: WorkspaceFileReader + PatchExecutor> Tool for PatchBinding<B> {
+impl<B: PatchExecutor + 'static> Tool for PatchBinding<B> {
     type Input = OpaquePayload;
     type Context = CallContext;
     type Output = ToolOutput;
     type Error = ToolError;
     fn definition(&self) -> &ToolDefinition {
-        self.tool.definition()
+        &self.definition
     }
 
     async fn execute(
@@ -119,8 +80,8 @@ impl<B: WorkspaceFileReader + PatchExecutor> Tool for PatchBinding<B> {
         let backend = self.backend.clone();
         let workspace = self.workspace.clone();
         let task = tokio::spawn(async move {
-            let _write = workspace.write(&context.cancellation).await?;
-            let cwd = backend.default_cwd().to_owned();
+            let _write = workspace.try_write(&context.cancellation)?;
+            let cwd = workspace.root().to_string_lossy().into_owned();
             let tool = ApplyPatchTool::<FileLease<B>>::default();
             match tool
                 .execute(
@@ -132,13 +93,22 @@ impl<B: WorkspaceFileReader + PatchExecutor> Tool for PatchBinding<B> {
                 )
                 .await
             {
-                Ok(output) => read::output(output),
+                Ok(result) => output(result),
                 Err(failure) => {
-                    let output = read::output(&failure)?;
+                    let output = output(&failure)?;
                     Err(ToolError::operation(failure, output))
                 }
             }
         });
         task.await.map_err(ToolError::new)?
     }
+}
+
+fn output(value: impl serde::Serialize) -> Result<ToolOutput, ToolError> {
+    let data = serde_json::to_value(value).map_err(ToolError::new)?;
+    let text = pl_output::bounded_text(&data.to_string(), 64 * 1024, 0).text;
+    Ok(ToolOutput::from_data(
+        data,
+        vec![any_agent::context::ContextContent::Text { text: text.into() }],
+    ))
 }

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event"
 import { useState } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import type { ProjectDetail, PullRequestReviewSummary, ReviewJobSummary } from "@/api/product-types"
+import type { ProjectDetail, PullRequestReviewSummary, ReviewInferenceBilling, ReviewJobSummary, ReviewRunDetail, ReviewRunSummary } from "@/api/product-types"
 
 import { ReviewJobDetails } from "./review-job-details"
 import { ReviewPanel } from "./review-panel"
@@ -263,6 +263,61 @@ describe("pull request review history", () => {
     await userEvent.click(screen.getByRole("button", { name: "Load older" }))
     expect(await screen.findByText(/tool_schema_changed/)).toBeVisible()
     expect(requested.some((path) => path.includes("before_sequence=1"))).toBe(true)
+  })
+
+  it.each(["accepted input", "resolved detail"] as const)("shows in-flight billing using %s without including neighboring turns", async (binding) => {
+    const reviewJob = job("running-job", 42, "running", 1)
+    const inputId = "accepted-input"
+    const turnId = "resolved-turn"
+    const reviewerId = "reviewer-1"
+    const attempt: ReviewRunSummary = {
+      id: "run-1", job_id: reviewJob.id, attempt_index: 1, status: "running", started_at: reviewJob.created_at,
+      reviewer_agent_id: reviewerId, input_id: binding === "accepted input" ? inputId : null, turn_id: null,
+      history_status: "available",
+      usage: { promptTokens: 0, cachedPromptTokens: 0, cacheMissTokens: 0, cacheWriteTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0, hasIncompleteUsage: false },
+    }
+    const detail: ReviewRunDetail = {
+      ...attempt, turn_id: turnId,
+      history: { items: [], contextDisposition: "active", turn: {
+        id: turnId, inputId, threadId: reviewerId, revision: 1, updatedAt: 1,
+        state: { kind: "running", data: { startedAt: 1, phase: "thinking" } },
+      } },
+    }
+    const record: ReviewInferenceBilling = {
+      effectSequence: 2, committedAt: 1, turnId, attemptId: "model-attempt", status: "committed",
+      billing: { inferenceId: "model-call", provider: "Example", model: "review-model", accounting: { usage: { inputTokens: 100 } } },
+    }
+    const requested: string[] = []
+    const runPath = "/projects/project-1/review-runs/run-1"
+    const billingPath = `${runPath}/billing?limit=100`
+    let releaseDetail!: (value: Response) => void
+    const pendingDetail = new Promise<Response>((resolve) => { releaseDetail = resolve })
+    vi.stubGlobal("EventSource", class extends EventTarget { close() {} })
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      requested.push(path)
+      if (path.includes("/pull-request-reviews/42/history")) return jsonResponse({ items: [{ job: reviewJob }], page: 1, page_size: 20, total_items: 1, total_pages: 1 })
+      if (path.endsWith("/review-jobs/running-job")) return jsonResponse({ ...reviewJob, attempts: [attempt] })
+      if (path === runPath) return pendingDetail
+      if (path === billingPath) return jsonResponse({ records: [
+        record,
+        { ...record, effectSequence: 1, turnId: "previous-turn", billing: { ...record.billing, model: "neighbor-model" } },
+      ], nextBeforeSequence: null })
+      return jsonResponse({ error: `unexpected request ${path}` }, 404)
+    }))
+    renderWithQuery(<ReviewJobDetails projectId="project-1" repository="owner/repo" review={review(42, reviewJob)} onClose={() => undefined} onRereview={() => undefined} pending={false} />)
+
+    try {
+      await waitFor(() => expect(requested).toContain(runPath))
+      if (binding === "accepted input") await waitFor(() => expect(requested).toContain(billingPath))
+      else expect(requested).not.toContain(billingPath)
+    } finally {
+      releaseDetail(jsonResponse(detail))
+    }
+
+    expect(await screen.findByText("Example · review-model")).toBeVisible()
+    expect(screen.queryByText(/neighbor-model/)).not.toBeInTheDocument()
+    expect(requested.filter((path) => path.includes("/billing"))).toEqual([billingPath])
   })
 
   it("defaults to the latest job, avoids details without attempts, and restores executed history", async () => {

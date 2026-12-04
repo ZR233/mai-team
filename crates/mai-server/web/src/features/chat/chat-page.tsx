@@ -11,7 +11,7 @@ import { EmptyState, ErrorState, LoadingState } from "@/components/page-state"
 import { ResourceSidebar } from "@/components/resource-sidebar"
 import { StatusDot } from "@/components/status"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { WorkspaceHeader } from "@/components/workspace-header"
@@ -43,7 +43,6 @@ export default function ChatPage() {
   const items = (environments.data ?? []).map((environment) => ({
     id: environment.id,
     title: environment.name || environment.title || "Environment",
-    subtitle: environment.root_agent?.model || "Docker workspace",
     status: <StatusDot status={environment.status || environment.root_agent?.resource.state} />,
     icon: <Boxes className="size-4" />,
   }))
@@ -59,7 +58,7 @@ export default function ChatPage() {
         footer={<div className="space-y-1"><Button variant="ghost" className="w-full justify-start" asChild><Link to="/tasks"><ClipboardList data-icon="inline-start" /> Planned tasks</Link></Button><Button variant="ghost" className="w-full justify-start" onClick={() => void ensureDefault(queryClient, navigate)}><Plus data-icon="inline-start" /> Ensure default</Button></div>}
       />
       {!selectedId
-        ? <PageState><EmptyState title="No environments yet" description="Create a Docker-backed environment to start a conversation." action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New environment</Button>} /></PageState>
+        ? <PageState><EmptyState title="No environments yet" action={<Button onClick={() => setCreateOpen(true)}><Plus data-icon="inline-start" /> New environment</Button>} /></PageState>
         : detail.isLoading
           ? <PageState><LoadingState rows={6} /></PageState>
           : detail.error
@@ -85,7 +84,7 @@ function EnvironmentWorkspace({ detail, refresh }: {
   return (
     <ThreadWorkspace
       agent={root}
-      workspaceCrumbs={[{ label: "Chat", href: "/chat" }, { label: environmentName }, { label: root.thread.title || "Thread" }]}
+      workspaceCrumbs={[{ label: "Chat", href: "/chat" }, { label: environmentName }, ...(root.thread.title && root.thread.title !== environmentName ? [{ label: root.thread.title }] : [])]}
       onAgentUpdated={refresh}
       onSend={async (message, skillMentions) => {
         await api(`/threads/${encodeURIComponent(root.thread.id)}/messages`, {
@@ -114,8 +113,8 @@ function CreateEnvironmentDialog({ open, onOpenChange, onCreated }: { open: bool
   })
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader><DialogTitle>New environment</DialogTitle><DialogDescription>Create an isolated Docker workspace and its first conversation.</DialogDescription></DialogHeader>
+      <DialogContent aria-describedby={undefined}>
+        <DialogHeader><DialogTitle>New environment</DialogTitle></DialogHeader>
         <FieldGroup>
           <Field><FieldLabel htmlFor="environment-name">Name</FieldLabel><Input id="environment-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Research workspace" /></Field>
           <Field><FieldLabel htmlFor="environment-image">Docker image</FieldLabel><Input id="environment-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Use server default" /></Field>

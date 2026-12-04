@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 当前轮次中正在进行的活动阶段。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadActivityKind {
@@ -27,6 +28,7 @@ pub enum ThreadActivityKind {
 }
 
 /// 活跃工具参数的可用程度。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadActivityArguments {
@@ -41,6 +43,7 @@ pub enum ThreadActivityArguments {
 }
 
 /// 一条工具调用的执行状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadActivityToolState {
@@ -52,11 +55,13 @@ pub enum ThreadActivityToolState {
 }
 
 /// 一条活跃工具的身份、摘要与执行状态。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadActivityToolEntry {
     pub call_id: String,
     /// 运行中任务的稳定身份；该调用尚未进入任务表时为 `None`。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     /// 工具 ID，例如 `exec`。
@@ -67,14 +72,17 @@ pub struct ThreadActivityToolEntry {
     /// 该调用当前的执行状态。
     pub state: ThreadActivityToolState,
     /// 该调用的 canonical 接纳序号（durable 条目事实）；内存投影不可读时为 `None`（不是 0）。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinal: Option<u64>,
     /// 该调用 canonical 接纳时间；内存投影不可读时为 `None`。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
 }
 
 /// 当前并行执行的工具集合。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadActivityTools {
@@ -87,9 +95,10 @@ pub struct ThreadActivityTools {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub background: u32,
     /// 活跃工具，按接纳序号升序。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub active: Vec<ThreadActivityToolEntry>,
     /// 最近启动的活跃工具。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_started: Option<ThreadActivityToolEntry>,
 }
@@ -104,6 +113,7 @@ fn is_zero(value: &u32) -> bool {
 /// `kind` 一起决定身份。于是同一活动内流式正文增长不会换身份，而 API/思考/工具/交互之间的真实
 /// 前台切换会换身份——客户端因此可以按身份固定活动行并在真实切换时重置展开状态。活动结束以
 /// `None` 表达（见 [`crate::ThreadNotification::ActivityChanged`]），迟到帧不会恢复旧活动。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadActivity {
@@ -116,9 +126,11 @@ pub struct ThreadActivity {
     /// 重新从 0 开始。它**不是** canonical 提交水位，也不是状态流 envelope 的 `revision`。
     pub revision: u64,
     pub turn_id: String,
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
     /// 当前 attempt；`preparing` 阶段为 `None`。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     pub kind: ThreadActivityKind,
@@ -131,6 +143,7 @@ pub struct ThreadActivity {
     pub tools: ThreadActivityTools,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HistoryFault {
@@ -146,6 +159,7 @@ pub enum HistoryFault {
 ///
 /// 它是 core 存储执行阶段的 typed 投影：暂停不是失败，也不是 Turn 终态，只说明新的推理准入在
 /// 安全间隙上停住，直到存储重新可用。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThreadStorageExecution {
@@ -159,10 +173,12 @@ pub enum ThreadStorageExecution {
 ///
 /// 每个字段都必须来自 typed 事实（runtime 持久化协调器的 typed fault/水位，或 core 的存储执行
 /// 阶段）；**不得**从错误文本推断故障类别。`None` 一律表示未知，不表示零，也不表示健康。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStorageState {
     /// 当前已记录的存储故障类别；缺失表示没有已记录的故障事实。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<HistoryFault>,
     /// 手动恢复命令需要匹配的故障代数。
@@ -172,9 +188,11 @@ pub struct ThreadStorageState {
     #[serde(default)]
     pub fault_generation: u64,
     /// 已接纳的提交水位；缺失表示未知。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_sequence: Option<u64>,
     /// 已落盘的提交水位；缺失表示未知。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_sequence: Option<u64>,
     /// 存储安全间隙下的执行阶段。
@@ -202,6 +220,7 @@ pub struct ThreadStorageState {
     #[serde(default)]
     pub can_resume: bool,
     /// core 提供的原始错误文本（若存在）。它**不是**故障类别的来源，仅用于诊断显示。
+    #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }

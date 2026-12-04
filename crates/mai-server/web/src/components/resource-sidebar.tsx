@@ -19,7 +19,6 @@ import {
 export interface ResourceItem {
   id: string
   title: string
-  subtitle?: string
   status?: React.ReactNode
   icon?: React.ReactNode
 }
@@ -50,20 +49,17 @@ function SidebarContent({ title, items, selectedId, onSelect, onCreate, footer }
               {items.map((item) => (
                 <SidebarMenuItem key={item.id}>
                   <SidebarMenuButton
-                    size="lg"
                     isActive={selectedId === item.id}
                     onClick={() => onSelect(item.id)}
-                    className="h-auto min-h-12"
+                    aria-current={selectedId === item.id ? "page" : undefined}
+                    className={item.status ? "min-h-10 pr-8" : "min-h-10"}
                   >
-                    <Avatar className="size-8 rounded-lg">
-                      <AvatarFallback className="rounded-lg text-xs">
+                    <Avatar className="size-6 rounded-md">
+                      <AvatarFallback className="rounded-md text-xs">
                         {item.icon || item.title.slice(0, 1).toUpperCase()}
                       </AvatarFallback>
                     </Avatar>
-                    <span className="grid min-w-0 flex-1 text-left leading-tight">
-                      <span className="truncate text-sm font-medium">{item.title}</span>
-                      {item.subtitle && <span className="truncate text-xs text-muted-foreground">{item.subtitle}</span>}
-                    </span>
+                    <span className="min-w-0 flex-1 truncate text-left text-sm font-medium">{item.title}</span>
                   </SidebarMenuButton>
                   {item.status && <SidebarMenuBadge>{item.status}</SidebarMenuBadge>}
                 </SidebarMenuItem>
@@ -89,7 +85,7 @@ export function ResourceSidebar(props: ResourceSidebarProps) {
           <SheetTrigger asChild>
             <Button variant="ghost" size="icon" aria-label={`Open ${props.title}`}><Menu data-icon="inline-start" /></Button>
           </SheetTrigger>
-          <SheetContent side="left" className="w-72 gap-0 p-0">
+          <SheetContent aria-describedby={undefined} side="left" className="w-72 gap-0 p-0">
             <SheetHeader className="sr-only"><SheetTitle>{props.title}</SheetTitle></SheetHeader>
             <SidebarContent
               {...props}

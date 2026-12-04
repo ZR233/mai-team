@@ -36,7 +36,7 @@ impl ResidentAgent {
 /// 启动失败时保留需要重试关闭的实例。
 pub(crate) struct AgentLaunchFailure {
     pub(crate) error: RuntimeError,
-    pub(crate) cleanup: Option<ResidentAgent>,
+    pub(crate) cleanup: Option<Box<ResidentAgent>>,
 }
 
 impl From<RuntimeError> for AgentLaunchFailure {
@@ -138,7 +138,11 @@ impl AgentRegistry {
                     Some(agent),
                     false,
                 ),
-                Err(failure) => (Err(failure.error), failure.cleanup, false),
+                Err(failure) => (
+                    Err(failure.error),
+                    failure.cleanup.map(|entry| *entry),
+                    false,
+                ),
             };
             if let Some(agent) = agent {
                 state.entries.insert(

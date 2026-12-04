@@ -262,7 +262,24 @@ impl MaiThreadEventSubscription {
         Ok(events)
     }
 
-    fn apply_snapshot(&mut self, snapshot: ThreadSnapshot, terminal: Option<&Turn>) -> Result<()> {
+    fn apply_snapshot(
+        &mut self,
+        mut snapshot: ThreadSnapshot,
+        terminal: Option<&Turn>,
+    ) -> Result<()> {
+        if let Some(next) = snapshot.activity.as_mut()
+            && let Some(previous) = self
+                .state
+                .previous
+                .as_ref()
+                .and_then(|view| view.activity.as_ref())
+            && previous.identity == next.identity
+        {
+            next.revision = previous.revision;
+            if next != previous {
+                next.revision = previous.revision.saturating_add(1);
+            }
+        }
         let previous = self.state.previous.replace(snapshot).expect("已经投递快照");
         let next = self.state.previous.as_ref().expect("刚安装快照");
         let notifications = project_notifications(&previous, next, terminal);
@@ -539,6 +556,28 @@ impl AgentRuntime {
         let effects = turn_effects(&reader, &record.turn_id).await?;
         crate::thread_projection::project_completed_turn(&thread_id, &effects, &record.turn_id)
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+    }
+    pub(crate) async fn completed_thread_turn_for_input(
+        &self,
+        agent_id: AgentId,
+        input_id: &str,
+    ) -> Result<Option<ThreadTurnHistory>> {
+        let agent = self.agent(agent_id).await?;
+        ensure_readable_product_thread(&*agent.summary.read().await)?;
+        if let Some(resident) = self.resident_thread(agent_id) {
+            flush_resident_history(&resident).await?;
+        }
+        let reader = self.session_history.read(agent_id).await?;
+        let Some(record) = reader.completed_turn_for_input(input_id).await? else {
+            return Ok(None);
+        };
+        let effects = turn_effects(&reader, &record.turn_id).await?;
+        crate::thread_projection::project_completed_turn(
+            &agent_id.to_string(),
+            &effects,
+            &record.turn_id,
+        )
+        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
     }
 }
 

@@ -1,9 +1,9 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-pub(crate) const QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION: &str = "Queue one or more pull requests for the current Mai project's automatic review pool. \
-     The server infers the project from the calling agent; do not provide a project id. \
-     Use this only from project PR selector or reviewer workflows.";
+pub(crate) const QUEUE_PROJECT_REVIEW_PRS_DESCRIPTION: &str = "将一个或多个 Pull Request 加入当前 Mai 项目的自动审查队列。\
+     服务端会根据调用方 Agent 自动推断所属项目，无需传入项目 ID。\
+     仅在项目 PR 选择器或审查工作流中使用。";
 
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

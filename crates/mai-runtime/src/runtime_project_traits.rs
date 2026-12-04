@@ -115,7 +115,7 @@ impl projects::service::ProjectCreateOps for Arc<AgentRuntime> {
     }
 
     async fn planner_model(&self) -> Result<AgentModelPreference> {
-        Ok(self.resolve_role_agent_model(AgentRole::Planner).await?)
+        self.resolve_role_agent_model(AgentRole::Planner).await
     }
 
     async fn create_project_maintainer_record(

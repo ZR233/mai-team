@@ -11,7 +11,7 @@ export type ToolJsonRecord = Record<string, unknown>
 export interface ParsedToolText {
   /** 解析结果；无法解析时为原始文本，结构化解析后为 JSON 值。 */
   value: unknown
-  /** 原始（去除首尾空白后的）文本；空输入为空字符串。 */
+  /** 原始文本；空输入为空字符串。 */
   text: string
   /** 是否成功解析出结构化 JSON。 */
   structured: boolean
@@ -19,7 +19,7 @@ export interface ParsedToolText {
 
 /** 解析工具载荷文本：最多剥两层 JSON 字符串包装，失败则按纯文本处理。 */
 export function parseToolText(value?: string): ParsedToolText {
-  const text = value?.trim() ?? ""
+  const text = typeof value === "string" ? value : ""
   if (!text) return { value: null, text: "", structured: false }
   let parsed: unknown = text
   let structured = false

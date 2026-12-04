@@ -6,10 +6,10 @@ use axum::response::sse::Event;
 use futures::{Stream, StreamExt};
 use mai_protocol::{MaiProductEventEnvelope, ThreadSubscriptionUpdate};
 use tokio_stream::once;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
-const SSE_REPLAY_LIMIT: usize = 1_000;
+#[path = "product_event_subscription.rs"]
+mod product;
 
 pub(crate) type EventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
@@ -84,30 +84,25 @@ impl EventStreamService {
         Self { store, runtime }
     }
 
-    pub(crate) async fn stream_after(
-        &self,
-        last_event_id: Option<u64>,
-    ) -> Result<EventStream, mai_store::StoreError> {
-        let initial = once(Ok(Event::default().comment("connected")));
-        let replay = if let Some(last_event_id) = last_event_id {
-            self.store
-                .product_events_after(last_event_id, SSE_REPLAY_LIMIT)
-                .await?
-        } else {
-            Vec::new()
-        };
-        let replay = tokio_stream::iter(replay.into_iter().map(|event| Ok(sse_event(event))));
-        let events =
-            BroadcastStream::new(self.runtime.subscribe()).filter_map(|event| async move {
-                match event {
-                    Ok(event) => Some(Ok(sse_event(event))),
-                    Err(err) => {
-                        tracing::warn!("SSE broadcast lagged or closed: {err}");
-                        None
-                    }
-                }
-            });
-        Ok(Box::pin(initial.chain(replay).chain(events)))
+    pub(crate) fn stream_after(&self, last_event_id: Option<u64>) -> EventStream {
+        let updates = product::ProductSubscription::open(
+            self.runtime.subscribe(),
+            Arc::clone(&self.store),
+            last_event_id,
+        );
+        let updates = futures::stream::unfold(updates, |mut subscription| async move {
+            subscription.next().await.map(|update| {
+                let event = match update {
+                    product::ProductUpdate::Event(event) => sse_event(*event),
+                    product::ProductUpdate::Resync(resync) => Event::default()
+                        .event("product_resync_required")
+                        .json_data(resync)
+                        .expect("固定的重同步信号可以序列化"),
+                };
+                (Ok(event), subscription)
+            })
+        });
+        Box::pin(once(Ok(Event::default().comment("connected"))).chain(updates))
     }
 }
 

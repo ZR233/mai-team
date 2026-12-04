@@ -149,7 +149,7 @@ pub(crate) async fn request_plan_revision(
     }
     let planner_agent_id = task.summary.read().await.planner_agent_id;
     let feedback_message = format!(
-        "The user requests revision of the plan.\n\nFeedback:\n{feedback}\n\nPlease address the feedback and save an updated plan."
+        "用户要求修订当前计划。\n\n反馈意见：\n{feedback}\n\n请完整处理上述反馈并保存更新后的计划。"
     );
     let _ = ops
         .send_agent_message(planner_agent_id, feedback_message, Vec::new())

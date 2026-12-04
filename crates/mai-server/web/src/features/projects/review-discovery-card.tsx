@@ -3,7 +3,7 @@ import { Radar } from "lucide-react"
 import type { ProjectReviewDiscoverySnapshot } from "@/api/product-types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 
 import { formatReviewDate } from "./review-formatters"
 
@@ -29,7 +29,7 @@ export function ReviewDiscoveryCard({ snapshot, loading, error, onRetry }: Revie
         <CardTitle className="flex items-center gap-2"><Radar className="size-4 text-muted-foreground" aria-hidden />PR discovery</CardTitle>
         {snapshot && <Badge variant={snapshot.state === "backoff" || snapshot.state === "partial" ? "destructive" : "secondary"}>{stateLabels[snapshot.state]}</Badge>}
       </div>
-      <CardDescription>Independent fallback scan for open pull requests and pending CI.</CardDescription>
+
     </CardHeader>
     <CardContent className="flex flex-col gap-3">
       {loading && !snapshot && <p className="text-sm text-muted-foreground">Loading discovery status…</p>}

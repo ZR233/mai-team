@@ -38,7 +38,7 @@ pub use item::{
     ThreadAgentState, ThreadAttachment, ThreadContentLifecycle, ThreadContextCompactionItem,
     ThreadFileItem, ThreadInferenceItem, ThreadInferenceState, ThreadItem, ThreadItemState,
     ThreadRawItem, ThreadRawPayload, ThreadSkillItem, ThreadTextChannel, ThreadTextItem,
-    ThreadThinkingItem, ThreadTurnItem,
+    ThreadThinkingItem, ThreadTurnItem, TimelineRole,
 };
 pub use mode::{InvalidThreadModeId, ThreadModeId};
 pub use thread::{
