@@ -82,7 +82,7 @@ export function ReviewJobDetails({ projectId, repository, review, onClose, onRer
   /></>
   const actions = <ReviewDetailActions pr={review?.pr} repository={repository} reviewable={reviewable} onRereview={onRereview} pending={pending} />
   if (mobile) return <Drawer open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><DrawerContent aria-describedby={undefined} className="max-h-[92svh]! overflow-hidden"><DrawerHeader className="shrink-0"><DrawerTitle>Pull request review · PR #{review?.pr ?? "—"}</DrawerTitle></DrawerHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><DrawerFooter className="shrink-0 border-t bg-background">{actions}</DrawerFooter></DrawerContent></Drawer>
-  return <Sheet open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><SheetContent aria-describedby={undefined} className="w-full! sm:max-w-2xl!"><SheetHeader><SheetTitle>Pull request review · PR #{review?.pr ?? "—"}</SheetTitle></SheetHeader><ScrollArea className="min-h-0 flex-1 px-4">{content}</ScrollArea><SheetFooter>{actions}</SheetFooter></SheetContent></Sheet>
+  return <Sheet open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><SheetContent aria-describedby={undefined} className="w-full! sm:max-w-2xl!"><SheetHeader><SheetTitle>Pull request review · PR #{review?.pr ?? "—"}</SheetTitle></SheetHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><SheetFooter>{actions}</SheetFooter></SheetContent></Sheet>
 }
 
 interface ReviewDetailsContentProps {
@@ -103,7 +103,7 @@ function ReviewDetailsContent({ projectId, history, historyPage, selectedItem, s
   if (history.isLoading) return <LoadingState rows={5} />
   if (history.error) return <ErrorState error={history.error} retry={() => void history.refetch()} />
   if (!history.data?.items.length) return <p className="rounded-lg border p-4 text-sm text-muted-foreground">No retained review history.</p>
-  return <div className="flex flex-col gap-4 pb-4">
+  return <div className="flex min-w-0 flex-col gap-4 pb-4">
     <Field>
       <FieldLabel htmlFor="review-history">Review history</FieldLabel>
       <Select value={selectedJobId ?? ""} onValueChange={onSelectJob}>

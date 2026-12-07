@@ -73,6 +73,16 @@ impl SessionLease {
         self.writer.base
     }
 
+    /// 观察真实 SQLite 归档提交的宿主游标；与 SDK 快照和 Current 保存相互独立。
+    pub async fn subscribe_history_published(&self) -> Result<tokio::sync::watch::Receiver<u64>> {
+        let binding = self.writer.binding.lock().await;
+        Ok(binding
+            .as_ref()
+            .ok_or(SessionStoreError::Inactive)?
+            .history
+            .subscribe_published())
+    }
+
     /// SDK 构建后、运行准入前安装两个写端，返回前保存初始 Current。
     /// 同一 owner 的失败安装可重试。
     pub async fn attach(&self, host: &AgentHost) -> Result<()> {

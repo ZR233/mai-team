@@ -8,10 +8,13 @@ use uuid::Uuid as AgentId;
 
 use crate::{
     Result, SessionStoreError,
-    layout::{Paths, SqliteFormat, directory_exists, read_cursor, sqlite_cursor},
+    layout::{
+        BILLING_FILE, Paths, SqliteFormat, directory_exists, read_cursor, reject_legacy_ledger,
+        sqlite_cursor,
+    },
 };
 
-const FORMAT: SqliteFormat = SqliteFormat {
+pub(super) const FORMAT: SqliteFormat = SqliteFormat {
     application_id: 0x4D41_4942,
     schema: "CREATE TABLE ledger (
         cursor INTEGER PRIMARY KEY,
@@ -129,7 +132,8 @@ pub(super) fn page(layout: &Path, query: BillingQuery) -> Result<Vec<BillingEntr
     if !directory_exists(layout)? || query.after >= i64::MAX as u64 {
         return Ok(Vec::new());
     }
-    let Some(db) = FORMAT.read(&layout.join("billing-v1.sqlite3"))? else {
+    reject_legacy_ledger(layout)?;
+    let Some(db) = FORMAT.read(&layout.join(BILLING_FILE))? else {
         return Ok(Vec::new());
     };
     let statement = match query.agent_id {
@@ -154,7 +158,8 @@ pub(super) fn before(layout: &Path, query: BillingBefore) -> Result<Vec<BillingE
     if !directory_exists(layout)? {
         return Ok(Vec::new());
     }
-    let Some(db) = FORMAT.read(&layout.join("billing-v1.sqlite3"))? else {
+    reject_legacy_ledger(layout)?;
+    let Some(db) = FORMAT.read(&layout.join(BILLING_FILE))? else {
         return Ok(Vec::new());
     };
     let mut statement = db.prepare(

@@ -10,8 +10,8 @@ use any_agent::{
 use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::{
-    HistoryEffect, HistoryPage, HistoryQuery, Result, archive, current::CurrentWriter,
-    layout::Paths,
+    HistoryEffect, HistoryPage, HistoryQuery, Result, TimelineDetailEffect, TimelineEffects,
+    TimelineWindow, archive, current::CurrentWriter, layout::Paths,
 };
 
 #[derive(Debug)]
@@ -52,6 +52,18 @@ impl SessionReadLease {
     /// 读取一个已提交的顺序范围，仅加载原始 effect 和持久定位信息。
     pub async fn history_effects(&self, query: HistoryQuery) -> Result<HistoryPage<HistoryEffect>> {
         self.run(move |paths| archive::history_effects(paths, query))
+            .await
+    }
+
+    /// 读取固定宿主切面的尾段；只解码预算允许的行。
+    pub async fn timeline_window(&self, window: TimelineWindow) -> Result<TimelineEffects> {
+        self.run(move |paths| archive::timeline_window(paths, window))
+            .await
+    }
+
+    /// 按宿主序号定位单个原始 effect，使用独立详情预算。
+    pub async fn timeline_detail(&self, cursor: u64) -> Result<TimelineDetailEffect> {
+        self.run(move |paths| archive::timeline_detail(paths, cursor))
             .await
     }
 

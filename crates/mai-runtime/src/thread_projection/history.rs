@@ -47,6 +47,7 @@ use super::effect_items::{
     completion_item_id, context_text, delivery_state, raw_payload, response_text_id, running_tool,
     skill_item_id, succeeded, task_state, text_state, tool_item_id, turn_item_id,
 };
+use super::model_text::{assistant_has_explicit_final, has_explicit_final, history_commentary};
 use super::{ProjectionError, project_turn};
 
 /// 未落地工具调用的状态优先级。
@@ -91,7 +92,7 @@ fn project_history(
     effects: &[HistoryEffect],
     selected: Option<&str>,
 ) -> Result<Vec<ThreadTurnHistory>, ProjectionError> {
-    let accumulators = collect_turns(thread_id, effects);
+    let accumulators = collect_turns(thread_id, effects, selected);
     let ordered = ordered_effects(effects);
     let rolled_back = rolled_back_turns(&ordered);
     // 只为同时见到起始与终态的 Turn 生成 history。
@@ -149,7 +150,7 @@ pub(crate) fn project_active_turn_items_from_effects(
     effects: &[HistoryEffect],
     turn_id: &str,
 ) -> Vec<ThreadItem> {
-    let mut accumulators = collect_turns(thread_id, effects);
+    let mut accumulators = collect_turns(thread_id, effects, Some(turn_id));
     let Some(mut turn) = accumulators.remove(turn_id) else {
         return Vec::new();
     };
@@ -187,12 +188,44 @@ fn ordered_effects(effects: &[HistoryEffect]) -> Vec<SequencedEffect<'_>> {
     ordered
 }
 
-fn collect_turns(thread_id: &str, effects: &[HistoryEffect]) -> BTreeMap<String, TurnAccumulator> {
+fn collect_turns(
+    thread_id: &str,
+    effects: &[HistoryEffect],
+    selected: Option<&str>,
+) -> BTreeMap<String, TurnAccumulator> {
     let ordered = ordered_effects(effects);
+    let mut commentary = history_commentary(
+        ordered
+            .iter()
+            .rev()
+            .map(|effect| (effect.sequence, effect.effect)),
+        selected,
+    );
     let identities = collect_identities(&ordered);
     let mut accumulators = BTreeMap::new();
     for effect in &ordered {
         route_effect(thread_id, effect, &identities, &mut accumulators);
+        if let Some(parts) = commentary.remove(&effect.sequence) {
+            for part in parts {
+                let turn = accumulator(
+                    &mut accumulators,
+                    thread_id,
+                    part.turn,
+                    effect.sequence,
+                    effect.committed_at,
+                );
+                let item = turn.item(
+                    part.id,
+                    ThreadItemState::Text(ThreadTextItem::new(
+                        ThreadTextChannel::Commentary,
+                        part.text,
+                        Vec::new(),
+                        ThreadContentLifecycle::completed(effect.committed_at),
+                    )),
+                );
+                turn.push(item, RANK_TEXT);
+            }
+        }
     }
     // 只有 Turn 没有 User context 记录时才用 canonical input 兜底。
     for (turn_id, accumulator) in accumulators.iter_mut() {
@@ -397,15 +430,7 @@ impl TurnAccumulator {
 
     /// `finish_turn` 的保存回执是显式终态正文，与自然 final 具有相同产品语义。
     fn push_completion(&mut self, delivery: &any_agent::thread::ToolDelivery) {
-        if !matches!(delivery.outcome, any_agent::thread::ToolOutcome::Succeeded)
-            || delivery.output.control() != any_agent::tool::ToolControl::EndTurn
-        {
-            return;
-        }
-        if delivery.tool_id != crate::turn::tool_sets::TOOL_FINISH_TURN {
-            return;
-        }
-        let Some(message) = delivery.output.data().and_then(serde_json::Value::as_str) else {
+        let Some(message) = super::effect_items::completion_text(delivery) else {
             return;
         };
         let item = self.item(
@@ -466,12 +491,12 @@ impl TurnAccumulator {
         // 已提交的正文由同一条 commit 的 context 记录投影，避免与 Attempt 重复。
         if let Some(lifecycle) = lifecycle {
             let id = response_text_id(&attempt.attempt_id);
-            self.push_text(
-                id,
-                ThreadTextChannel::Commentary,
-                &output.content,
-                lifecycle,
-            );
+            let channel = if has_explicit_final(output) {
+                ThreadTextChannel::Final
+            } else {
+                ThreadTextChannel::Commentary
+            };
+            self.push_text(id, channel, &output.content, lifecycle);
         }
     }
 
@@ -699,7 +724,13 @@ fn route_effect(
                 effect.committed_at,
             );
             match &record.source {
-                ContextSource::Assistant => accumulator.push_assistant(record),
+                ContextSource::Assistant => {
+                    let replay = matches!(change, ContextChange::Replace(_))
+                        && accumulator.index.contains_key(&record.id);
+                    if !replay {
+                        accumulator.push_assistant(record, effect.attempt.as_ref());
+                    }
+                }
                 ContextSource::ToolResult { call_id, tool_id } => {
                     let result = context_text(&record.content);
                     let at = accumulator.at;
@@ -837,9 +868,11 @@ impl TurnAccumulator {
         self.push_front(item, RANK_TEXT);
     }
 
-    fn push_assistant(&mut self, record: &ContextRecord) {
-        // 含工具调用的模型步骤是中间解说；没有工具调用的才是本 Turn 的最终回复。
-        let channel = if record.tool_calls.is_empty() {
+    fn push_assistant(&mut self, record: &ContextRecord, attempt: Option<&AttemptUpdate>) {
+        // SDK 明确标注的 Final 优先；其他来源仍沿用既有的聚合条目分类。
+        let channel = if record.tool_calls.is_empty()
+            || assistant_has_explicit_final(record, attempt)
+        {
             ThreadTextChannel::Final
         } else {
             ThreadTextChannel::Commentary

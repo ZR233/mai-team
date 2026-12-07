@@ -27,10 +27,10 @@ export class ThreadEventController {
     this.source = source
 
     const consume = (message: MessageEvent<string>) => {
-      if (generation !== this.store.getState().generation) return
+      if (this.source !== source || generation !== this.store.getState().generation) return
       try {
-        this.consume(generation, parseThreadSubscriptionUpdate(JSON.parse(message.data)))
         const cursor = /^history:(\d+)$/.exec(message.lastEventId)?.[1]
+        this.consume(generation, parseThreadSubscriptionUpdate(JSON.parse(message.data)), cursor)
         if (cursor !== undefined) this.historyCursor = cursor
       } catch (error) {
         this.resubscribe(generation, error instanceof Error ? error.message : "Invalid Thread update")
@@ -38,8 +38,9 @@ export class ThreadEventController {
     }
     source.addEventListener("snapshot", consume as EventListener)
     source.addEventListener("notification", consume as EventListener)
+    source.addEventListener("historyAdvanced", consume as EventListener)
     source.onerror = () => {
-      if (generation !== this.store.getState().generation) return
+      if (this.source !== source || generation !== this.store.getState().generation) return
       const closed = source.readyState === EventSource.CLOSED
       if (closed) {
         this.resubscribe(generation, "Thread stream disconnected")
@@ -66,10 +67,10 @@ export class ThreadEventController {
     state.setConnection(state.generation, "closed")
   }
 
-  private consume(generation: number, update: ThreadSubscriptionUpdate) {
+  private consume(generation: number, update: ThreadSubscriptionUpdate, cursor?: string) {
     switch (update.type) {
       case "snapshot":
-        this.store.getState().replace(generation, update.snapshot)
+        this.store.getState().replace(generation, update.snapshot, cursor)
         this.reconnectAttempt = 0
         return
       case "notification":
@@ -77,7 +78,10 @@ export class ThreadEventController {
           this.resubscribe(generation, `Thread stream lagged by ${update.notification.notification.dropped}`)
           return
         }
-        this.store.getState().apply(generation, update.notification)
+        this.store.getState().apply(generation, update.notification, cursor)
+        return
+      case "historyAdvanced":
+        this.store.getState().advanceArchive(generation, update.threadId, update.durableThrough, cursor)
     }
   }
 
@@ -111,6 +115,14 @@ function parseThreadSubscriptionUpdate(value: unknown): ThreadSubscriptionUpdate
     case "notification":
       if (!isRecord(value.notification)) throw new Error("Thread notification envelope is missing")
       return value as unknown as ThreadSubscriptionUpdate
+    case "historyAdvanced": {
+      const { threadId, durableThrough } = value
+      if (typeof threadId !== "string" || typeof durableThrough !== "number"
+        || !Number.isSafeInteger(durableThrough) || durableThrough <= 0) {
+        throw new Error("Invalid Thread archive advance")
+      }
+      return { type: "historyAdvanced", threadId, durableThrough }
+    }
     default:
       throw new Error("Unknown Thread subscription update")
   }

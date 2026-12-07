@@ -45,13 +45,8 @@ impl CommandOutputArchive for Archive {
         tokio::fs::write(self.0.join(&digest), &bytes)
             .await
             .map_err(ToolError::new)?;
-        ResourceReference::new(
-            digest.clone(),
-            format!("sha256:{digest}"),
-            bytes.len() as u64,
-            "text/plain".into(),
-        )
-        .map_err(ToolError::new)
+        ResourceReference::new(digest.clone(), bytes.len() as u64, "text/plain".into())
+            .map_err(ToolError::new)
     }
 }
 

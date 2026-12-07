@@ -12,6 +12,7 @@ use mai_protocol::{
     ThreadTurnPage, Turn,
 };
 use mai_sessions::{HistoryEffect, HistoryEvent, HistoryQuery, SessionLease};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime_agent_api::project_thread_snapshot;
@@ -42,6 +43,7 @@ pub struct MaiThreadEventSubscription {
     host: any_agent::AgentHost,
     storage: Option<Arc<SessionLease>>,
     history_cursor: u64,
+    archive: ArchiveProgress,
     initial: Option<ThreadSnapshot>,
     target: Option<CoreThreadSnapshot>,
     thread_id: String,
@@ -72,6 +74,37 @@ struct SubscriptionState {
     epoch: u64,
 }
 
+/// 当前读连接最后宣布的归档水位。归档发布进度与通知投递进度各自推进。
+#[derive(Default)]
+struct ArchiveProgress {
+    published: Option<watch::Receiver<u64>>,
+    announced: u64,
+}
+
+impl ArchiveProgress {
+    fn published(&self) -> Option<u64> {
+        self.published.as_ref().map(|published| *published.borrow())
+    }
+
+    fn take_advance(&mut self) -> Option<u64> {
+        let published = self.published()?;
+        (published > self.announced).then(|| {
+            self.announced = published;
+            published
+        })
+    }
+
+    async fn wait(&mut self) {
+        if let Some(published) = &mut self.published
+            && published.changed().await.is_ok()
+        {
+            return;
+        }
+        // 无存储或写端已关闭：保留最后真实水位，但不再唤醒。
+        std::future::pending::<()>().await;
+    }
+}
+
 impl MaiThreadEventSubscription {
     /// 接收同一 Thread 的 authoritative snapshot 或 typed notification。
     pub async fn recv(&mut self) -> Option<ThreadSubscriptionUpdate> {
@@ -93,11 +126,20 @@ impl MaiThreadEventSubscription {
             if let Some(snapshot) = self.initial.take() {
                 return self.first_frame(snapshot);
             }
+            if self.state.previous.is_some()
+                && let Some(durable_through) = self.archive.take_advance()
+            {
+                return Some(ThreadSubscriptionUpdate::HistoryAdvanced {
+                    thread_id: self.thread_id.clone(),
+                    durable_through,
+                });
+            }
             let state = match self.target.take() {
                 Some(state) => state,
                 None => tokio::select! {
                     _ = self.lifecycle.cancelled() => return None,
                     state = self.inner.next() => state?,
+                    () = self.archive.wait(), if self.state.previous.is_some() => continue,
                 },
             };
             if self.state.previous.is_none() {
@@ -128,9 +170,7 @@ impl MaiThreadEventSubscription {
 
     /// 同时已交付客户端和已写进历史存储的水位，可用于断线重连。
     pub fn delivered_durable_cursor(&self) -> Option<u64> {
-        let storage = self.storage.as_ref()?;
-        let local = self.host.snapshot().persistence.durable_sequence;
-        let committed = storage.history_base().checked_add(local)?;
+        let committed = self.archive.published()?;
         let delivered = self.state.delivered.min(committed);
         (delivered > 0).then_some(delivered)
     }
@@ -353,6 +393,10 @@ impl AgentRuntime {
         ensure_live_canonical_thread(&thread_id, &resident.handle.snapshot())?;
         let inner = resident.handle.subscribe();
         let epoch = connection_epoch(resident.handle.runtime_epoch());
+        let published = match &resident.storage {
+            Some(lease) => Some(lease.subscribe_history_published().await?),
+            None => None,
+        };
         let mut subscription = MaiThreadEventSubscription {
             inner,
             runtime: Arc::clone(self),
@@ -361,6 +405,10 @@ impl AgentRuntime {
             host: resident.handle,
             storage: resident.storage,
             history_cursor: 0,
+            archive: ArchiveProgress {
+                published,
+                ..Default::default()
+            },
             initial: None,
             target: None,
             thread_id,
@@ -435,18 +483,11 @@ impl AgentRuntime {
         self: &Arc<Self>,
         agent_id: AgentId,
     ) -> Result<Option<ThreadTurnHistory>> {
-        let thread_id = agent_id.to_string();
-        let snapshot = self.thread_snapshot(thread_id.clone()).await?;
+        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
         let Some(turn) = snapshot.active_turn else {
             return Ok(None);
         };
-        let reader = self.session_history.read(agent_id).await?;
-        let effects = turn_effects(&reader, &turn.id).await?;
-        Ok(Some(ThreadTurnHistory {
-            items: project_active_turn_items_from_effects(&thread_id, &effects, &turn.id),
-            turn,
-            context_disposition: ThreadContextDisposition::Active,
-        }))
+        self.read_active_turn_history(agent_id, turn).await.map(Some)
     }
 
     /// Review Run 只展示归属本次 input 的活动 Turn；冷 reviewer 无需为读取 Run 启动容器。
@@ -458,10 +499,28 @@ impl AgentRuntime {
         if self.resident_thread(agent_id).is_none() {
             return Ok(None);
         }
-        Ok(self
-            .active_thread_turn_history(agent_id)
-            .await?
-            .filter(|history| history.turn.input_id.as_deref() == Some(input_id)))
+        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
+        let Some(turn) = snapshot
+            .active_turn
+            .filter(|turn| turn.input_id.as_deref() == Some(input_id))
+        else {
+            return Ok(None);
+        };
+        self.read_active_turn_history(agent_id, turn).await.map(Some)
+    }
+
+    async fn read_active_turn_history(
+        &self,
+        agent_id: AgentId,
+        turn: Turn,
+    ) -> Result<ThreadTurnHistory> {
+        let reader = self.session_history.read(agent_id).await?;
+        let effects = turn_effects(&reader, &turn.id).await?;
+        Ok(ThreadTurnHistory {
+            items: project_active_turn_items_from_effects(&turn.thread_id, &effects, &turn.id),
+            turn,
+            context_disposition: ThreadContextDisposition::Active,
+        })
     }
 
     /// 用 canonical Thread effect 分页读取一个 Thread 的 Turn history。
@@ -698,11 +757,14 @@ pub(crate) fn ensure_live_canonical_thread(
     }
 }
 
-fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
+pub(crate) fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
     AgentId::parse_str(thread_id).map_err(|error| {
         RuntimeError::InvalidInput(format!("invalid product Thread id `{thread_id}`: {error}"))
     })
 }
+
+#[cfg(test)]
+mod late_archive_tests;
 
 #[cfg(test)]
 mod tests {
@@ -887,7 +949,7 @@ mod tests {
         Turn::queued("turn-a", thread_id, 0)
     }
 
-    fn summary(id: AgentId) -> AgentSummary {
+    pub(super) fn summary(id: AgentId) -> AgentSummary {
         let now = Utc::now();
         AgentSummary {
             id,

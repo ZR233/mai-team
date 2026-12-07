@@ -20,27 +20,30 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
 
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
-pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "3c9d1a286395bb82506765c7e69b77b26ed7d538" }
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "d63b02d4084e684551e6b7cd07156af1c19a4a4e" }
 
 rmcp = { version = "3.10.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"

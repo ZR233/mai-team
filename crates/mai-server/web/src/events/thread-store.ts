@@ -10,13 +10,16 @@ export interface ThreadStoreState {
   generation: number
   connection: ThreadConnectionState
   connectionMessage: string | null
-  /** 权威首帧；历史 Turn/items 不在这里，由 `/threads/{id}/turns` 单独读取。 */
+  /** 权威首帧；历史 Turn/items 不在这里，由 `/threads/{id}/timeline` 单独读取。 */
   snapshot: ThreadSnapshot | null
   /** 当前广播生命周期水位；首帧后、收到第一条通知前为 null（未知）。 */
   epoch: number | null
+  durableCursor: string | null
+  archiveThrough: number | null
+  advanceArchive(generation: number, threadId: string, through: number, durableCursor?: string): void
   begin(): number
-  replace(generation: number, snapshot: ThreadSnapshot): void
-  apply(generation: number, notification: ThreadNotificationEnvelope): void
+  replace(generation: number, snapshot: ThreadSnapshot, durableCursor?: string): void
+  apply(generation: number, notification: ThreadNotificationEnvelope, durableCursor?: string): void
   setConnection(generation: number, connection: ThreadConnectionState, message?: string): void
   invalidate(generation: number, message: string): number
 }
@@ -53,16 +56,28 @@ function createThreadStore(threadId: string): ThreadStore {
     connectionMessage: null,
     snapshot: null,
     epoch: null,
+    durableCursor: null,
+    archiveThrough: null,
+    advanceArchive(generation, eventThread, through, durableCursor) {
+      const current = get()
+      if (generation !== current.generation) return
+      if (!current.snapshot || eventThread !== threadId) {
+        throw new ThreadProjectionError("Archive advance has no matching Thread snapshot")
+      }
+      if (through > (current.archiveThrough ?? 0)) {
+        set({ archiveThrough: through, durableCursor: durableCursor ?? current.durableCursor })
+      }
+    },
     begin() {
       const generation = get().generation + 1
-      set({ generation, connection: "connecting", connectionMessage: null, epoch: null })
+      set({ generation, connection: "connecting", connectionMessage: null, snapshot: null, epoch: null, archiveThrough: null })
       return generation
     },
-    replace(generation, snapshot) {
+    replace(generation, snapshot, durableCursor) {
       if (generation !== get().generation) return
-      set({ snapshot: validateThreadSnapshot(threadId, snapshot), epoch: null, connection: "live", connectionMessage: null })
+      set({ snapshot: validateThreadSnapshot(threadId, snapshot), epoch: null, connection: "live", connectionMessage: null, durableCursor: durableCursor ?? null })
     },
-    apply(generation, notification) {
+    apply(generation, notification, durableCursor) {
       if (generation !== get().generation) return
       const snapshot = get().snapshot
       if (!snapshot) throw new ThreadProjectionError("Thread notification arrived before authoritative snapshot")
@@ -70,11 +85,12 @@ function createThreadStore(threadId: string): ThreadStore {
       if (epoch !== null && epoch !== notification.epoch) {
         throw new ThreadProjectionError(`Thread broadcast epoch changed from ${epoch} to ${notification.epoch}`)
       }
-      set({ snapshot: applyThreadNotification(snapshot, notification), epoch: notification.epoch })
+      set({ snapshot: applyThreadNotification(snapshot, notification), epoch: notification.epoch, durableCursor: durableCursor ?? get().durableCursor })
     },
     setConnection(generation, connection, message) {
       if (generation !== get().generation) return
-      set({ connection, connectionMessage: message ?? null })
+      // 主动离开后，不让 registry 缓存的快照在重新进入时先显示上一轮临时活动。
+      set({ connection, connectionMessage: message ?? null, ...(connection === "closed" ? { snapshot: null } : {}) })
     },
     invalidate(generation, message) {
       if (generation !== get().generation) return get().generation

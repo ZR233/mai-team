@@ -2,10 +2,12 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use any_agent::model::{InferenceAttemptOutcome, InferenceBillingRecord};
+use any_agent::model::InferenceAttemptOutcome;
+
+mod billing_projection;
+use billing_projection::project_billing;
 use mai_protocol::{
-    AgentId, InferenceTiming, ReviewInferenceBilling, ReviewInferenceBillingPage,
-    ReviewInferenceStatus,
+    AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus,
 };
 use mai_sessions::{BillingBefore, HistoryEffect, HistoryQuery, SessionStoreError, SessionStores};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
@@ -107,46 +109,6 @@ impl SessionHistory {
     }
 }
 
-fn project_billing(
-    source: &InferenceBillingRecord,
-) -> Result<mai_protocol::InferenceBillingRecord, SessionStoreError> {
-    // 持久层保留 SDK 的完整记录，Review API 使用产品字段。
-    let mut wire = serde_json::to_value(source)?;
-    let fields = wire
-        .as_object_mut()
-        .ok_or_else(|| SessionStoreError::Invalid("SDK 结算不是 JSON 对象".into()))?;
-    fields.insert(
-        "providerInstanceId".into(),
-        source.account_id.as_str().into(),
-    );
-    fields.insert(
-        "provider".into(),
-        source
-            .account_display_name
-            .as_deref()
-            .unwrap_or_default()
-            .into(),
-    );
-    fields.insert(
-        "model".into(),
-        source.model_id.as_deref().unwrap_or_default().into(),
-    );
-    if let Some(effort) = fields.remove("effort") {
-        fields.insert("reasoningEffort".into(), effort);
-    }
-    if let Some(timing) = source.timing {
-        fields.insert(
-            "timing".into(),
-            serde_json::to_value(InferenceTiming {
-                ttft_millis: timing.ttft_millis,
-                decode_millis: timing.decode_millis,
-                total_millis: timing.response_millis,
-            })?,
-        );
-    }
-    Ok(serde_json::from_value(wire)?)
-}
-
 /// 从同一读租约查询指定游标之前的提交，保持原生事件的运行代和原始序号。
 pub(crate) async fn effects_before(
     reader: &SessionReadLease,
@@ -196,6 +158,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use mai_protocol::InferenceTiming;
 
     #[test]
     fn billing_projects_sdk_timing_and_preserves_unknown_usage() {
@@ -205,7 +168,7 @@ mod tests {
             "accountDisplayName": "Account",
             "modelId": "model",
             "timing": {"firstOutputSource": "unobserved", "responseMillis": 345},
-            "accounting": {"usage": {"outputTokens": 17}, "pricing": {"kind": "noCharge"}},
+            "accounting": {"usage": {"outputTokens": 17}, "costs": {"standard": {"value": {"kind": "unknown", "reason": "missingPrice"}}, "actual": {"value": {"kind": "unknown", "reason": "missingPrice"}}}},
             "recordedAt": 42
         }))
         .unwrap();

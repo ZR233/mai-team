@@ -218,23 +218,32 @@ fn describe_model(model: &ModelDefinition, facts: ModelCatalogFacts) -> Result<M
         selectable_for_text: facts.enabled && facts.supports_text,
         pricing: model
             .extra
-            .pricing
-            .catalog_pricing()
-            .map(|pricing| ModelPricingDto {
-                currency: pricing.currency,
-                tiers: pricing
-                    .tiers
-                    .into_iter()
-                    .map(|tier| ModelPriceTierDto {
-                        label: tier.label,
-                        input_per_mtok: tier.input_per_mtok,
-                        output_per_mtok: tier.output_per_mtok,
-                        cache_read_per_mtok: tier.cache_read_per_mtok,
-                        cache_write_per_mtok: tier.cache_write_per_mtok,
-                    })
-                    .collect(),
-                source: pricing.source,
-                verified_at: pricing.verified_at,
+            .account_pricing_source
+            .as_ref()
+            .and_then(|source| model.extra.pricing.catalog_pricing(source).ok().flatten())
+            .and_then(|pricing| {
+                Some(ModelPricingDto {
+                    currency: pricing.currency.to_string(),
+                    tiers: pricing
+                        .tiers
+                        .into_iter()
+                        .map(|tier| {
+                            Some(ModelPriceTierDto {
+                                label: tier.label,
+                                input_per_mtok: tier.input_per_mtok.to_string().parse().ok()?,
+                                output_per_mtok: tier.output_per_mtok.to_string().parse().ok()?,
+                                cache_read_per_mtok: tier
+                                    .cache_read_per_mtok
+                                    .and_then(|rate| rate.to_string().parse().ok()),
+                                cache_write_per_mtok: tier
+                                    .cache_write_per_mtok
+                                    .and_then(|rate| rate.to_string().parse().ok()),
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    source: pricing.source,
+                    verified_at: pricing.verified_at,
+                })
             }),
     })
 }

@@ -3,7 +3,7 @@ import { marked } from "marked"
 import { cva, type VariantProps } from "class-variance-authority"
 import { memo, useMemo } from "react"
 
-const markdownVariants = cva("prose min-w-0 max-w-none break-words", {
+const markdownVariants = cva("prose min-w-0 max-w-none break-words [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto", {
   variants: {
     variant: {
       default: "text-sm leading-6",

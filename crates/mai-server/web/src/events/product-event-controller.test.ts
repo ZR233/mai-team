@@ -151,7 +151,7 @@ class ProductEventSource extends EventTarget {
 
 describe("产品 SSE 断档恢复", () => {
   let client: QueryClient
-  const threadQuery = queryKeys.threadTurns("thread-1")
+  const threadQuery = ["thread-timeline-earlier", "thread-1"]
 
   beforeEach(() => {
     vi.useFakeTimers()

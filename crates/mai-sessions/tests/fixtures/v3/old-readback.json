@@ -1,0 +1,1555 @@
+{
+  "current": {
+    "modelCall": {
+      "phase": {
+        "kind": "applied"
+      },
+      "preparedParameters": null,
+      "soloToolIds": [
+        "finish_turn"
+      ],
+      "sourceAttemptId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+      "sourceExecutionId": "68ffa0e6-133a-47cb-a212-65b5a4200659",
+      "sourceRunId": "dbfffc96-79f5-43ad-aec5-ad1baebb6f5f",
+      "sourceTurnId": "fixture-turn",
+      "toolCallMode": "parallel",
+      "tools": [
+        {
+          "allowProgrammatic": false,
+          "definition": {
+            "description": "End this Turn with a complete Markdown report. This does not declare the task complete.",
+            "input": {
+              "JsonSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "additionalProperties": false,
+                "properties": {
+                  "message": {
+                    "description": "Complete Markdown report; no application length limit.",
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "message"
+                ],
+                "title": "FinishTurnInput",
+                "type": "object"
+              }
+            },
+            "name": "finish_turn",
+            "output_schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            }
+          },
+          "presentationContract": "generic@1",
+          "toolId": "finish_turn"
+        },
+        {
+          "allowProgrammatic": false,
+          "definition": {
+            "description": "真实旧资源工具",
+            "input": {
+              "JsonSchema": {
+                "type": "object"
+              }
+            },
+            "name": "resource",
+            "output_schema": null
+          },
+          "presentationContract": "generic@1",
+          "toolId": "resource"
+        }
+      ]
+    },
+    "savedAt": 1796609388883,
+    "savedRuntimeEpoch": "dbfffc96-79f5-43ad-aec5-ad1baebb6f5f",
+    "schemaVersion": 3,
+    "snapshotRevision": 39,
+    "state": {
+      "consumedMessageIdentities": [
+        {
+          "digest": "sha256:c2b118872e3aa1f59113fa7678d766f6f42a5562d01c65ab4ef0031b42c00bbf",
+          "id": "fixture-message",
+          "sequence": 1
+        }
+      ],
+      "consumedMessages": 1,
+      "context": {
+        "records": [
+          {
+            "content": [
+              {
+                "kind": "resource",
+                "reference": {
+                  "byteLen": 3,
+                  "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "mediaType": "text/plain"
+                }
+              }
+            ],
+            "id": "inbox:1",
+            "source": {
+              "kind": "agentMessage",
+              "purpose": "unclassified",
+              "sourceId": "fixture-sender"
+            },
+            "turnId": "fixture-turn"
+          },
+          {
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK 用户文本"
+              }
+            ],
+            "id": "7095c304-4f74-497d-8975-c2f36b4665b3:input",
+            "source": {
+              "kind": "user"
+            },
+            "turnId": "fixture-turn"
+          },
+          {
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK assistant 文本"
+              }
+            ],
+            "id": "7095c304-4f74-497d-8975-c2f36b4665b3:output",
+            "source": {
+              "kind": "assistant"
+            },
+            "toolCalls": [
+              {
+                "arguments": {
+                  "content": "{}",
+                  "format": "application/json",
+                  "version": 1
+                },
+                "callId": "resource-call",
+                "toolId": "resource"
+              }
+            ],
+            "turnId": "fixture-turn"
+          },
+          {
+            "content": [
+              {
+                "kind": "text",
+                "text": "原始资源输出"
+              },
+              {
+                "kind": "resource",
+                "reference": {
+                  "byteLen": 3,
+                  "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "mediaType": "text/plain"
+                }
+              }
+            ],
+            "id": "tool-result:resource-call:0",
+            "source": {
+              "callId": "resource-call",
+              "kind": "toolResult",
+              "toolId": "resource"
+            },
+            "toolData": {
+              "value": {
+                "summary": "原始工具数据，不改写"
+              }
+            },
+            "turnId": "fixture-turn"
+          },
+          {
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK assistant 文本"
+              }
+            ],
+            "id": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6:output",
+            "source": {
+              "kind": "assistant"
+            },
+            "toolCalls": [
+              {
+                "arguments": {
+                  "content": "{\"message\":\"旧 SDK 报告：资源已保留。\"}",
+                  "format": "application/json",
+                  "version": 1
+                },
+                "callId": "report-call",
+                "toolId": "finish_turn"
+              }
+            ],
+            "turnId": "fixture-turn"
+          },
+          {
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK 报告：资源已保留。"
+              }
+            ],
+            "id": "tool-result:report-call:0",
+            "source": {
+              "callId": "report-call",
+              "kind": "toolResult",
+              "toolId": "finish_turn"
+            },
+            "toolData": {
+              "value": "旧 SDK 报告：资源已保留。"
+            },
+            "turnId": "fixture-turn"
+          }
+        ],
+        "revision": 5
+      },
+      "continuation": null,
+      "continuationOperations": [],
+      "deliveries": [],
+      "discoveredTools": [],
+      "execution": null,
+      "extensionSequence": 0,
+      "extensions": {},
+      "inbox": [],
+      "inboxSequence": 1,
+      "inputOrdinal": 0,
+      "inputs": [],
+      "interactions": {},
+      "lastAttemptUsage": null,
+      "lastAttemptUsageOrigin": null,
+      "lifecycle": {
+        "kind": "closed"
+      },
+      "permissions": {},
+      "privateContext": null,
+      "runtimeFacts": [],
+      "taskStartOrdinal": 2,
+      "tasks": {},
+      "terminalInputs": [],
+      "toolPreviews": {},
+      "usageSummary": {
+        "binding": null,
+        "cache": {
+          "incomplete": true,
+          "inputTokens": 0,
+          "readTokens": 0,
+          "sampleCount": 0
+        },
+        "context": {
+          "latestCall": {
+            "issues": [
+              {
+                "field": "input",
+                "reason": "unreported"
+              },
+              {
+                "field": "output",
+                "reason": "unreported"
+              },
+              {
+                "field": "cacheRead",
+                "reason": "unreported"
+              }
+            ],
+            "source": {
+              "callId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+              "effectSequence": 8,
+              "observedAt": 1796609388,
+              "outcome": "succeeded",
+              "purpose": null,
+              "threadId": "018fa111-1111-7111-8111-111111111111",
+              "turnId": "fixture-turn"
+            },
+            "status": "missing",
+            "usage": {
+              "cacheReadTokens": null,
+              "cacheWriteTokens": null,
+              "inputTokens": null,
+              "outputTokens": null,
+              "reasoningTokens": null,
+              "totalTokens": null
+            }
+          },
+          "tokens": 0
+        },
+        "diagnostics": {
+          "byIssue": [
+            {
+              "calls": 2,
+              "issue": {
+                "field": "input",
+                "reason": "unreported"
+              }
+            },
+            {
+              "calls": 2,
+              "issue": {
+                "field": "output",
+                "reason": "unreported"
+              }
+            },
+            {
+              "calls": 2,
+              "issue": {
+                "field": "cacheRead",
+                "reason": "unreported"
+              }
+            }
+          ],
+          "byOutcome": [
+            {
+              "calls": 2,
+              "incompleteCalls": 2,
+              "outcome": "succeeded"
+            }
+          ],
+          "byPurpose": [
+            {
+              "calls": 2,
+              "incompleteCalls": 2,
+              "purpose": null
+            }
+          ],
+          "countsOverflowed": false,
+          "incompleteCalls": 2,
+          "invalidCalls": 0,
+          "legacyIncomplete": false,
+          "legacyUnknown": false,
+          "missingCalls": 2,
+          "otherPurposeCalls": 0,
+          "overflowCalls": 0,
+          "partialCalls": 0,
+          "recentGaps": [
+            {
+              "issues": [
+                {
+                  "field": "input",
+                  "reason": "unreported"
+                },
+                {
+                  "field": "output",
+                  "reason": "unreported"
+                },
+                {
+                  "field": "cacheRead",
+                  "reason": "unreported"
+                }
+              ],
+              "source": {
+                "callId": "7095c304-4f74-497d-8975-c2f36b4665b3",
+                "effectSequence": 4,
+                "observedAt": 1796609388,
+                "outcome": "succeeded",
+                "purpose": null,
+                "threadId": "018fa111-1111-7111-8111-111111111111",
+                "turnId": "fixture-turn"
+              },
+              "status": "missing",
+              "usage": {
+                "cacheReadTokens": null,
+                "cacheWriteTokens": null,
+                "inputTokens": null,
+                "outputTokens": null,
+                "reasoningTokens": null,
+                "totalTokens": null
+              }
+            },
+            {
+              "issues": [
+                {
+                  "field": "input",
+                  "reason": "unreported"
+                },
+                {
+                  "field": "output",
+                  "reason": "unreported"
+                },
+                {
+                  "field": "cacheRead",
+                  "reason": "unreported"
+                }
+              ],
+              "source": {
+                "callId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+                "effectSequence": 8,
+                "observedAt": 1796609388,
+                "outcome": "succeeded",
+                "purpose": null,
+                "threadId": "018fa111-1111-7111-8111-111111111111",
+                "turnId": "fixture-turn"
+              },
+              "status": "missing",
+              "usage": {
+                "cacheReadTokens": null,
+                "cacheWriteTokens": null,
+                "inputTokens": null,
+                "outputTokens": null,
+                "reasoningTokens": null,
+                "totalTokens": null
+              }
+            }
+          ]
+        },
+        "pricing": {
+          "estimatedCacheSavings": [],
+          "estimatedCosts": [],
+          "incomplete": true
+        },
+        "throughput": {
+          "completionTokens": 0,
+          "responseMillis": 0,
+          "turnId": ""
+        },
+        "totals": {
+          "cacheWriteTokens": 0,
+          "cachedPromptTokens": 0,
+          "completionTokens": 0,
+          "inferenceCount": 2,
+          "promptTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 0
+        }
+      },
+      "wakeMessagesThrough": 0
+    },
+    "threadId": "018fa111-1111-7111-8111-111111111111"
+  },
+  "effects": [
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [
+        {
+          "message": {
+            "context": [
+              {
+                "kind": "resource",
+                "reference": {
+                  "byteLen": 3,
+                  "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "mediaType": "text/plain"
+                }
+              }
+            ],
+            "id": "fixture-message",
+            "payload": {
+              "content": "旧 SDK 消息正文",
+              "format": "text/plain",
+              "version": 1
+            },
+            "sourceId": "fixture-sender"
+          },
+          "sequence": 1
+        }
+      ],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 1,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 2,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": {
+        "elapsedMs": null,
+        "inputId": null,
+        "modelSteps": 0,
+        "state": {
+          "kind": "running"
+        },
+        "turnId": "fixture-turn"
+      },
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": {
+        "attemptId": "7095c304-4f74-497d-8975-c2f36b4665b3",
+        "inputEstimate": null,
+        "inputRevision": 1,
+        "outcome": {
+          "kind": "running"
+        },
+        "requestMetadata": null,
+        "retryOf": null,
+        "toolProjection": null,
+        "tools": [
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "End this Turn with a complete Markdown report. This does not declare the task complete.",
+              "input": {
+                "JsonSchema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "description": "Complete Markdown report; no application length limit.",
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "title": "FinishTurnInput",
+                  "type": "object"
+                }
+              },
+              "name": "finish_turn",
+              "output_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "string",
+                "type": "string"
+              }
+            },
+            "presentationContract": "generic@1",
+            "toolId": "finish_turn"
+          },
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "真实旧资源工具",
+              "input": {
+                "JsonSchema": {
+                  "type": "object"
+                }
+              },
+              "name": "resource",
+              "output_schema": null
+            },
+            "presentationContract": "generic@1",
+            "toolId": "resource"
+          }
+        ],
+        "turnId": "fixture-turn",
+        "usageBinding": null
+      },
+      "committedAt": 1796609388,
+      "consumedMessages": 1,
+      "context": {
+        "kind": "append",
+        "value": {
+          "records": [
+            {
+              "content": [
+                {
+                  "kind": "resource",
+                  "reference": {
+                    "byteLen": 3,
+                    "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "mediaType": "text/plain"
+                  }
+                }
+              ],
+              "id": "inbox:1",
+              "source": {
+                "kind": "agentMessage",
+                "purpose": "unclassified",
+                "sourceId": "fixture-sender"
+              },
+              "turnId": "fixture-turn"
+            },
+            {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "旧 SDK 用户文本"
+                }
+              ],
+              "id": "7095c304-4f74-497d-8975-c2f36b4665b3:input",
+              "source": {
+                "kind": "user"
+              },
+              "turnId": "fixture-turn"
+            }
+          ],
+          "revision": 1
+        }
+      },
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 3,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": {
+        "attemptId": "7095c304-4f74-497d-8975-c2f36b4665b3",
+        "inputEstimate": null,
+        "inputRevision": 1,
+        "outcome": {
+          "kind": "committed",
+          "value": {
+            "attemptId": "7095c304-4f74-497d-8975-c2f36b4665b3",
+            "baseContextRevision": 1,
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK assistant 文本"
+              }
+            ],
+            "privateContext": null,
+            "toolCalls": [
+              {
+                "arguments": {
+                  "content": "{}",
+                  "format": "application/json",
+                  "version": 1
+                },
+                "callId": "resource-call",
+                "toolId": "resource"
+              }
+            ],
+            "turnAction": "finish",
+            "usage": {
+              "cacheReadTokens": null,
+              "cacheWriteTokens": null,
+              "inputTokens": null,
+              "outputTokens": null,
+              "reasoningTokens": null,
+              "totalTokens": null
+            }
+          }
+        },
+        "requestMetadata": null,
+        "retryOf": null,
+        "toolProjection": null,
+        "tools": [
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "End this Turn with a complete Markdown report. This does not declare the task complete.",
+              "input": {
+                "JsonSchema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "description": "Complete Markdown report; no application length limit.",
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "title": "FinishTurnInput",
+                  "type": "object"
+                }
+              },
+              "name": "finish_turn",
+              "output_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "string",
+                "type": "string"
+              }
+            },
+            "presentationContract": "generic@1",
+            "toolId": "finish_turn"
+          },
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "真实旧资源工具",
+              "input": {
+                "JsonSchema": {
+                  "type": "object"
+                }
+              },
+              "name": "resource",
+              "output_schema": null
+            },
+            "presentationContract": "generic@1",
+            "toolId": "resource"
+          }
+        ],
+        "turnId": "fixture-turn",
+        "usageBinding": null
+      },
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": {
+        "kind": "append",
+        "value": {
+          "records": [
+            {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "旧 SDK assistant 文本"
+                }
+              ],
+              "id": "7095c304-4f74-497d-8975-c2f36b4665b3:output",
+              "source": {
+                "kind": "assistant"
+              },
+              "toolCalls": [
+                {
+                  "arguments": {
+                    "content": "{}",
+                    "format": "application/json",
+                    "version": 1
+                  },
+                  "callId": "resource-call",
+                  "toolId": "resource"
+                }
+              ],
+              "turnId": "fixture-turn"
+            }
+          ],
+          "revision": 2
+        }
+      },
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 4,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 5,
+      "stepPreemptions": [],
+      "tasks": [
+        {
+          "acknowledgement": null,
+          "callId": "resource-call",
+          "cancelRequested": false,
+          "id": "task:resource-call",
+          "invocation": {
+            "arguments": {
+              "content": "{}",
+              "format": "application/json",
+              "version": 1
+            },
+            "callId": "resource-call",
+            "toolId": "resource"
+          },
+          "revision": 1,
+          "startedSequence": 1,
+          "status": "running",
+          "toolId": "resource",
+          "turnId": "fixture-turn"
+        }
+      ],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": {
+        "kind": "append",
+        "value": {
+          "records": [
+            {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "原始资源输出"
+                },
+                {
+                  "kind": "resource",
+                  "reference": {
+                    "byteLen": 3,
+                    "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "mediaType": "text/plain"
+                  }
+                }
+              ],
+              "id": "tool-result:resource-call:0",
+              "source": {
+                "callId": "resource-call",
+                "kind": "toolResult",
+                "toolId": "resource"
+              },
+              "toolData": {
+                "value": {
+                  "summary": "原始工具数据，不改写"
+                }
+              },
+              "turnId": "fixture-turn"
+            }
+          ],
+          "revision": 3
+        }
+      },
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [
+        {
+          "callId": "resource-call",
+          "outcome": {
+            "kind": "succeeded"
+          },
+          "output": {
+            "control": "continue",
+            "extensionMutations": [],
+            "interaction": null,
+            "result": {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "原始资源输出"
+                },
+                {
+                  "kind": "resource",
+                  "reference": {
+                    "byteLen": 3,
+                    "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "mediaType": "text/plain"
+                  }
+                }
+              ],
+              "data": {
+                "value": {
+                  "summary": "原始工具数据，不改写"
+                }
+              }
+            },
+            "revealedTools": []
+          },
+          "target": {
+            "kind": "callResult"
+          },
+          "toolId": "resource"
+        }
+      ],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 6,
+      "stepPreemptions": [],
+      "tasks": [
+        {
+          "acknowledgement": null,
+          "callId": "resource-call",
+          "cancelRequested": false,
+          "id": "task:resource-call",
+          "invocation": {
+            "arguments": {
+              "content": "{}",
+              "format": "application/json",
+              "version": 1
+            },
+            "callId": "resource-call",
+            "toolId": "resource"
+          },
+          "revision": 2,
+          "startedSequence": 1,
+          "status": "succeeded",
+          "toolId": "resource",
+          "turnId": "fixture-turn"
+        }
+      ],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": {
+        "attemptId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+        "inputEstimate": null,
+        "inputRevision": 3,
+        "outcome": {
+          "kind": "running"
+        },
+        "requestMetadata": null,
+        "retryOf": null,
+        "toolProjection": null,
+        "tools": [
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "End this Turn with a complete Markdown report. This does not declare the task complete.",
+              "input": {
+                "JsonSchema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "description": "Complete Markdown report; no application length limit.",
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "title": "FinishTurnInput",
+                  "type": "object"
+                }
+              },
+              "name": "finish_turn",
+              "output_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "string",
+                "type": "string"
+              }
+            },
+            "presentationContract": "generic@1",
+            "toolId": "finish_turn"
+          },
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "真实旧资源工具",
+              "input": {
+                "JsonSchema": {
+                  "type": "object"
+                }
+              },
+              "name": "resource",
+              "output_schema": null
+            },
+            "presentationContract": "generic@1",
+            "toolId": "resource"
+          }
+        ],
+        "turnId": "fixture-turn",
+        "usageBinding": null
+      },
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 7,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": {
+        "attemptId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+        "inputEstimate": null,
+        "inputRevision": 3,
+        "outcome": {
+          "kind": "committed",
+          "value": {
+            "attemptId": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6",
+            "baseContextRevision": 3,
+            "content": [
+              {
+                "kind": "text",
+                "text": "旧 SDK assistant 文本"
+              }
+            ],
+            "privateContext": null,
+            "toolCalls": [
+              {
+                "arguments": {
+                  "content": "{\"message\":\"旧 SDK 报告：资源已保留。\"}",
+                  "format": "application/json",
+                  "version": 1
+                },
+                "callId": "report-call",
+                "toolId": "finish_turn"
+              }
+            ],
+            "turnAction": "finish",
+            "usage": {
+              "cacheReadTokens": null,
+              "cacheWriteTokens": null,
+              "inputTokens": null,
+              "outputTokens": null,
+              "reasoningTokens": null,
+              "totalTokens": null
+            }
+          }
+        },
+        "requestMetadata": null,
+        "retryOf": null,
+        "toolProjection": null,
+        "tools": [
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "End this Turn with a complete Markdown report. This does not declare the task complete.",
+              "input": {
+                "JsonSchema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "description": "Complete Markdown report; no application length limit.",
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "title": "FinishTurnInput",
+                  "type": "object"
+                }
+              },
+              "name": "finish_turn",
+              "output_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "string",
+                "type": "string"
+              }
+            },
+            "presentationContract": "generic@1",
+            "toolId": "finish_turn"
+          },
+          {
+            "allowProgrammatic": false,
+            "definition": {
+              "description": "真实旧资源工具",
+              "input": {
+                "JsonSchema": {
+                  "type": "object"
+                }
+              },
+              "name": "resource",
+              "output_schema": null
+            },
+            "presentationContract": "generic@1",
+            "toolId": "resource"
+          }
+        ],
+        "turnId": "fixture-turn",
+        "usageBinding": null
+      },
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": {
+        "kind": "append",
+        "value": {
+          "records": [
+            {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "旧 SDK assistant 文本"
+                }
+              ],
+              "id": "2e947838-e0a8-4b33-8ea4-9ef8287c56d6:output",
+              "source": {
+                "kind": "assistant"
+              },
+              "toolCalls": [
+                {
+                  "arguments": {
+                    "content": "{\"message\":\"旧 SDK 报告：资源已保留。\"}",
+                    "format": "application/json",
+                    "version": 1
+                  },
+                  "callId": "report-call",
+                  "toolId": "finish_turn"
+                }
+              ],
+              "turnId": "fixture-turn"
+            }
+          ],
+          "revision": 4
+        }
+      },
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 8,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 9,
+      "stepPreemptions": [],
+      "tasks": [
+        {
+          "acknowledgement": null,
+          "callId": "report-call",
+          "cancelRequested": false,
+          "id": "task:report-call",
+          "invocation": {
+            "arguments": {
+              "content": "{\"message\":\"旧 SDK 报告：资源已保留。\"}",
+              "format": "application/json",
+              "version": 1
+            },
+            "callId": "report-call",
+            "toolId": "finish_turn"
+          },
+          "revision": 1,
+          "startedSequence": 2,
+          "status": "running",
+          "toolId": "finish_turn",
+          "turnId": "fixture-turn"
+        }
+      ],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": {
+        "kind": "append",
+        "value": {
+          "records": [
+            {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "旧 SDK 报告：资源已保留。"
+                }
+              ],
+              "id": "tool-result:report-call:0",
+              "source": {
+                "callId": "report-call",
+                "kind": "toolResult",
+                "toolId": "finish_turn"
+              },
+              "toolData": {
+                "value": "旧 SDK 报告：资源已保留。"
+              },
+              "turnId": "fixture-turn"
+            }
+          ],
+          "revision": 5
+        }
+      },
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [
+        {
+          "callId": "report-call",
+          "outcome": {
+            "kind": "succeeded"
+          },
+          "output": {
+            "control": "endTurn",
+            "extensionMutations": [],
+            "interaction": null,
+            "result": {
+              "content": [
+                {
+                  "kind": "text",
+                  "text": "旧 SDK 报告：资源已保留。"
+                }
+              ],
+              "data": {
+                "value": "旧 SDK 报告：资源已保留。"
+              }
+            },
+            "revealedTools": []
+          },
+          "target": {
+            "kind": "callResult"
+          },
+          "toolId": "finish_turn"
+        }
+      ],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 10,
+      "stepPreemptions": [],
+      "tasks": [
+        {
+          "acknowledgement": null,
+          "callId": "report-call",
+          "cancelRequested": false,
+          "id": "task:report-call",
+          "invocation": {
+            "arguments": {
+              "content": "{\"message\":\"旧 SDK 报告：资源已保留。\"}",
+              "format": "application/json",
+              "version": 1
+            },
+            "callId": "report-call",
+            "toolId": "finish_turn"
+          },
+          "revision": 2,
+          "startedSequence": 2,
+          "status": "succeeded",
+          "toolId": "finish_turn",
+          "turnId": "fixture-turn"
+        }
+      ],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": null,
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 11,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": {
+        "elapsedMs": 11,
+        "inputId": null,
+        "modelSteps": 2,
+        "state": {
+          "kind": "finished",
+          "value": "completed"
+        },
+        "turnId": "fixture-turn"
+      },
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": {
+        "kind": "closing"
+      },
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 12,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    },
+    {
+      "attempt": null,
+      "committedAt": 1796609388,
+      "consumedMessages": null,
+      "context": null,
+      "contextCompactions": [],
+      "continuations": [],
+      "deliveries": [],
+      "deliveryRepairs": [],
+      "discoveredTools": null,
+      "extensions": [],
+      "inbox": [],
+      "inputs": [],
+      "interactions": [],
+      "lifecycle": {
+        "kind": "closed"
+      },
+      "modelConnectionEvents": [],
+      "modelMemberContentAvailable": [],
+      "modelMemberStarts": [],
+      "modelMembers": [],
+      "permissions": [],
+      "privateContext": null,
+      "replacements": [],
+      "runtimeFacts": null,
+      "sequence": 13,
+      "stepPreemptions": [],
+      "tasks": [],
+      "threadId": "018fa111-1111-7111-8111-111111111111",
+      "turn": null,
+      "wakeMessagesThrough": null
+    }
+  ],
+  "reportDelivery": {
+    "callId": "report-call",
+    "outcome": {
+      "kind": "succeeded"
+    },
+    "output": {
+      "control": "endTurn",
+      "extensionMutations": [],
+      "interaction": null,
+      "result": {
+        "content": [
+          {
+            "kind": "text",
+            "text": "旧 SDK 报告：资源已保留。"
+          }
+        ],
+        "data": {
+          "value": "旧 SDK 报告：资源已保留。"
+        }
+      },
+      "revealedTools": []
+    },
+    "target": {
+      "kind": "callResult"
+    },
+    "toolId": "finish_turn"
+  },
+  "resourceDelivery": {
+    "callId": "resource-call",
+    "outcome": {
+      "kind": "succeeded"
+    },
+    "output": {
+      "control": "continue",
+      "extensionMutations": [],
+      "interaction": null,
+      "result": {
+        "content": [
+          {
+            "kind": "text",
+            "text": "原始资源输出"
+          },
+          {
+            "kind": "resource",
+            "reference": {
+              "byteLen": 3,
+              "contentDigest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "id": "mai.thread.resource:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "mediaType": "text/plain"
+            }
+          }
+        ],
+        "data": {
+          "value": {
+            "summary": "原始工具数据，不改写"
+          }
+        }
+      },
+      "revealedTools": []
+    },
+    "target": {
+      "kind": "callResult"
+    },
+    "toolId": "resource"
+  },
+  "turn": {
+    "elapsedMs": 11,
+    "inputId": null,
+    "modelSteps": 2,
+    "state": {
+      "kind": "finished",
+      "value": "completed"
+    },
+    "turnId": "fixture-turn"
+  }
+}

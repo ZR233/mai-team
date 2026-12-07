@@ -351,7 +351,7 @@ canResume: boolean,
  */
 lastError?: string, };
 
-export type ThreadSubscriptionUpdate = { "type": "snapshot", snapshot: ThreadSnapshot, } | { "type": "notification", notification: ThreadNotificationEnvelope, };
+export type ThreadSubscriptionUpdate = { "type": "snapshot", snapshot: ThreadSnapshot, } | { "type": "notification", notification: ThreadNotificationEnvelope, } | { "type": "historyAdvanced", threadId: string, durableThrough: number, };
 
 export type ThreadTextChannel = "user" | "parentAgent" | "commentary" | "final";
 

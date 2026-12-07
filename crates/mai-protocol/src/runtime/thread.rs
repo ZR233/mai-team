@@ -230,6 +230,12 @@ pub enum ThreadSubscriptionUpdate {
     Notification {
         notification: Box<ThreadNotificationEnvelope>,
     },
+    /// 独立于快照 revision 的持久归档水位，不能用于代替 SSE 重连 ID。
+    HistoryAdvanced {
+        thread_id: String,
+        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        durable_through: u64,
+    },
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

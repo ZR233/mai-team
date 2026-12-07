@@ -304,7 +304,8 @@ impl MediaHost for MaiToolMediaHost {
                 context
             }
         };
-        reference.verify(&bytes).map_err(ToolError::new)?;
+        MaiResourceStore::verify_bytes(&reference, &bytes)
+            .map_err(MaiResourceStoreError::tool_error)?;
         Ok(Retained {
             reference,
             projection: context,
@@ -349,9 +350,7 @@ mod tests {
 
         assert_eq!(retained.reference.media_type(), "application/pdf");
         assert_eq!(retained.reference.byte_len(), bytes.len() as u64);
-        retained
-            .reference
-            .verify(&bytes)
+        MaiResourceStore::verify_bytes(&retained.reference, &bytes)
             .expect("reference binds the exact bytes");
         assert_eq!(
             retained.projection,
@@ -414,9 +413,7 @@ mod tests {
             .expect("image and projection retained");
 
         // 返回引用永远绑定原始字节；模型投影单独保留，两者可以不同。
-        retained
-            .reference
-            .verify(&original)
+        MaiResourceStore::verify_bytes(&retained.reference, &original)
             .expect("returned reference binds the original bytes");
         let ContextContent::Media { payload } = &retained.projection[0] else {
             panic!(
@@ -429,9 +426,7 @@ mod tests {
             .expect("mai emits the PL attachment projection");
         assert_eq!(attachment.modality, AttachmentModality::Image);
         assert_eq!(attachment.reference.media_type(), "image/png");
-        attachment
-            .reference
-            .verify(&projected)
+        MaiResourceStore::verify_bytes(&attachment.reference, &projected)
             .expect("projection is retained under its own digest");
         assert_ne!(
             attachment.reference, retained.reference,

@@ -49,6 +49,8 @@ mod runtime_sdk;
 mod runtime_skills;
 mod runtime_task_traits;
 mod runtime_thread_events;
+mod runtime_thread_timeline;
+pub use runtime_thread_timeline::{TimelineCoverage, TimelineDetail, TimelinePage, TimelineRow};
 mod runtime_tool_settings;
 mod runtime_workspace;
 mod session_history;

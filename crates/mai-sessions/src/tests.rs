@@ -420,20 +420,17 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         model_steps: 1,
         elapsed_ms: Some(42),
     };
-    let reference = ResourceReference::new(
-        "full-output".into(),
-        format!("sha256:{}", "0".repeat(64)),
-        25,
-        "text/plain".into(),
-    )
-    .unwrap();
+    let reference = ResourceReference::new("full-output".into(), 25, "text/plain".into()).unwrap();
     let receipt = serde_json::json!({
         "inferenceId": "sub-attempt:3:aux:0", "accountId": "frozen-account", "modelId": "frozen-model",
         "attempt": {
             "logicalRequestId": "original-request", "coreAttemptId": "aux",
             "generation": 0, "stage": "stream", "outcome": "cancelled", "usageIsTerminal": false
         },
-        "accounting": { "usage": {}, "pricing": { "kind": "noCharge" } }, "recordedAt": 42,
+        "accounting": { "usage": {}, "costs": {
+                        "standard": {"value": {"kind": "unknown", "reason": "missingPrice"}},
+                        "actual": {"value": {"kind": "unknown", "reason": "missingPrice"}}
+                    } }, "recordedAt": 42,
     });
     let settlement = any_agent::model::ApiCallEvent {
         turn_id: Some(turn.turn_id.clone()),
@@ -441,7 +438,7 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         generation: 0,
         payload: OpaquePayload::new(
             "pl.model.sub-attempt-settlement",
-            2,
+            pl_model_runtime::runtime::SETTLEMENT_VERSION,
             serde_json::json!({
                 "turnId": turn.turn_id, "attemptId": "aux", "logicalRequestId": "original-request",
                 "generation": 0, "retry": 0, "billing": receipt,
