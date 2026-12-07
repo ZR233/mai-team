@@ -11,9 +11,7 @@ use super::runs::ReviewRunSnapshot;
 use crate::{
     Result,
     session_history::{EffectWindow, effects_before},
-    thread_projection::{
-        project_completed_turn, project_turn_history_from_effects, project_usage_snapshot,
-    },
+    thread_projection::{project_completed_turn, project_usage_snapshot},
 };
 
 pub(crate) async fn snapshot(
@@ -36,29 +34,28 @@ pub(crate) async fn snapshot(
             event.effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))
         }));
         effects.extend(page.effects);
-        let mut found = project_turn_history_from_effects(&thread, &effects)
-            .map_err(|error| SessionStoreError::Invalid(error.to_string()))?
-            .into_iter()
-            .find(|history| input.is_some_and(|id| history.turn.input_id.as_deref() == Some(id)));
-        if (reached_input || page.next_before_sequence.is_none())
-            && let Some(record) = effects.iter().find_map(|event| {
-                event.effect.turn.as_ref().filter(|turn| {
-                    turn.state != TurnState::Running
-                        && input.is_some_and(|id| turn.input_id.as_deref() == Some(id))
-                })
+        // 先用 Run 已绑定的 input 找到确切终态轮次，不为每一页重复解码所有候选轮次。
+        let terminal = effects.iter().find_map(|event| {
+            event.effect.turn.as_ref().filter(|turn| {
+                turn.state != TurnState::Running
+                    && input.is_some_and(|id| turn.input_id.as_deref() == Some(id))
             })
-            && found
-                .as_ref()
-                .is_none_or(|history| history.turn.id != record.turn_id)
+        });
+        if let Some(record) = terminal
+            && (reached_input
+                || page.next_before_sequence.is_none()
+                || effects.iter().any(|event| {
+                    event.effect.turn.as_ref().is_some_and(|turn| {
+                        turn.turn_id == record.turn_id && turn.state == TurnState::Running
+                    })
+                }))
         {
-            found = project_completed_turn(&thread, &effects, &record.turn_id)
+            break project_completed_turn(&thread, &effects, &record.turn_id)
                 .map_err(|error| SessionStoreError::Invalid(error.to_string()))?;
         }
         match page.next_before_sequence {
-            Some(next) if input.is_some() && found.is_none() && !reached_input => {
-                before_sequence = Some(next)
-            }
-            _ => break found,
+            Some(next) if input.is_some() && !reached_input => before_sequence = Some(next),
+            _ => break None,
         }
     };
     let history_status = if input.is_some_and(|id| accepted_without_turn(&effects, id)) {

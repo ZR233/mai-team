@@ -18,6 +18,7 @@ use super::effect_items::{
     completion_item_id, completion_text, context_text, delivery_text, response_text_id,
     tool_item_id,
 };
+use super::model_text::{assistant_has_explicit_final, commentary, has_explicit_final};
 
 pub(crate) enum Fragment<'a> {
     Text {
@@ -40,6 +41,7 @@ pub(crate) enum Fragment<'a> {
 pub(crate) enum Text<'a> {
     Context(&'a [ContextContent]),
     Report(&'a str),
+    Member(String),
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +66,12 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
             let turn = record.turn_id.as_deref();
             let channel = match &record.source {
                 ContextSource::User => Channel::User,
-                ContextSource::Assistant if record.tool_calls.is_empty() => Channel::Final,
+                ContextSource::Assistant
+                    if record.tool_calls.is_empty()
+                        || assistant_has_explicit_final(record, effect.attempt.as_ref()) =>
+                {
+                    Channel::Final
+                }
                 ContextSource::Assistant => Channel::Commentary,
                 ContextSource::Instruction
                 | ContextSource::InstructionSnapshot { .. }
@@ -140,7 +147,11 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
                 parts.push(Fragment::Text {
                     id: response_text_id(&attempt.attempt_id),
                     turn: Some(&attempt.turn_id),
-                    channel: Channel::Commentary,
+                    channel: if has_explicit_final(output) {
+                        Channel::Final
+                    } else {
+                        Channel::Commentary
+                    },
                     text: Text::Context(&output.content),
                 });
             }
@@ -204,6 +215,17 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
             delivery: Some(delivery),
         });
     }
+    // 新片段追加在既有位置之后，旧页和详情游标继续指向原片段。
+    parts.extend(
+        commentary(effect.model_members.iter())
+            .into_iter()
+            .map(|part| Fragment::Text {
+                id: part.id,
+                turn: Some(part.turn),
+                channel: Channel::Commentary,
+                text: Text::Member(part.text),
+            }),
+    );
     parts
 }
 
@@ -283,6 +305,7 @@ impl Fragment<'_> {
             Self::Text { text, .. } => Some(match text {
                 Text::Context(content) => context_text(content),
                 Text::Report(text) => (*text).to_owned(),
+                Text::Member(text) => text.clone(),
             }),
             Self::Tool { delivery, .. } => delivery.map(delivery_text),
             Self::ContextChanged => None,
@@ -301,6 +324,7 @@ impl Text<'_> {
         };
         let truncated = match self {
             Self::Report(text) => append(text),
+            Self::Member(text) => append(text),
             Self::Context(content) => content.iter().any(|part| match part {
                 ContextContent::Text { text } => append(text),
                 ContextContent::Resource { .. }

@@ -483,18 +483,11 @@ impl AgentRuntime {
         self: &Arc<Self>,
         agent_id: AgentId,
     ) -> Result<Option<ThreadTurnHistory>> {
-        let thread_id = agent_id.to_string();
-        let snapshot = self.thread_snapshot(thread_id.clone()).await?;
+        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
         let Some(turn) = snapshot.active_turn else {
             return Ok(None);
         };
-        let reader = self.session_history.read(agent_id).await?;
-        let effects = turn_effects(&reader, &turn.id).await?;
-        Ok(Some(ThreadTurnHistory {
-            items: project_active_turn_items_from_effects(&thread_id, &effects, &turn.id),
-            turn,
-            context_disposition: ThreadContextDisposition::Active,
-        }))
+        self.read_active_turn_history(agent_id, turn).await.map(Some)
     }
 
     /// Review Run 只展示归属本次 input 的活动 Turn；冷 reviewer 无需为读取 Run 启动容器。
@@ -506,10 +499,28 @@ impl AgentRuntime {
         if self.resident_thread(agent_id).is_none() {
             return Ok(None);
         }
-        Ok(self
-            .active_thread_turn_history(agent_id)
-            .await?
-            .filter(|history| history.turn.input_id.as_deref() == Some(input_id)))
+        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
+        let Some(turn) = snapshot
+            .active_turn
+            .filter(|turn| turn.input_id.as_deref() == Some(input_id))
+        else {
+            return Ok(None);
+        };
+        self.read_active_turn_history(agent_id, turn).await.map(Some)
+    }
+
+    async fn read_active_turn_history(
+        &self,
+        agent_id: AgentId,
+        turn: Turn,
+    ) -> Result<ThreadTurnHistory> {
+        let reader = self.session_history.read(agent_id).await?;
+        let effects = turn_effects(&reader, &turn.id).await?;
+        Ok(ThreadTurnHistory {
+            items: project_active_turn_items_from_effects(&turn.thread_id, &effects, &turn.id),
+            turn,
+            context_disposition: ThreadContextDisposition::Active,
+        })
     }
 
     /// 用 canonical Thread effect 分页读取一个 Thread 的 Turn history。
