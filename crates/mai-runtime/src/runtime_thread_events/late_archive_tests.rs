@@ -167,8 +167,12 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
         stream.recv().await,
         Some(ThreadSubscriptionUpdate::Snapshot { .. })
     ));
+    assert!(matches!(
+        runtime.thread_timeline(&thread_id, Some("invalid"), Some(0), 40).await,
+        Err(crate::RuntimeError::InvalidInput(message)) if message.contains("互斥")
+    ));
     let baseline = runtime
-        .thread_timeline(&thread_id, None, 40)
+        .thread_timeline(&thread_id, None, None, 40)
         .await
         .unwrap()
         .durable_through;
@@ -206,7 +210,10 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
     .await
     .expect("终态必须在 SQLite 写锁释放前抵达");
     assert!(terminal > baseline);
-    let early = runtime.thread_timeline(&thread_id, None, 40).await.unwrap();
+    let early = runtime
+        .thread_timeline(&thread_id, None, Some(baseline), 40)
+        .await
+        .unwrap();
     assert_eq!(early.durable_through, baseline);
     assert_eq!(
         stream.delivered_durable_cursor(),
@@ -231,7 +238,10 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
     })
     .await
     .expect("没有下一次模型或外部动作时，归档提交必须唤醒 SSE");
-    let page = runtime.thread_timeline(&thread_id, None, 40).await.unwrap();
+    let page = runtime
+        .thread_timeline(&thread_id, None, Some(baseline), 40)
+        .await
+        .unwrap();
     assert!(page.durable_through >= watermark);
     use crate::runtime_thread_timeline::{Channel, Content};
     assert_eq!(

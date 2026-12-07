@@ -28,15 +28,9 @@ const EMPTY_WINDOW: WindowState = {
 }
 
 function applyTail(current: WindowState, page: TimelinePage, reset: boolean): WindowState {
-  const previousCut = current.durableThrough
-  if (!reset && previousCut !== null && page.durable_through < previousCut) {
+  if (!reset && current.durableThrough !== null && page.consistency === "reload_required") {
     return { ...current, pending: false, tailError: undefined, reloadSuggested: true }
   }
-  const first = page.rows[0]
-  const disjoint = !reset && previousCut !== null
-    && ((page.coverage.scanned_from ?? previousCut) > previousCut + 1
-      || (page.coverage.scanned_from === previousCut + 1 && first?.source_sequence === previousCut + 1
-        && first.source_position > 1 && page.next_before !== null))
   return {
     ...current,
     pending: false,
@@ -45,9 +39,10 @@ function applyTail(current: WindowState, page: TimelinePage, reset: boolean): Wi
     olderError: reset ? undefined : current.olderError,
     olderResult: reset ? undefined : current.olderResult,
     rows: mergeWindowRows(reset ? [] : current.rows, page.rows, "tail"),
-    nextBefore: reset || previousCut === null ? page.next_before : current.nextBefore,
+    nextBefore: reset || current.durableThrough === null
+      ? (page.continuation.kind === "earlier" ? page.continuation.before : null) : current.nextBefore,
     durableThrough: page.durable_through,
-    reloadSuggested: (!reset && current.reloadSuggested) || disjoint || page.coverage.may_require_reload,
+    reloadSuggested: !reset && (current.reloadSuggested || page.consistency === "reload_required"),
   }
 }
 
@@ -80,7 +75,8 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
     let resetRunning = false
     let olderRequest: AbortController | undefined
     let currentBefore: string | null = null
-    let hasTail = false
+    let durableThrough: number | undefined
+    let frozenCut: number | undefined
     let generation = 0
     const visited = new Set<string>()
 
@@ -105,11 +101,13 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
         setView((current) => ({ ...current, loadingOlder: false }))
       }
       try {
-        const page = await getTimelinePage(threadId, scope.signal)
+        const after = reset ? undefined : durableThrough
+        const page = await getTimelinePage(threadId, scope.signal, { kind: "latest", after })
         if (scope.signal.aborted) return
-        if (reset || !hasTail) {
-          currentBefore = page.next_before
-          hasTail = true
+        if (after === undefined || page.consistency === "mergeable") durableThrough = page.durable_through
+        if (after === undefined) {
+          frozenCut = page.durable_through
+          currentBefore = page.continuation.kind === "earlier" ? page.continuation.before : null
           if (reset) {
             generation += 1
             visited.clear()
@@ -132,7 +130,7 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
       try {
         const page = await queryClient.fetchQuery({
           queryKey: ["thread-timeline-earlier", threadId, windowId, generation, before],
-          queryFn: () => getTimelinePage(threadId, request.signal, before),
+          queryFn: () => getTimelinePage(threadId, request.signal, { kind: "earlier", before }),
           retry: false,
           staleTime: 0,
           gcTime: 0,
@@ -140,18 +138,22 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
           networkMode: "always",
         })
         if (request.signal.aborted) return
-        if (page.next_before !== null && (page.next_before === before || visited.has(page.next_before))) {
+        if (page.durable_through !== frozenCut) {
+          throw new EarlierCursorError("The earlier history cut changed")
+        }
+        const next = page.continuation.kind === "earlier" ? page.continuation.before : null
+        if (next !== null && (next === before || visited.has(next))) {
           throw new EarlierCursorError("The earlier history cursor did not advance")
         }
         visited.add(before)
-        currentBefore = page.next_before
+        currentBefore = next
         setView((current) => ({
           ...current,
           rows: mergeWindowRows(current.rows, page.rows, "older"),
-          nextBefore: page.next_before,
+          nextBefore: next,
           loadingOlder: false,
           olderResult: page.rows.some((row) => !current.rows.some((existing) => existing.source_sequence === row.source_sequence && existing.source_position === row.source_position)) ? "loaded" : "empty",
-          reloadSuggested: current.reloadSuggested || page.coverage.may_require_reload,
+          reloadSuggested: current.reloadSuggested || page.consistency === "reload_required",
         }))
       } catch (error) {
         if (!request.signal.aborted) setView((current) => ({ ...current, loadingOlder: false, olderResult: undefined, olderError: asError(error) }))

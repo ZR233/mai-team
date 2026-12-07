@@ -16,7 +16,7 @@ import { WindowHistoryControls } from "./window-history-controls"
 
 export function WorkspaceTimeline({ threadId, store }: { threadId: string; store: ThreadStore }) {
   const window = useTimelineWindow(threadId, store)
-  const [rowState] = useState(() => new Map<string, boolean | number>())
+  const rowState = useMemo(() => new Map<string, boolean | number>(), [window.viewKey])
   const snapshot = useStore(store, (state) => state.snapshot)
   const turn = snapshot?.activeTurn
   const activeTurn = turn?.state.kind === "queued" || turn?.state.kind === "running" ? turn : undefined
@@ -40,10 +40,10 @@ export function WorkspaceTimeline({ threadId, store }: { threadId: string; store
           <VirtualTimeline key={window.viewKey} entries={entries} scrollerRef={earlier.scrollerRef} onMeasured={earlier.onMeasured}
             renderEntry={(entry) => <WindowEntryView threadId={threadId} entry={entry} activeTurnId={activeTurn?.id} />} empty={empty} />
         </TimelineRowState.Provider>
+        {live && !unavailable && <div className={THREAD_READING_AXIS}>
+          <ThreadActivityRow turn={activeTurn} status={status} activity={activity} visibleCallIds={visibleCallIds} />
+        </div>}
       </div>
-      {live && !unavailable && <div className={THREAD_READING_AXIS}>
-        <ThreadActivityRow turn={activeTurn} status={status} activity={activity} visibleCallIds={visibleCallIds} />
-      </div>}
     </section>
   )
 }

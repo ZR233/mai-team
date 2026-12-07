@@ -56,6 +56,7 @@ pub(crate) async fn list_thread_turns(
 #[derive(Debug, Deserialize)]
 pub(crate) struct TimelineQuery {
     before: Option<String>,
+    after: Option<u64>,
     limit: Option<usize>,
 }
 
@@ -75,6 +76,7 @@ pub(crate) async fn list_thread_timeline(
             .thread_timeline(
                 &thread_id,
                 query.before.as_deref(),
+                query.after,
                 query.limit.unwrap_or(40),
             )
             .await?,

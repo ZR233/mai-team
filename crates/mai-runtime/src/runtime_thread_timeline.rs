@@ -1,12 +1,16 @@
 //! 历史时间线读协调：固定持久切面，逆向扫描，正向交付。
 
 mod cursor;
+mod refresh;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 pub(crate) use wire::{Channel, Content, Gap, ToolStatus};
-pub use wire::{TimelineCoverage, TimelineDetail, TimelinePage, TimelineRow};
+pub use wire::{
+    TimelineConsistency, TimelineContinuation, TimelineCoverage, TimelineDetail, TimelinePage,
+    TimelineRow,
+};
 
 use cursor::{Anchor, Before};
 use mai_protocol::AgentId;
@@ -33,8 +37,15 @@ impl AgentRuntime {
         &self,
         thread_id: &str,
         before: Option<&str>,
+        after: Option<u64>,
         limit: usize,
     ) -> Result<TimelinePage> {
+        if before.is_some() && after.is_some() {
+            return Err(invalid("时间线 before 与 after 互斥"));
+        }
+        if after.is_some_and(|frontier| frontier > i64::MAX as u64) {
+            return Err(invalid("时间线 after 超出持久序号范围"));
+        }
         let id = parse_thread_agent_id(thread_id)?;
         let agent = self.agent(id).await?;
         ensure_readable_product_thread(&*agent.summary.read().await)?;
@@ -46,7 +57,7 @@ impl AgentRuntime {
         let window = reader
             .timeline_window(before.map_or(TimelineWindow::Latest, Before::window))
             .await?;
-        build_page(id, before, window, limit)
+        build_page(id, before, window, limit, after)
     }
 
     /// 只展开匹配该 Thread 的单条来源。详情分段不会借道全量 Turn history。
@@ -125,6 +136,7 @@ fn build_page(
     before: Option<Before>,
     window: TimelineEffects,
     limit: usize,
+    after: Option<u64>,
 ) -> Result<TimelinePage> {
     let cut = window.durable_through;
     if before.is_some_and(|before| before.cut != cut) {
@@ -132,7 +144,8 @@ fn build_page(
     }
     let mut page = TimelinePage {
         rows: Vec::new(),
-        next_before: None,
+        continuation: TimelineContinuation::End,
+        consistency: TimelineConsistency::Mergeable,
         durable_through: cut,
         coverage: TimelineCoverage {
             metadata_rows: window.metadata_rows,
@@ -142,6 +155,7 @@ fn build_page(
     };
     let mut anchor = before.map(|before| before.anchor);
     let mut wire_bytes = 0;
+    let mut context_changed = false;
     let mut validate_position = before.is_some_and(|before| before.anchor.position != 0);
     'effects: for entry in window.events {
         if page.rows.len() == limit {
@@ -175,12 +189,14 @@ fn build_page(
                     if page.rows.len() == limit || wire_bytes + size > ROW_BUDGET {
                         break 'effects;
                     }
-                    page.coverage.may_require_reload |= matches!(
-                        row.content,
-                        Content::Gap {
-                            reason: Gap::ContextChanged
-                        }
-                    );
+                    // 已观察窗口中的历史标记不阻塞后续增量。
+                    context_changed |= after.is_none_or(|frontier| sequence > frontier)
+                        && matches!(
+                            row.content,
+                            Content::Gap {
+                                reason: Gap::ContextChanged
+                            }
+                        );
                     page.rows.push(row);
                     page.coverage.scanned_through.get_or_insert(sequence);
                     page.coverage.scanned_from = Some(sequence);
@@ -214,9 +230,12 @@ fn build_page(
         return Err(invalid("时间线游标来源未找到"));
     }
     page.rows.reverse();
-    page.next_before = anchor
-        .filter(|anchor| anchor.sequence > 1 || anchor.position > 1)
-        .map(|anchor| Before { cut, anchor }.encode(id));
+    page.consistency = refresh::classify(after, cut, anchor, context_changed);
+    if let Some(anchor) = anchor.filter(|anchor| anchor.sequence > 1 || anchor.position > 1) {
+        page.continuation = TimelineContinuation::Earlier {
+            before: Before { cut, anchor }.encode(id),
+        };
+    }
     // response_bytes 本身是响应的一部分，需要计入其十进制位数。
     loop {
         let measured = json_len(&page)?;

@@ -25,7 +25,8 @@ export type TimelineRow = TimelineTextRow | TimelineToolRow | TimelineGapRow
 
 export interface TimelinePage {
   rows: TimelineRow[]
-  next_before: string | null
+  continuation: { kind: "earlier"; before: string } | { kind: "end" }
+  consistency: "mergeable" | "reload_required"
   durable_through: number
   coverage: {
     metadata_rows: number
@@ -33,7 +34,6 @@ export interface TimelinePage {
     response_bytes: number
     scanned_through: number | null
     scanned_from: number | null
-    may_require_reload: boolean
   }
 }
 
@@ -47,10 +47,24 @@ function timelinePath(threadId: string) {
   return `/threads/${encodeURIComponent(threadId)}/timeline`
 }
 
-export function getTimelinePage(threadId: string, signal: AbortSignal, before?: string) {
+type TimelineRead = { kind: "latest"; after?: number } | { kind: "earlier"; before: string }
+
+export async function getTimelinePage(threadId: string, signal: AbortSignal, read: TimelineRead) {
   const params = new URLSearchParams({ limit: "40" })
-  if (before !== undefined) params.set("before", before)
-  return api<TimelinePage>(`${timelinePath(threadId)}?${params}`, { signal })
+  if (read.kind === "earlier") params.set("before", read.before)
+  else if (read.after !== undefined) params.set("after", String(read.after))
+  const page = await api<TimelinePage>(`${timelinePath(threadId)}?${params}`, { signal })
+  if (!Number.isSafeInteger(page.durable_through) || page.durable_through < 0) {
+    throw new Error("Invalid timeline frontier")
+  }
+  if (page.continuation?.kind !== "end"
+    && !(page.continuation?.kind === "earlier" && typeof page.continuation.before === "string" && page.continuation.before.length > 0)) {
+    throw new Error("Invalid timeline continuation")
+  }
+  if (page.consistency !== "mergeable" && page.consistency !== "reload_required") {
+    throw new Error("Invalid timeline consistency")
+  }
+  return page
 }
 
 export function getTimelineDetails(threadId: string, path: string, offset: number | null, signal: AbortSignal) {

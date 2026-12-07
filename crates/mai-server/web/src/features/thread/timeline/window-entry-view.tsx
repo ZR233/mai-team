@@ -1,7 +1,10 @@
-import { Button } from "@/components/ui/button"
+import { Wrench } from "lucide-react"
 
-import { TimelineDisclosure } from "./disclosure"
-import { ArchivedTimelineMessage } from "./timeline-view"
+import { Tool, ToolContent, ToolHeader, ToolStatusBadge } from "@/components/ai-elements/tool"
+import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+
+import { TimelineMessage } from "./timeline-message"
 import { useTimelineRowState } from "./use-timeline-row-state"
 import { WindowDetails } from "./window-details"
 import { toolHasProblem, type WindowEntry } from "./window-entries"
@@ -17,12 +20,12 @@ export function WindowEntryView({ threadId, entry, activeTurnId }: { threadId: s
   return (
     <>
       {entry.kind === "text"
-        ? <ArchivedTimelineMessage channel={entry.row.channel} text={entry.row.text} />
+        ? <TimelineMessage channel={entry.row.channel} text={entry.row.text} archived />
         : <p className="border-s-2 border-border ps-3 text-sm text-muted-foreground">
-            {(entry.row.reason === "deferred_effect" ? "This part of the history was deferred." : "The conversation context changed here.")}
+            {entry.row.reason === "deferred_effect" ? "This part of the history was deferred." : "The conversation context changed here."}
           </p>}
       {(row.detail || (entry.kind === "text" && entry.row.truncated)) && (
-        <div className={entry.kind === "text" && entry.row.channel === "user" ? "self-end" : undefined}>
+        <div className={entry.kind === "text" && entry.row.channel === "user" ? "w-full min-w-0 self-end text-end" : undefined}>
           {entry.kind === "text" && entry.row.truncated && <p className="text-xs text-muted-foreground">Preview truncated</p>}
           {row.detail && <DetailToggle threadId={threadId} path={row.detail} rowKey={row.key} format={entry.kind === "text" ? "markdown" : "plain"} />}
         </div>
@@ -37,57 +40,70 @@ function WindowToolGroup({ threadId, entry, active }: { threadId: string; entry:
   const [visible = INITIAL_STEPS, setLimit] = useTimelineRowState<number>(`window-limit:${entry.key}`, INITIAL_STEPS)
   const tools = expanded ? (failuresOnly ? entry.tools.filter(toolHasProblem) : entry.tools) : []
   return (
-    <div data-timeline-group className="min-w-0">
-      <div className="flex min-w-0 flex-wrap items-center gap-1">
-        <TimelineDisclosure open={expanded} onToggle={() => setExpanded(!expanded)}>
-          <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{entry.name ?? "Work steps"}</span>
-          <span className="text-muted-foreground">{`${entry.count} steps`}</span>
-          {entry.running && <span className="text-muted-foreground">{(active ? "running" : "Last recorded as running")}</span>}
-          {entry.failed > 0 && <span className="font-medium text-destructive">{`${entry.failed} failed`}</span>}
-          {!entry.running && entry.failed === 0 && <span className="text-muted-foreground">completed</span>}
-        </TimelineDisclosure>
-        {expanded && entry.failed > 0 && <Button variant="ghost" size="sm" aria-pressed={failuresOnly} onClick={() => setFailuresOnly(!failuresOnly)}>
-          {failuresOnly ? "All steps" : "Failures only"}
-        </Button>}
-      </div>
-      {expanded && <div className="ms-3 border-s border-border ps-2">
-        {tools.length > visible && <Button variant="ghost" size="sm" onClick={() => setLimit(visible + MORE_STEPS)}>
-          {`Show earlier ${tools.length - visible} steps`}
-        </Button>}
-        {tools.slice(-visible).map((node) => <WindowTool key={node.key} threadId={threadId} node={node} />)}
-      </div>}
-    </div>
+    <Tool data-timeline-group open={expanded} onOpenChange={setExpanded}>
+      <ToolHeader icon={Wrench}>
+        <span className="font-medium">Execution activity</span>
+        <span className="text-muted-foreground">{entry.count} {entry.count === 1 ? "step" : "steps"}</span>
+        {entry.running && <ToolStatusBadge state="running">{active ? "Running" : "Last recorded as running"}</ToolStatusBadge>}
+        {entry.failed > 0 && <ToolStatusBadge state="failed">{`${entry.failed} failed`}</ToolStatusBadge>}
+        {!entry.running && entry.failed === 0 && <ToolStatusBadge state="completed">Completed</ToolStatusBadge>}
+      </ToolHeader>
+      <ToolContent className="ms-3 border-s ps-2">
+        {expanded && <>
+          {entry.failed > 0 && <Button variant="ghost" size="sm" aria-pressed={failuresOnly} onClick={() => setFailuresOnly(!failuresOnly)}>
+            {failuresOnly ? "All steps" : "Failures only"}
+          </Button>}
+          {tools.length > visible && <Button variant="ghost" size="sm" onClick={() => setLimit(visible + MORE_STEPS)}>
+            {`Show earlier ${tools.length - visible} steps`}
+          </Button>}
+          {tools.slice(-visible).map((node) => <WindowTool key={node.key} threadId={threadId} node={node} />)}
+        </>}
+      </ToolContent>
+    </Tool>
   )
 }
+
+const toolStatuses = {
+  running: ["running", "Running"],
+  succeeded: ["completed", "Succeeded"],
+  failed: ["failed", "Failed"],
+  cancelled: ["failed", "Cancelled"],
+  interrupted: ["failed", "Interrupted"],
+} as const
 
 function WindowTool({ threadId, node }: { threadId: string; node: ToolNode }) {
   const { row, children, key } = node
   const [expanded = false, setExpanded] = useTimelineRowState<boolean>(`window-tool:${key}`, false)
+  const [state, status] = toolStatuses[row.status]
   const label = <>
-    <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{row.name ?? row.call_id}</span>
-    <span className={toolHasProblem(node) ? "text-destructive" : "text-muted-foreground"}> {row.status}</span>
+    <span className="min-w-0 font-medium wrap-anywhere">{row.name ?? row.call_id}</span>
+    <ToolStatusBadge state={state}>{status}</ToolStatusBadge>
     {children.some(toolHasProblem) && <span className="text-destructive">Nested step failed</span>}
   </>
-  if (!children.length && !row.detail) return <p className="px-2 py-1 text-sm">{label}</p>
+  if (!children.length && !row.detail) return <div className="flex min-w-0 flex-wrap items-center gap-2 px-2 py-1 text-xs">{label}</div>
   return (
-    <div>
-      <TimelineDisclosure open={expanded} onToggle={() => setExpanded(!expanded)}>{label}</TimelineDisclosure>
-      {expanded && <div className="ms-3 space-y-1 border-s border-border ps-2">
-        {row.detail && <DetailToggle threadId={threadId} path={row.detail} rowKey={key} format="plain" />}
-        {children.map((child) => <WindowTool key={child.key} threadId={threadId} node={child} />)}
-      </div>}
-    </div>
+    <Tool open={expanded} onOpenChange={setExpanded}>
+      <ToolHeader>{label}</ToolHeader>
+      <ToolContent className="ms-3 space-y-1 border-s ps-2">
+        {expanded && <>
+          {row.detail && <DetailToggle threadId={threadId} path={row.detail} rowKey={key} format="plain" />}
+          {children.map((child) => <WindowTool key={child.key} threadId={threadId} node={child} />)}
+        </>}
+      </ToolContent>
+    </Tool>
   )
 }
 
 function DetailToggle({ threadId, path, rowKey, format }: { threadId: string; path: string; rowKey: string; format: "markdown" | "plain" }) {
   const [open = false, setOpen] = useTimelineRowState<boolean>(`window-detail:${rowKey}`, false)
   return (
-    <div className="min-w-0">
-      <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {(open ? "Hide detail" : "Load detail")}
-      </Button>
-      {open && <WindowDetails threadId={threadId} path={path} format={format} />}
-    </div>
+    <Collapsible open={open} onOpenChange={setOpen} className="min-w-0">
+      <CollapsibleTrigger asChild>
+        <Button variant="ghost" size="sm">{open ? "Hide detail" : "Load detail"}</Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="min-w-0 text-start">
+        {open && <WindowDetails threadId={threadId} path={path} format={format} />}
+      </CollapsibleContent>
+    </Collapsible>
   )
 }

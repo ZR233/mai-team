@@ -19,11 +19,11 @@ describe("已提交时间线片段合并", () => {
     const rows = mergeWindowRows([newer, otherTurn], [parent, older], "older")
     expect(rows).toEqual([parent, mergedChild, otherTurn])
     expect(buildWindowEntries(rows)).toEqual([
-      { kind: "tools", key: "40.1", count: 2, turnId: "turn-1", running: true, failed: 1, name: "run_code",
+      { kind: "tools", key: "40.1", count: 2, turnId: "turn-1", running: true, failed: 1,
         tools: [{ key: parent.key, row: parent, sourceKeys: [parent.key], children: [
           { key: mergedChild.key, row: mergedChild, sourceKeys: [mergedChild.key], children: [] },
         ] }] },
-      { kind: "tools", key: "42.1", count: 1, turnId: "turn-2", running: true, failed: 0, name: "read_file",
+      { kind: "tools", key: "42.1", count: 1, turnId: "turn-2", running: true, failed: 0,
         tools: [{ key: otherTurn.key, row: otherTurn, sourceKeys: [otherTurn.key], children: [] }] },
     ])
   })
@@ -33,10 +33,10 @@ describe("已提交时间线片段合并", () => {
     const delivery = tool(11, "child", { turn_id: null, status: "succeeded" })
     const other = tool(12, "child", { identity_scope: "scope-2", turn_id: null })
     expect(buildWindowEntries([call, delivery, other])).toEqual([
-      { kind: "tools", key: "10.1", count: 1, turnId: "turn-1", running: false, failed: 0, name: null,
+      { kind: "tools", key: "10.1", count: 1, turnId: "turn-1", running: false, failed: 0,
         tools: [{ key: call.key, row: { ...delivery, key: call.key, turn_id: "turn-1", parent_known: true, parent_call_id: "parent" },
           sourceKeys: [call.key, delivery.key], children: [] }] },
-      { kind: "tools", key: "12.1", count: 1, turnId: null, running: true, failed: 0, name: null,
+      { kind: "tools", key: "12.1", count: 1, turnId: null, running: true, failed: 0,
         tools: [{ key: other.key, row: other, sourceKeys: [other.key], children: [] }] },
     ])
   })

@@ -37,7 +37,7 @@ interface ToolNode { key: string; row: TimelineToolRow; sourceKeys: string[]; ch
 export type WindowEntry =
   | { kind: "text"; key: string; row: TimelineTextRow }
   | { kind: "gap"; key: string; row: TimelineGapRow }
-  | { kind: "tools"; key: string; tools: ToolNode[]; count: number; turnId: string | null; running: boolean; name: string | null; failed: number }
+  | { kind: "tools"; key: string; tools: ToolNode[]; count: number; turnId: string | null; running: boolean; failed: number }
 
 function scopedCall(row: TimelineToolRow) {
   return JSON.stringify([row.identity_scope ?? row.key, row.call_id])
@@ -76,7 +76,7 @@ export function buildWindowEntries(rows: readonly TimelineRow[]): WindowEntry[] 
   const flush = () => {
     if (!group.length) return
     entries.push({ kind: "tools", key: group[0].key, tools: nestTools(group, sourceKeys), count: group.length,
-      turnId: group[0].turn_id, name: [...group].reverse().find((row) => row.status === "running" && row.name)?.name ?? group[0].name, running: group.some((row) => row.status === "running"), failed: group.filter(isProblem).length })
+      turnId: group[0].turn_id, running: group.some((row) => row.status === "running"), failed: group.filter(isProblem).length })
     group = []
   }
   for (const row of rows) {

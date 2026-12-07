@@ -5,7 +5,7 @@ mod progress;
 use host::{Binding, Host, HostResources};
 
 use any_agent::{
-    binding::{BindingError, ToolCallPolicy, prepare_registration},
+    binding::{BindingError, ToolCallPolicy, prepare_registration, tool_input_text},
     context::{ContextContent, OpaquePayload, ResourceAccess},
     control::ProgramTiming,
     model::ToolPresentationContract,
@@ -118,15 +118,8 @@ fn selected_text(result: &pl_tool_lua::ExecOutput, task_id: &str) -> (String, bo
 }
 
 fn validated_input(input: &OpaquePayload) -> Result<ValidatedRunCodeInput, ToolError> {
-    if input.format() != "text/plain" || input.version() != 1 {
-        return Err(ToolError::new(
-            pl_agent_tool::typed::ArgumentError::UnsupportedPayload {
-                format: input.format().into(),
-                version: input.version(),
-            },
-        ));
-    }
-    ValidatedRunCodeInput::parse_source(input.content())
+    let source = tool_input_text(input, "text/plain").map_err(ToolError::new)?;
+    ValidatedRunCodeInput::parse_source(source)
         .map_err(|error| ToolError::new(<serde_json::Error as serde::de::Error>::custom(error)))
 }
 

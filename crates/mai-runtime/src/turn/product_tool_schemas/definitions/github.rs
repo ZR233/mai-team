@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "通过托管 gh sidecar 调用当前 Mai 项目的 GitHub REST API。\
-     可用于提交 PR Review、发送 Issue 评论、管理标签以及其他 GitHub 读写操作。\
+     可用于提交 PR Review、发送 Issue 评论、管理标签以及其他 GitHub 读写操作。\n\n\
      审查代理的请求面向项目基线仓库 `OWNER/REPO`。审查代理调用 GET `/search/issues`、`/search/code` 或 `/search/commits` 时，不要在 `q` 中写 `repo:`，工具会自动注入项目仓库（例如 `/search/issues?q=is%3Apr+is%3Aopen`）；词项之间使用 `+` 或 `%20` 分隔，不同检索方案请分多次请求。\
      读取 CI 注解请访问 `/repos/OWNER/REPO/check-runs/CHECK_RUN_ID/annotations`（check run ID 可从 `/repos/OWNER/REPO/commits/HEAD_SHA/check-runs` 获取）。\
      获取 CI 日志前，先从 workflow run 的任务列表或 `/repos/OWNER/REPO/actions/jobs/JOB_ID` 获取 job ID 与 `conclusion`；获取步骤日志前，从同一响应中确认步骤的 `number` 与 `steps[].conclusion`。成功的任务也可能包含被跳过的步骤，仅对实际运行过的任务和步骤请求日志。\

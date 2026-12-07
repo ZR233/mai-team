@@ -10,7 +10,7 @@ pub(crate) const SUBMIT_REVIEW_RESULT_DESCRIPTION: &str = "为任务工作流提
 pub(crate) const SAVE_ARTIFACT_DESCRIPTION: &str = "将文件注册为可供用户下载的交付物。\
      当你生成了报告、代码产物、导出数据或文档等可供用户在 Web 界面下载的交付文件时，请调用此工具。";
 
-pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "从已归档的输出附件中读取一段有界区间。\
+pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "从已归档的输出附件中读取一段有界区间。\n\n\
      `callId` 必须使用 `outputArtifacts` 回执中的 `call_id`，不要传 `outputFile`、PID、路径、tool item ID 或 provider call ID。\
      `artifactId` 使用回执中的 `id`（对 `exec` 为 `stdout` 或 `stderr`）；仅 `github_api_request` 可省略 `artifactId`。\
      托管进程仍在运行时，请用 `proc.read` 读取输出流。\

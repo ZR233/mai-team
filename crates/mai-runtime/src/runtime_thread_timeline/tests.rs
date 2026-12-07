@@ -100,9 +100,9 @@ fn timeline_rows_keep_call_identity_parent_and_status_across_unpaired_pages() {
                 ToolDelivery {
                     target: ToolDeliveryTarget::CallResult,
                     call_id: "report".into(),
-                    tool_id: any_agent::control::submit_report::TOOL_SUBMIT_REPORT.into(),
-                    output: any_agent::control::submit_report::report_output("done".into())
-                        .unwrap(),
+                    tool_id: crate::turn::tool_sets::TOOL_FINISH_TURN.into(),
+                    // 显式构造可信的 EndTurn 归档样例，不代表当前 FinishTurn::execute 的回执形状。
+                    output: any_agent::tool::ToolOutput::text("done".into()).ending_turn(),
                     delivered_context: Vec::new(),
                     outcome: ToolOutcome::Succeeded,
                     cancellation_cause: None,
@@ -121,6 +121,7 @@ fn timeline_rows_keep_call_identity_parent_and_status_across_unpaired_pages() {
             ..Default::default()
         },
         3,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -166,6 +167,7 @@ fn timeline_rows_keep_call_identity_parent_and_status_across_unpaired_pages() {
             ..Default::default()
         },
         5,
+        None,
     )
     .unwrap();
     let older = visible(&older);
@@ -221,9 +223,10 @@ fn timeline_wire_bound_resumes_intra_effect_after_escaping_and_flags_context_rep
             ..Default::default()
         },
         80,
+        None,
     )
     .unwrap();
-    assert!(first.coverage.may_require_reload);
+    assert_eq!(first.consistency, TimelineConsistency::ReloadRequired);
     assert_eq!(
         &visible(&first).last().unwrap()["reason"],
         &json!("deferred_effect")
@@ -237,9 +240,11 @@ fn timeline_wire_bound_resumes_intra_effect_after_escaping_and_flags_context_rep
         .filter(|row| row.source_sequence == 1)
         .map(|row| row.source_position)
         .collect::<Vec<_>>();
-    let mut next = first.next_before;
+    let mut next = first.continuation;
     for _ in 0..4 {
-        let Some(token) = next else { break };
+        let TimelineContinuation::Earlier { before: token } = next else {
+            break;
+        };
         let before = Before::parse(id, &token).unwrap();
         assert!(Before::parse(AgentId::new_v4(), &token).is_err());
         let older = build_page(
@@ -251,14 +256,21 @@ fn timeline_wire_bound_resumes_intra_effect_after_escaping_and_flags_context_rep
                 ..Default::default()
             },
             80,
+            None,
         )
         .unwrap();
         assert_eq!(json_len(&older).unwrap(), older.coverage.response_bytes);
         assert!(older.coverage.response_bytes <= MAX_WIRE_BYTES);
         seen.extend(older.rows.into_iter().rev().map(|row| row.source_position));
-        next = older.next_before;
+        next = older.continuation;
     }
-    assert_eq!((next, seen), (None, (1..=81).rev().collect::<Vec<_>>()));
+    assert_eq!(
+        (next, seen),
+        (
+            TimelineContinuation::End,
+            (1..=81).rev().collect::<Vec<_>>()
+        )
+    );
 }
 
 #[test]
@@ -277,9 +289,13 @@ fn timeline_empty_visible_window_still_advances() {
             ..Default::default()
         },
         40,
+        None,
     )
     .unwrap();
-    let before = Before::parse(id, page.next_before.as_deref().unwrap()).unwrap();
+    let TimelineContinuation::Earlier { before } = page.continuation else {
+        panic!("稀疏页必须能继续读取");
+    };
+    let before = Before::parse(id, &before).unwrap();
     assert_eq!(
         (
             page.rows.len(),
@@ -363,4 +379,74 @@ fn timeline_detail_recovers_only_safe_display_text_and_pages_full_utf8_tool_resu
         offset = next;
     }
     assert_eq!(result, text);
+}
+
+#[test]
+fn timeline_refresh_classifies_consumed_range_including_sparse_and_partial_effects() {
+    use TimelineConsistency::{Mergeable, ReloadRequired};
+
+    let id = AgentId::new_v4();
+    for (label, cut, after, expected) in [
+        ("empty", 0, 0, Mergeable),
+        ("unchanged", 5, 5, Mergeable),
+        ("regressed", 0, 1, ReloadRequired),
+        ("sparse adjacent", 5, 4, Mergeable),
+        ("sparse gap", 5, 3, ReloadRequired),
+    ] {
+        let events = (cut > 0)
+            .then(|| event(cut, Default::default()))
+            .into_iter()
+            .collect();
+        let page = build_page(
+            id,
+            None,
+            TimelineEffects {
+                durable_through: cut,
+                events,
+                ..Default::default()
+            },
+            1,
+            Some(after),
+        )
+        .unwrap();
+        let rows = visible(&page);
+        assert_eq!((page.consistency, rows), (expected, vec![]), "{label}");
+    }
+
+    for (after, limit, expected, first_position) in [
+        (4, 1, ReloadRequired, 2),
+        (5, 1, Mergeable, 2),
+        (4, 2, Mergeable, 1),
+    ] {
+        let latest = event(
+            5,
+            ThreadEffectBatch {
+                context: Some(ContextChange::Append {
+                    revision: 5,
+                    records: vec![
+                        record("first", "one", vec![]),
+                        record("second", "two", vec![]),
+                    ]
+                    .into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let page = build_page(
+            id,
+            None,
+            TimelineEffects {
+                durable_through: 5,
+                events: vec![latest],
+                ..Default::default()
+            },
+            limit,
+            Some(after),
+        )
+        .unwrap();
+        assert_eq!(
+            (page.consistency, page.rows[0].source_position),
+            (expected, first_position)
+        );
+    }
 }

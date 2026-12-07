@@ -1,7 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test"
 
 import type { ThreadItem } from "../src/events/thread-events.generated"
-import type { TimelineRow } from "../src/features/thread/timeline/window-api"
+import type { TimelinePage, TimelineRow } from "../src/features/thread/timeline/window-api"
 
 test.beforeEach(async ({ page }) => {
   const updates = { "thread-a": snapshotUpdate("thread-a"), "thread-b": snapshotUpdate("thread-b"), "thread-c": activeSnapshotUpdate("thread-c") }
@@ -70,6 +70,8 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   })
   await page.goto("/chat/env-a")
   await expect(page.getByText("Alpha message")).toBeVisible()
+  await page.locator("[data-virtuoso-scroller]").focus()
+  await page.keyboard.press("Home")
   const work = page.getByRole("button", { name: /steps/ }).first()
   await expect(work).toHaveAttribute("aria-expanded", "false")
   await work.click()
@@ -109,6 +111,62 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   await page.screenshot({ path: test.info().outputPath("thread-workbench.png") })
 })
 
+test("时间线展示可键盘展开，详情使用隔离的分页夹具", async ({ page }) => {
+  await page.goto("/chat/env-a")
+  const response = page.getByRole("article", { name: "Mai Team response" })
+  await expect(response.getByRole("table")).toBeVisible()
+  await expect(response.getByRole("link", { name: "Review artifact" })).toHaveAttribute("href", "/artifacts/fixture-review/download")
+  await response.getByRole("table").scrollIntoViewIfNeeded()
+  await page.getByText("fn verify", { exact: false }).first().scrollIntoViewIfNeeded()
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true)
+  await page.screenshot({ path: test.info().outputPath("timeline-reading.png") })
+
+  const work = page.getByRole("button", { name: /Execution activity/ })
+  const pane = page.locator("[data-virtuoso-scroller]")
+  await pane.focus()
+  await page.keyboard.press("Home")
+  await expect(work).toBeInViewport()
+  await work.focus()
+  await page.keyboard.press("Enter")
+  await expect(work).toHaveAttribute("aria-expanded", "true")
+  await page.getByRole("button", { name: /read_file Succeeded/ }).click()
+  await page.getByRole("button", { name: "Load detail" }).click()
+  await expect(page.getByText(/Read src\/runtime.rs/)).toBeVisible()
+  await page.getByRole("button", { name: "Load more detail" }).click()
+  await expect(page.getByText(/UTF-8: 完成/)).toBeVisible()
+  await page.getByRole("button", { name: "Hide detail" }).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: test.info().outputPath("timeline-expanded.png") })
+})
+
+test("尾页使用 after，并按服务端一致性结果保留或替换当前窗口", async ({ page }) => {
+  let reloading = false
+  await page.route("**/threads/thread-a/timeline?*", (route) => {
+    const params = new URL(route.request().url()).searchParams
+    if (params.has("before")) return route.fallback()
+    if (!reloading) return route.fallback()
+    const base = timelinePage("thread-a", null)
+    const rows = base.rows.map((row): TimelineRow => row.kind === "text" && row.channel === "final"
+      ? { ...row, text: "Recovered timeline" } : row)
+    return json(route, {
+      ...base, rows, durable_through: 21,
+      consistency: params.has("after") ? "reload_required" : "mergeable",
+    })
+  })
+  await page.goto("/chat/env-a")
+  await expect(page.getByText("Alpha message")).toBeVisible()
+  reloading = true
+  const incremental = page.waitForRequest((request) => new URL(request.url()).searchParams.get("after") === "20")
+  await page.getByRole("button", { name: "Refresh latest" }).click()
+  await incremental
+  const reload = page.getByRole("button", { name: /Reload latest/ })
+  await expect(reload).toBeVisible()
+  await expect(page.getByText("Alpha message")).toBeVisible()
+  await expect(page.getByText("Recovered timeline")).toHaveCount(0)
+  await reload.click()
+  await expect(page.getByText("Recovered timeline")).toBeVisible()
+  await expect(reload).toHaveCount(0)
+})
+
 test("运行中 Turn 显示已提交历史和活动状态", async ({ page }) => {
   await page.goto("/chat/env-c")
   await expect(page.getByRole("article", { name: "You message" })).toContainText("Review current pull request")
@@ -132,6 +190,14 @@ async function installApiFixture(page: Page) {
     })
     const timeline = path.match(/^\/threads\/([^/]+)\/timeline$/)
     if (timeline) return json(route, timelinePage(decodeURIComponent(timeline[1]), new URL(request.url()).searchParams.get("before")))
+    if (path === "/threads/thread-a/timeline/details/fixture.read") {
+      const offset = new URL(request.url()).searchParams.get("offset")
+      const first = "Read src/runtime.rs\n"
+      const nextOffset = Buffer.byteLength(first, "utf8")
+      if (offset === null) return json(route, { rows: [], result: first, next_offset: nextOffset })
+      if (offset === String(nextOffset)) return json(route, { rows: [], result: "UTF-8: 完成", next_offset: null })
+      return route.fulfill({ status: 400 })
+    }
     if (path.startsWith("/threads/") && path.endsWith("/messages") && request.method() === "POST") return json(route, { turn_id: "turn-next" })
     return route.continue()
   })
@@ -217,26 +283,33 @@ function activeTurnHistory() {
 const THREAD_TEXTS: Record<string, string> = { "thread-a": "Alpha message", "thread-b": "Beta message" }
 
 // 用既有产品条目生成有界归档响应，保持主线 fixture 的工具语义。
-function timelinePage(threadId: string, before: string | null) {
+function timelinePage(threadId: string, before: string | null): TimelinePage {
   const text = THREAD_TEXTS[threadId]
   const history = threadId === "thread-c" ? activeTurnHistory()
     : before ? olderTurnHistory(threadId) : text ? currentTurnHistory(threadId, text) : null
   const items = (history?.items ?? []) as unknown as ThreadItem[]
   const rows: TimelineRow[] = []
   for (const item of items) {
-    const source = { key: item.id, source_sequence: item.ordinal, source_position: 1,
+    const source = { key: item.id, source_sequence: item.ordinal + (before ? 0 : 10), source_position: 1,
       item_id: item.id, identity_scope: "fixture", turn_id: item.turnId, committed_at: item.createdAt, detail: null }
     if (item.state.kind === "text") rows.push({ ...source, kind: "text",
       channel: item.state.data.channel === "user" ? "user" : item.state.data.channel === "final" ? "final" : "commentary",
       text: item.state.data.text, truncated: false })
     if (item.state.kind === "tool") rows.push({ ...source, kind: "tool",
+      detail: threadId === "thread-a" && item.state.data.invocation.name === "read_file" ? "/threads/thread-a/timeline/details/fixture.read" : null,
       call_id: item.state.data.invocation.callId, name: item.state.data.invocation.name,
       parent_call_id: null, parent_known: true,
       status: item.state.data.state.kind === "failed" ? "failed" : "succeeded" })
   }
-  return { rows, next_before: !before && threadId === "thread-a" ? "older-thread-a" : null,
+  if (!before && threadId === "thread-a") {
+    const tool = rows.find((row) => row.kind === "tool")
+    if (tool) rows.splice(rows.indexOf(tool) + 1, 0, { ...tool, source_position: 2, key: "fixture-failed",
+      call_id: "fixture-test", name: "run_tests", detail: null, status: "failed" })
+  }
+  return { rows, continuation: !before && threadId === "thread-a" ? { kind: "earlier", before: "older-thread-a" } : { kind: "end" },
+    consistency: "mergeable",
     durable_through: 20, coverage: { metadata_rows: items.length, selected_bytes: 1024, response_bytes: 2048,
-      scanned_from: 1, scanned_through: 20, may_require_reload: false } }
+      scanned_from: 1, scanned_through: 20 } }
 }
 
 function currentTurnHistory(threadId: string, text: string) {
@@ -247,7 +320,7 @@ function currentTurnHistory(threadId: string, text: string) {
     { id: `${threadId}:tool`, threadId, turnId, ordinal: 3, revision: 0, createdAt: 9, updatedAt: 12, state: { kind: "tool", data: { invocation: { toolCallId: `${threadId}:read`, name: "read_file", arguments: JSON.stringify({ path: "src/runtime.rs" }) }, state: { kind: "succeeded", data: { completedAt: 12, output: { result: "runtime source", exitCode: 0 } } } } } },
     { id: `${threadId}:skill`, threadId, turnId, ordinal: 4, revision: 0, createdAt: 13, updatedAt: 13, state: { kind: "skill", data: { activation: { name: "project-review", source: "project", providerId: "fixture", resourceBase: { kind: "directory", path: "/skills/project-review" }, turnId, cause: { kind: "tool", toolCallId: `${threadId}:skill-view` }, activatedAt: 13 } } } },
     { id: `${threadId}:commentary`, threadId, turnId, ordinal: 5, revision: 0, createdAt: 14, updatedAt: 14, state: { kind: "text", data: { channel: "commentary", text: "Checked the runtime boundary and focused the review on actionable findings.", lifecycle: { kind: "completed", data: { completedAt: 14 } } } } },
-    { id: `${threadId}:item`, threadId, turnId, ordinal: 6, revision: 0, createdAt: 15, updatedAt: 15, state: { kind: "text", data: { channel: "final", text: `## Rust service review\n\n${text}\n\nThe implementation is sound overall.\n\n- **Correctness:** ownership is explicit.\n- **Testing:** add a regression for the failure path.`, lifecycle: { kind: "completed", data: { completedAt: 15 } } } } },
+    { id: `${threadId}:item`, threadId, turnId, ordinal: 6, revision: 0, createdAt: 15, updatedAt: 15, state: { kind: "text", data: { channel: "final", text: `## Rust service review\n\n${text}\n\nThe implementation is sound overall.\n\n- **Correctness:** ownership is explicit.\n- **Testing:** add a regression for the failure path.\n\n| Check | Result |\n| --- | --- |\n| Ownership | Explicit |\n| Error paths | Needs coverage |\n\n\`\`\`rust\nfn verify(source: &str) -> bool {\n    !source.is_empty()\n}\n\`\`\`\n\n[Review artifact](/artifacts/fixture-review/download)`, lifecycle: { kind: "completed", data: { completedAt: 15 } } } } },
   ] }
 }
 

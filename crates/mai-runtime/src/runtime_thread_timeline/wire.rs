@@ -5,9 +5,26 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct TimelinePage {
     pub rows: Vec<TimelineRow>,
-    pub next_before: Option<String>,
+    pub continuation: TimelineContinuation,
+    pub consistency: TimelineConsistency,
     pub durable_through: u64,
     pub coverage: TimelineCoverage,
+}
+
+/// 继续沿本页冻结切面向前读，或已到达归档起点。
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimelineContinuation {
+    Earlier { before: String },
+    End,
+}
+
+/// 最新页能否与请求方已观察的持久窗口合并。
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineConsistency {
+    Mergeable,
+    ReloadRequired,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -17,7 +34,6 @@ pub struct TimelineCoverage {
     pub response_bytes: usize,
     pub scanned_through: Option<u64>,
     pub scanned_from: Option<u64>,
-    pub may_require_reload: bool,
 }
 
 #[derive(Debug, Serialize)]
