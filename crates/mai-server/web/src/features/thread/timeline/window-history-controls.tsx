@@ -33,6 +33,11 @@ export function WindowHistoryControls({ window, unavailable, autoLimited }: {
           <RefreshCw aria-hidden="true" />
         </Button>}
         {window.loadingOlder && <span className="sr-only" role="status">Loading earlier history…</span>}
+        {window.olderResult && !window.olderError && <p role="status" aria-live="polite" className="w-full py-1 text-sm text-muted-foreground">
+          {window.olderResult === "loaded"
+            ? "Earlier history loaded."
+            : "No displayable entries in this section. Continue scrolling up for earlier history."}
+        </p>}
         {window.olderError && !unavailable && <p role="alert" className="w-full py-1 text-sm text-destructive [overflow-wrap:anywhere]">
           {window.olderError instanceof EarlierCursorError
             ? "Earlier history did not advance. Try again."

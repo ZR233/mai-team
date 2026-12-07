@@ -17,6 +17,7 @@ interface WindowState {
   durableThrough: number | null
   pending: boolean
   loadingOlder: boolean
+  olderResult?: "loaded" | "empty"
   tailError?: Error
   olderError?: Error
   reloadSuggested: boolean
@@ -42,6 +43,7 @@ function applyTail(current: WindowState, page: TimelinePage, reset: boolean): Wi
     tailError: undefined,
     viewKey: reset ? current.viewKey + 1 : current.viewKey,
     olderError: reset ? undefined : current.olderError,
+    olderResult: reset ? undefined : current.olderResult,
     rows: mergeWindowRows(reset ? [] : current.rows, page.rows, "tail"),
     nextBefore: reset || previousCut === null ? page.next_before : current.nextBefore,
     durableThrough: page.durable_through,
@@ -148,10 +150,11 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
           rows: mergeWindowRows(current.rows, page.rows, "older"),
           nextBefore: page.next_before,
           loadingOlder: false,
+          olderResult: page.rows.some((row) => !current.rows.some((existing) => existing.source_sequence === row.source_sequence && existing.source_position === row.source_position)) ? "loaded" : "empty",
           reloadSuggested: current.reloadSuggested || page.coverage.may_require_reload,
         }))
       } catch (error) {
-        if (!request.signal.aborted) setView((current) => ({ ...current, loadingOlder: false, olderError: asError(error) }))
+        if (!request.signal.aborted) setView((current) => ({ ...current, loadingOlder: false, olderResult: undefined, olderError: asError(error) }))
       } finally {
         if (olderRequest === request) olderRequest = undefined
       }
