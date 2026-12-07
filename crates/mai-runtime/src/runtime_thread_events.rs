@@ -12,6 +12,7 @@ use mai_protocol::{
     ThreadTurnPage, Turn,
 };
 use mai_sessions::{HistoryEffect, HistoryEvent, HistoryQuery, SessionLease};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime_agent_api::project_thread_snapshot;
@@ -42,6 +43,7 @@ pub struct MaiThreadEventSubscription {
     host: any_agent::AgentHost,
     storage: Option<Arc<SessionLease>>,
     history_cursor: u64,
+    archive: ArchiveProgress,
     initial: Option<ThreadSnapshot>,
     target: Option<CoreThreadSnapshot>,
     thread_id: String,
@@ -72,6 +74,37 @@ struct SubscriptionState {
     epoch: u64,
 }
 
+/// 当前读连接最后宣布的归档水位。归档发布进度与通知投递进度各自推进。
+#[derive(Default)]
+struct ArchiveProgress {
+    published: Option<watch::Receiver<u64>>,
+    announced: u64,
+}
+
+impl ArchiveProgress {
+    fn published(&self) -> Option<u64> {
+        self.published.as_ref().map(|published| *published.borrow())
+    }
+
+    fn take_advance(&mut self) -> Option<u64> {
+        let published = self.published()?;
+        (published > self.announced).then(|| {
+            self.announced = published;
+            published
+        })
+    }
+
+    async fn wait(&mut self) {
+        if let Some(published) = &mut self.published
+            && published.changed().await.is_ok()
+        {
+            return;
+        }
+        // 无存储或写端已关闭：保留最后真实水位，但不再唤醒。
+        std::future::pending::<()>().await;
+    }
+}
+
 impl MaiThreadEventSubscription {
     /// 接收同一 Thread 的 authoritative snapshot 或 typed notification。
     pub async fn recv(&mut self) -> Option<ThreadSubscriptionUpdate> {
@@ -93,11 +126,20 @@ impl MaiThreadEventSubscription {
             if let Some(snapshot) = self.initial.take() {
                 return self.first_frame(snapshot);
             }
+            if self.state.previous.is_some()
+                && let Some(durable_through) = self.archive.take_advance()
+            {
+                return Some(ThreadSubscriptionUpdate::HistoryAdvanced {
+                    thread_id: self.thread_id.clone(),
+                    durable_through,
+                });
+            }
             let state = match self.target.take() {
                 Some(state) => state,
                 None => tokio::select! {
                     _ = self.lifecycle.cancelled() => return None,
                     state = self.inner.next() => state?,
+                    () = self.archive.wait(), if self.state.previous.is_some() => continue,
                 },
             };
             if self.state.previous.is_none() {
@@ -128,9 +170,7 @@ impl MaiThreadEventSubscription {
 
     /// 同时已交付客户端和已写进历史存储的水位，可用于断线重连。
     pub fn delivered_durable_cursor(&self) -> Option<u64> {
-        let storage = self.storage.as_ref()?;
-        let local = self.host.snapshot().persistence.durable_sequence;
-        let committed = storage.history_base().checked_add(local)?;
+        let committed = self.archive.published()?;
         let delivered = self.state.delivered.min(committed);
         (delivered > 0).then_some(delivered)
     }
@@ -353,6 +393,10 @@ impl AgentRuntime {
         ensure_live_canonical_thread(&thread_id, &resident.handle.snapshot())?;
         let inner = resident.handle.subscribe();
         let epoch = connection_epoch(resident.handle.runtime_epoch());
+        let published = match &resident.storage {
+            Some(lease) => Some(lease.subscribe_history_published().await?),
+            None => None,
+        };
         let mut subscription = MaiThreadEventSubscription {
             inner,
             runtime: Arc::clone(self),
@@ -361,6 +405,10 @@ impl AgentRuntime {
             host: resident.handle,
             storage: resident.storage,
             history_cursor: 0,
+            archive: ArchiveProgress {
+                published,
+                ..Default::default()
+            },
             initial: None,
             target: None,
             thread_id,
@@ -705,6 +753,9 @@ pub(crate) fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
 }
 
 #[cfg(test)]
+mod late_archive_tests;
+
+#[cfg(test)]
 mod tests {
     use any_agent::thread::ThreadSnapshot as CoreThreadSnapshot;
     use chrono::Utc;
@@ -887,7 +938,7 @@ mod tests {
         Turn::queued("turn-a", thread_id, 0)
     }
 
-    fn summary(id: AgentId) -> AgentSummary {
+    pub(super) fn summary(id: AgentId) -> AgentSummary {
         let now = Utc::now();
         AgentSummary {
             id,

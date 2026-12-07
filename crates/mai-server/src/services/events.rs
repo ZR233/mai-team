@@ -59,9 +59,11 @@ fn thread_sse_update(update: ThreadSubscriptionUpdate, durable_cursor: Option<u6
     let event_name = match &update {
         ThreadSubscriptionUpdate::Snapshot { .. } => "snapshot",
         ThreadSubscriptionUpdate::Notification { .. } => "notification",
+        ThreadSubscriptionUpdate::HistoryAdvanced { .. } => "historyAdvanced",
     };
     let revision = match &update {
-        ThreadSubscriptionUpdate::Snapshot { .. } => None,
+        ThreadSubscriptionUpdate::Snapshot { .. }
+        | ThreadSubscriptionUpdate::HistoryAdvanced { .. } => None,
         ThreadSubscriptionUpdate::Notification { notification } => Some(notification.revision),
     };
     let event = Event::default().event(event_name);

@@ -270,6 +270,7 @@ impl Fragment<'_> {
             source_sequence: sequence,
             source_position: position,
             item_id,
+            identity_scope: Some(event.runtime_epoch.to_string()),
             turn_id: turn_id.map(str::to_owned),
             committed_at: Some(event.effect.committed_at),
             detail,

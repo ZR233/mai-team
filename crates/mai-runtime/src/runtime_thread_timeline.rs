@@ -151,8 +151,6 @@ fn build_page(
             TimelineEffect::Selected(event) => event.cursor,
             TimelineEffect::Deferred { cursor } => *cursor,
         };
-        page.coverage.scanned_through.get_or_insert(sequence);
-        page.coverage.scanned_from = Some(sequence);
         let upper_position = if validate_position {
             let edge = anchor.expect("同 effect 游标");
             if sequence != edge.sequence {
@@ -184,6 +182,8 @@ fn build_page(
                         }
                     );
                     page.rows.push(row);
+                    page.coverage.scanned_through.get_or_insert(sequence);
+                    page.coverage.scanned_from = Some(sequence);
                     wire_bytes += size;
                     anchor = Some(Anchor { sequence, position });
                 }
@@ -201,6 +201,9 @@ fn build_page(
                 wire_bytes += size;
             }
         }
+        // 记录实际交付或消费的范围，而不是碰到预算而留到下一页的 effect。
+        page.coverage.scanned_through.get_or_insert(sequence);
+        page.coverage.scanned_from = Some(sequence);
         // 记录最后已消费 effect，即使没有可见行也推进。
         anchor = Some(Anchor {
             sequence,
@@ -242,6 +245,7 @@ fn deferred(id: AgentId, sequence: u64, position: usize) -> TimelineRow {
         source_sequence: sequence,
         source_position: position,
         item_id: None,
+        identity_scope: None,
         turn_id: None,
         committed_at: None,
         detail: Some(detail_path(id, sequence, position)),

@@ -71,6 +71,7 @@ pub(super) struct HistoryWriter {
     progress: Mutex<Progress>,
     serial: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
+    published: watch::Sender<u64>,
     pub reads: Arc<RwLock<()>>,
     pub stopped: CancellationToken,
 }
@@ -85,6 +86,7 @@ impl HistoryWriter {
             progress: Mutex::default(),
             serial: tokio::sync::Mutex::default(),
             changed: Arc::new(Notify::new()),
+            published: watch::channel(base).0,
             reads: Arc::default(),
             stopped: CancellationToken::new(),
         })
@@ -96,6 +98,10 @@ impl HistoryWriter {
 
     pub fn durable_sequence(&self) -> u64 {
         self.progress().durable
+    }
+
+    pub fn subscribe_published(&self) -> watch::Receiver<u64> {
+        self.published.subscribe()
     }
 
     pub fn follow(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -149,6 +155,8 @@ impl HistoryWriter {
                     progress.bytes -= entry.bytes;
                     *self.budget.bytes.lock().expect("共享输出额度") -= entry.bytes;
                     progress.durable = sequence;
+                    // archive::append 已校验加法并提交 SQLite；不依赖 SDK 是否再发布快照。
+                    self.published.send_replace(base + sequence);
                     if progress.fault.is_some() && progress.queue.is_empty() {
                         progress.fault = None;
                         progress.recovered = Some(progress.generation);

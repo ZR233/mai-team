@@ -33,6 +33,8 @@ pub struct TimelineRow {
     pub source_sequence: u64,
     pub source_position: usize,
     pub item_id: Option<String>,
+    /// 仅用于显示 identity 消歧，不是持久游标。
+    pub identity_scope: Option<String>,
     pub turn_id: Option<String>,
     pub committed_at: Option<i64>,
     pub detail: Option<String>,
