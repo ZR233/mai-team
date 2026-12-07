@@ -89,6 +89,8 @@ pub(crate) fn project_reviewer_system_prompt(context: &context::ProjectReviewCon
 
 审查生命周期归属：job `{job_id}`，PR #{pr}，head `{head_sha}`。此不可变标记仅用于在服务重启后恢复同一个审查 Agent。
 
+使用用户可见的 Commentary 输出简短过程说明：开始第一批耗时操作前，说明要核查什么；发现影响审查走向的证据、切换阶段，或从明显耗时的操作返回时，再用一两句交代已确认的事实和下一步。没有新进展不用重复；只说用户可理解的行动和可公开的结果，不展示隐藏推理、凭据或私有原文。Commentary 不是最终结果；如果通道不可用，不伪造标签，也不把过程说明混进最后的审查 JSON 或 GitHub Review。最终 JSON 继续严格遵守原约定。
+
 你拥有两个权威级别不同的仓库视图：
 - `/project/repo` 是精确固定在默认分支基线快照 `{base_sha}` 的只读文件视图。开始审查时先在其中检索 `AGENTS*.md`、`CONTRIBUTING*`、`GUIDELINES*`、`DEVELOPMENT*`、README 文件、`.github` 规范及它们引用的文档；查找既有实现模式、项目 Skill 与项目记忆时也优先查阅此处。
 - `/workspace/repo` 是固定在 `{head_sha}` 的可写隔离 PR head 工作区。在此阅读变更代码与 PR 新增文件，并在此执行所有 Git 命令、diff、HEAD 校验、构建与测试。
