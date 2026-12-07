@@ -1,5 +1,8 @@
 import { expect, test, type Page, type Route } from "@playwright/test"
 
+import type { ThreadItem } from "../src/events/thread-events.generated"
+import type { TimelineRow } from "../src/features/thread/timeline/window-api"
+
 test.beforeEach(async ({ page }) => {
   const updates = { "thread-a": snapshotUpdate("thread-a"), "thread-b": snapshotUpdate("thread-b"), "thread-c": activeSnapshotUpdate("thread-c") }
   await installThreadStreamFixture(page, updates)
@@ -54,7 +57,7 @@ test("Thread 切换使用隔离 store，消息发送到目标 Thread", async ({ 
   await page.getByRole("button", { name: "Select skills" }).click()
   await page.getByRole("menuitemcheckbox", { name: /project-review/ }).click()
   await page.keyboard.press("Escape")
-  await page.getByPlaceholder(/Send a command/).fill("Continue B")
+  await page.getByPlaceholder("Write a message…").fill("Continue B")
   const request = page.waitForRequest((candidate) => candidate.url().endsWith("/threads/thread-b/messages") && candidate.method() === "POST")
   await page.getByRole("button", { name: /Send/ }).click()
   expect((await request).postDataJSON()).toMatchObject({ message: "Continue B", skill_mentions: ["project-review"] })
@@ -67,16 +70,21 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   })
   await page.goto("/chat/env-a")
   await expect(page.getByText("Alpha message")).toBeVisible()
-  await page.getByRole("button", { name: /3 work items/ }).click()
-  await expect(page.getByRole("button", { name: "Skill loaded project-review" })).toBeVisible()
+  const work = page.getByRole("button", { name: /steps/ }).first()
+  await expect(work).toHaveAttribute("aria-expanded", "false")
+  await work.click()
   await expect(page.getByRole("feed", { name: "Conversation timeline" })).toBeVisible()
   await expect(page.getByRole("article", { name: "Mai Team response" })).toContainText("Alpha message")
+  await page.getByText("Session details", { exact: true }).click()
   await expect(page.locator("strong").filter({ hasText: "future-model" })).toBeVisible()
   await expect(page.getByText("Tokens 1,380")).toBeVisible()
   await expect(page.getByText("Context 1.2K / 128.0K")).toBeVisible()
 
-  // 历史来自 `/threads/{id}/turns`：首帧不含 items，更早的 Turn 通过 cursor 分页加载。
-  await page.getByRole("button", { name: "Load earlier history" }).click()
+  // 历史来自有界 timeline；短列表可能已经自动向前加载。
+  const earlier = page.getByRole("button", { name: "Load earlier history", exact: true })
+  if (await earlier.count()) await earlier.click()
+  await page.locator("[data-virtuoso-scroller]").focus()
+  await page.keyboard.press("Home")
   await expect(page.getByText("Earlier thread-a context")).toBeVisible()
   await expect(page.getByRole("button", { name: "Load earlier history" })).toHaveCount(0)
 
@@ -92,6 +100,8 @@ test("Thread timeline 在全部视口可用", async ({ page }) => {
   await expect(page.getByRole("tooltip")).toHaveCount(0)
   await page.keyboard.press("Escape")
   await expect(page.getByRole("menuitemcheckbox", { name: "project-review" })).toHaveCount(0)
+  const latest = page.getByRole("button", { name: "Jump to latest" })
+  if (await latest.count()) await latest.click()
   await page.getByRole("article", { name: "Mai Team response" }).click()
   await expect(page.getByRole("tooltip")).toHaveCount(0)
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true)
@@ -120,9 +130,8 @@ async function installApiFixture(page: Page) {
       roots: ["/skills"],
       errors: [],
     })
-    const turns = path.match(/^\/threads\/([^/]+)\/turns$/)
-    if (turns) return json(route, threadTurnPage(decodeURIComponent(turns[1]), new URL(request.url()).searchParams.get("cursor")))
-    if (path === "/threads/thread-c/active-turn") return json(route, activeTurnHistory())
+    const timeline = path.match(/^\/threads\/([^/]+)\/timeline$/)
+    if (timeline) return json(route, timelinePage(decodeURIComponent(timeline[1]), new URL(request.url()).searchParams.get("before")))
     if (path.startsWith("/threads/") && path.endsWith("/messages") && request.method() === "POST") return json(route, { turn_id: "turn-next" })
     return route.continue()
   })
@@ -177,7 +186,7 @@ function environment(id: string, name: string, threadId: string) {
   return { id, name, status: "executing", root_agent_id: agent.id, thread_count: 1, docker_image: "ubuntu:24.04", created_at: agent.created_at, updated_at: agent.updated_at, root_agent: agent }
 }
 
-// Thread 首帧只携带 Thread 级状态；历史 Turn/items 由 `/threads/{id}/turns` 提供。
+// Thread 首帧只携带 Thread 级状态；历史由有界 `/threads/{id}/timeline` 提供。
 function snapshotUpdate(threadId: string) {
   return {
     type: "snapshot",
@@ -207,15 +216,27 @@ function activeTurnHistory() {
 
 const THREAD_TEXTS: Record<string, string> = { "thread-a": "Alpha message", "thread-b": "Beta message" }
 
-// `/threads/{id}/turns` 的一页：Turn 终态从新到旧返回，`nextCursor` 指向更早的一页。
-function threadTurnPage(threadId: string, cursor: string | null) {
+// 用既有产品条目生成有界归档响应，保持主线 fixture 的工具语义。
+function timelinePage(threadId: string, before: string | null) {
   const text = THREAD_TEXTS[threadId]
-  if (!text) return { turns: [] }
-  if (cursor) return { turns: [olderTurnHistory(threadId)] }
-  return {
-    turns: [currentTurnHistory(threadId, text)],
-    nextCursor: threadId === "thread-a" ? "older:thread-a" : undefined,
+  const history = threadId === "thread-c" ? activeTurnHistory()
+    : before ? olderTurnHistory(threadId) : text ? currentTurnHistory(threadId, text) : null
+  const items = (history?.items ?? []) as unknown as ThreadItem[]
+  const rows: TimelineRow[] = []
+  for (const item of items) {
+    const source = { key: item.id, source_sequence: item.ordinal, source_position: 1,
+      item_id: item.id, identity_scope: "fixture", turn_id: item.turnId, committed_at: item.createdAt, detail: null }
+    if (item.state.kind === "text") rows.push({ ...source, kind: "text",
+      channel: item.state.data.channel === "user" ? "user" : item.state.data.channel === "final" ? "final" : "commentary",
+      text: item.state.data.text, truncated: false })
+    if (item.state.kind === "tool") rows.push({ ...source, kind: "tool",
+      call_id: item.state.data.invocation.callId, name: item.state.data.invocation.name,
+      parent_call_id: null, parent_known: true,
+      status: item.state.data.state.kind === "failed" ? "failed" : "succeeded" })
   }
+  return { rows, next_before: !before && threadId === "thread-a" ? "older-thread-a" : null,
+    durable_through: 20, coverage: { metadata_rows: items.length, selected_bytes: 1024, response_bytes: 2048,
+      scanned_from: 1, scanned_through: 20, may_require_reload: false } }
 }
 
 function currentTurnHistory(threadId: string, text: string) {
