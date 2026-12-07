@@ -50,7 +50,7 @@ function ThreadWorkspaceSession({ agent, onSend, onStop, onAgentUpdated, headerA
   return <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background">
     {workspaceCrumbs ? <WorkspaceHeader crumbs={workspaceCrumbs} actions={<><StatusBadge status={presentationStatus} />{onAgentUpdated && <AgentModelDialog agent={agent} onSaved={onAgentUpdated} />}{headerActions}</>} /> : <header className="flex min-h-14 shrink-0 items-center gap-3 border-b px-4 md:px-6"><div className="flex size-8 items-center justify-center rounded-lg bg-primary font-semibold text-primary-foreground">{agent.name.slice(0, 1).toUpperCase()}</div><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><h2 className="truncate text-sm font-semibold">{agent.name}</h2><StatusBadge status={presentationStatus} /></div><p className="truncate text-xs text-muted-foreground">{agent.role || "agent"} · {agent.provider_name} / {agent.model}</p></div>{onAgentUpdated && <AgentModelDialog agent={agent} onSaved={onAgentUpdated} />}{headerActions}</header>}
     <WorkspaceTimeline threadId={threadId} store={store} />
-    <ThreadComposer skillsEndpoint={skillsEndpoint} canSend={canRun} onSend={onSend}
+    <ThreadComposer threadId={threadId} skillsEndpoint={skillsEndpoint} canSend={canRun} onSend={onSend}
       stop={activeTurnId && onStop ? () => onStop(activeTurnId) : undefined}
       diagnostics={<div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 pt-2 text-xs text-muted-foreground">
         {live.connection !== "live" && <ConnectionStatus status={live.connection} message={live.connectionMessage} />}

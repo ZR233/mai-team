@@ -1,5 +1,5 @@
 import { CircleStop, Send, Sparkles } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { InputGroup, InputGroupAddon, InputGroupTextarea } from "@/components/ui/input-group"
@@ -8,6 +8,7 @@ import { SkillMentionPicker } from "./skill-mention-picker"
 import { THREAD_READING_AXIS } from "./thread-reading-axis"
 
 interface ThreadComposerProps {
+  threadId: string
   skillsEndpoint: string
   canSend: boolean
   onSend(message: string, skillMentions: string[]): Promise<unknown>
@@ -15,33 +16,47 @@ interface ThreadComposerProps {
   diagnostics: ReactNode
 }
 
+interface ComposerDraft {
+  draft: string
+  selectedSkills: string[]
+}
+
+const draftsByThread = new Map<string, ComposerDraft>()
+
 /** 输入状态归属于当前 Thread；失败原地恢复草稿，不覆盖用户在请求期间的新输入。 */
-export function ThreadComposer({ skillsEndpoint, canSend, onSend, stop, diagnostics }: ThreadComposerProps) {
-  const [draft, setDraft] = useState("")
-  const [selectedSkills, setSelectedSkills] = useState<string[]>([])
+export function ThreadComposer({ threadId, skillsEndpoint, canSend, onSend, stop, diagnostics }: ThreadComposerProps) {
+  const [draft, setDraft] = useState(() => draftsByThread.get(threadId)?.draft ?? "")
+  const [selectedSkills, setSelectedSkills] = useState(() => draftsByThread.get(threadId)?.selectedSkills ?? [])
   const [sending, setSending] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const operation = useRef<"send" | "stop" | null>(null)
+  useEffect(() => {
+    draftsByThread.set(threadId, { draft, selectedSkills })
+  }, [threadId, draft, selectedSkills])
 
   const submit = async () => {
-    const message = draft.trim()
-    if (!canSend || !message || sending) return
+    const originalDraft = draft
+    const message = originalDraft.trim()
+    const submittedSkills = selectedSkills
+    if (!canSend || !message || operation.current) return
+    operation.current = "send"
     setSending(true)
     setError(null)
-    setDraft("")
-    setSelectedSkills([])
     try {
-      await onSend(message, selectedSkills)
+      await onSend(message, submittedSkills)
+      setDraft((current) => current === originalDraft ? "" : current)
+      setSelectedSkills((current) => current === submittedSkills ? [] : current)
     } catch (cause) {
-      setDraft((current) => current || message)
-      setSelectedSkills((current) => current.length ? current : selectedSkills)
       setError(cause instanceof Error ? cause.message : "Message not sent. Your draft is still here.")
     } finally {
+      operation.current = null
       setSending(false)
     }
   }
   const stopTurn = async () => {
-    if (!stop || stopping) return
+    if (!stop || operation.current) return
+    operation.current = "stop"
     setStopping(true)
     setError(null)
     try {
@@ -49,6 +64,7 @@ export function ThreadComposer({ skillsEndpoint, canSend, onSend, stop, diagnost
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not stop the current turn.")
     } finally {
+      operation.current = null
       setStopping(false)
     }
   }
@@ -60,7 +76,7 @@ export function ThreadComposer({ skillsEndpoint, canSend, onSend, stop, diagnost
         <InputGroupTextarea aria-label="Message" aria-keyshortcuts="Enter Shift+Enter" value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.preventDefault()
               void submit()
             }

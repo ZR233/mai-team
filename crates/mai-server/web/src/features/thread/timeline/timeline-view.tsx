@@ -67,7 +67,7 @@ function ThreadItemCard({ item }: { item: ThreadItem }) {
   if (state?.kind === "text" && typeof state.data?.text === "string") {
     const user = state.data.channel === "user"
     const final = state.data.channel === "final"
-    return <TimelineMessage icon={user ? User : Bot} label={user ? "You" : "Mai Team"}
+    return <TimelineMessage icon={user ? User : Bot} label={user ? "You" : final ? "Mai Team · Final" : "Mai Team · Commentary"}
       ariaLabel={user ? "You message" : final ? "Mai Team response" : "Mai Team update"}
       status={state.data.lifecycle?.kind ?? "completed"} variant={user ? "user" : "response"}>
       <Markdown variant={user ? undefined : "response"}>{state.data.text}</Markdown>
