@@ -52,6 +52,24 @@ impl MaiResourceStore {
         }
     }
 
+    /// 在新 SDK 公共引用边界验证 MAI 身份、实际长度和内容摘要。
+    /// 不访问磁盘；未知身份和同长度篡改都拒绝，不能仅验证长度。
+    pub(crate) fn verify_bytes(
+        reference: &ResourceReference,
+        bytes: &[u8],
+    ) -> Result<(), MaiResourceStoreError> {
+        let key = resource_path(Path::new(""), reference)?;
+        if bytes.len() as u64 != reference.byte_len() {
+            return Err(MaiResourceStoreError::Integrity(
+                ResourceError::LengthMismatch,
+            ));
+        }
+        if any_agent::context::content_hash(bytes) != format!("{SHA256_PREFIX}{}", key.display()) {
+            return Err(MaiResourceStoreError::DigestMismatch);
+        }
+        Ok(())
+    }
+
     /// 保留一份任意外部字节（MCP 媒体等），返回仅由本存储生成的内容寻址引用。
     ///
     /// `media_type` 必须是 `type/subtype` 形式的 MIME 类型。身份只来自字节摘要，因此相同字节在
@@ -118,6 +136,8 @@ pub(crate) enum MaiResourceStoreError {
     TooLarge { limit: u64 },
     #[error("resource identity is not owned by the mai thread store")]
     Identity,
+    #[error("resource bytes differ from the store-owned SHA-256 identity")]
+    DigestMismatch,
     #[error("resource media type is not a supported MIME type: {0}")]
     UnsupportedMediaType(String),
     #[error("resource metadata or bytes failed integrity validation")]
@@ -139,7 +159,7 @@ impl ResourceReader for MaiResourceStore {
 }
 
 impl MaiResourceStore {
-    /// 只为已授权的资源引用返回通过长度和摘要检查的本地 CAS 路径。
+    /// 仅为已授权、字节与摘要均已验证的资源返回本地 CAS 路径。
     pub(crate) async fn verified_resource(
         &self,
         reference: ResourceReference,
@@ -170,7 +190,7 @@ impl MaiResourceStore {
             )));
         }
         if metadata.len() != reference.byte_len() {
-            return Err(ResourceReadError::Integrity(ResourceError::ContentMismatch));
+            return Err(ResourceReadError::Integrity(ResourceError::LengthMismatch));
         }
 
         let canonical = tokio::fs::canonicalize(&path).await;
@@ -190,7 +210,7 @@ impl MaiResourceStore {
         if cancellation.is_cancelled() {
             return Err(ResourceReadError::Cancelled);
         }
-        reference.verify(&bytes)?;
+        Self::verify_bytes(&reference, &bytes).map_err(unavailable)?;
         Ok((canonical, Arc::from(bytes)))
     }
 }
@@ -219,6 +239,9 @@ impl MaiResourceStoreError {
                 ToolError::new(MaiResourceStoreError::UnsupportedMediaType(media_type))
             }
             MaiResourceStoreError::Identity => ToolError::new(MaiResourceStoreError::Identity),
+            MaiResourceStoreError::DigestMismatch => {
+                ToolError::new(MaiResourceStoreError::DigestMismatch)
+            }
             MaiResourceStoreError::Integrity(error) => {
                 ToolError::new(MaiResourceStoreError::Integrity(error))
             }
@@ -305,13 +328,10 @@ fn content_reference(
     let content_digest = any_agent::context::content_hash(content);
     let hash = content_digest
         .strip_prefix(SHA256_PREFIX)
-        .ok_or(MaiResourceStoreError::Integrity(
-            ResourceError::InvalidDigest,
-        ))?
+        .ok_or(MaiResourceStoreError::Identity)?
         .to_owned();
     ResourceReference::new(
         format!("{RESOURCE_ID_PREFIX}{hash}"),
-        content_digest,
         content.len() as u64,
         media_type.to_owned(),
     )
@@ -392,7 +412,6 @@ fn resource_path(
         || !hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        || reference.content_digest() != format!("{SHA256_PREFIX}{hash}")
     {
         return Err(MaiResourceStoreError::Identity);
     }
@@ -404,7 +423,7 @@ fn verify_existing_file(path: &Path, expected: &[u8]) -> Result<(), MaiResourceS
         fs::symlink_metadata(path).map_err(|source| io_error(path.to_owned(), source))?;
     if !metadata.file_type().is_file() || metadata.len() != expected.len() as u64 {
         return Err(MaiResourceStoreError::Integrity(
-            ResourceError::ContentMismatch,
+            ResourceError::LengthMismatch,
         ));
     }
 
@@ -421,18 +440,16 @@ fn verify_existing_file(path: &Path, expected: &[u8]) -> Result<(), MaiResourceS
         let end = offset
             .checked_add(count)
             .ok_or(MaiResourceStoreError::Integrity(
-                ResourceError::ContentMismatch,
+                ResourceError::LengthMismatch,
             ))?;
         if end > expected.len() || buffer[..count] != expected[offset..end] {
-            return Err(MaiResourceStoreError::Integrity(
-                ResourceError::ContentMismatch,
-            ));
+            return Err(MaiResourceStoreError::DigestMismatch);
         }
         offset = end;
     }
     if offset != expected.len() {
         return Err(MaiResourceStoreError::Integrity(
-            ResourceError::ContentMismatch,
+            ResourceError::LengthMismatch,
         ));
     }
     Ok(())
@@ -473,7 +490,6 @@ mod tests {
             .expect("capture archived");
         let expected_digest = any_agent::context::content_hash(content);
         assert_eq!(reference.byte_len(), content.len() as u64);
-        assert_eq!(reference.content_digest(), expected_digest.as_str());
         assert_eq!(reference.media_type(), COMMAND_CAPTURE_MEDIA_TYPE);
 
         let hash = reference
@@ -521,7 +537,8 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                ResourceReadError::Integrity(ResourceError::ContentMismatch)
+                ResourceReadError::Unavailable { source }
+                    if source.downcast_ref::<MaiResourceStoreError>().is_some_and(|error| matches!(error, MaiResourceStoreError::DigestMismatch))
             ),
             "{error:?}"
         );
@@ -602,10 +619,7 @@ mod tests {
             .await
             .expect_err("retry must verify the existing object");
         assert!(
-            matches!(
-                &error,
-                MaiResourceStoreError::Integrity(ResourceError::ContentMismatch)
-            ),
+            matches!(&error, MaiResourceStoreError::DigestMismatch),
             "{error:?}"
         );
         assert_eq!(
@@ -620,11 +634,9 @@ mod tests {
         let (_store, root) = store_in(&temp);
         std::fs::create_dir_all(&root).expect("resource root created");
         let store = MaiResourceStore::new(root);
-        let digest = any_agent::context::content_hash(b"outside");
 
         let traversal = ResourceReference::new(
             "../outside".to_string(),
-            digest.clone(),
             7,
             COMMAND_CAPTURE_MEDIA_TYPE.to_string(),
         )
@@ -639,7 +651,6 @@ mod tests {
 
         let forged = ResourceReference::new(
             format!("{RESOURCE_ID_PREFIX}{}", "0".repeat(64)),
-            digest,
             7,
             COMMAND_CAPTURE_MEDIA_TYPE.to_string(),
         )
@@ -666,8 +677,13 @@ mod tests {
         assert_eq!(reference.media_type(), "image/png");
         assert_eq!(reference.byte_len(), bytes.len() as u64);
         assert_eq!(
-            reference.content_digest(),
-            any_agent::context::content_hash(&bytes).as_str()
+            reference.id(),
+            format!(
+                "{RESOURCE_ID_PREFIX}{}",
+                any_agent::context::content_hash(&bytes)
+                    .strip_prefix(SHA256_PREFIX)
+                    .unwrap()
+            )
         );
         let hash = reference
             .id()
@@ -835,5 +851,56 @@ mod tests {
                 .is_none(),
             "a malformed MIME refusal must stay a plain tool error"
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[tokio::test]
+    async fn new_reference_reads_original_sha_object_and_rejects_bad_metadata_without_rewriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = MaiResourceStore::new(temp.path().to_owned());
+        let bytes = b"abc";
+        // 固定 SHA-256 测试向量，不使用被测实现生成预期身份。
+        let key = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let object = temp.path().join(key);
+        fs::write(&object, bytes).unwrap();
+        let old = serde_json::json!({
+            "id": format!("{RESOURCE_ID_PREFIX}{key}"),
+            "contentDigest": format!("sha256:{key}"),
+            "byteLen": 3, "mediaType": "text/plain"
+        });
+        assert!(
+            serde_json::from_value::<ResourceReference>(old).is_err(),
+            "正常读写不得解析旧引用"
+        );
+        let reference: ResourceReference = serde_json::from_value(serde_json::json!({
+            "resourceId": format!("{RESOURCE_ID_PREFIX}{key}"),
+            "bytes": 3, "mediaType": "text/plain"
+        }))
+        .unwrap();
+        let actual = ResourceReader::read(&store, reference.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(actual.as_ref(), bytes);
+        assert!(matches!(
+            MaiResourceStore::verify_bytes(&reference, b"bad"),
+            Err(MaiResourceStoreError::DigestMismatch)
+        ));
+        assert!(matches!(
+            MaiResourceStore::verify_bytes(&reference, b""),
+            Err(MaiResourceStoreError::Integrity(
+                ResourceError::LengthMismatch
+            ))
+        ));
+        let invalid = ResourceReference::new("../outside".into(), 3, "text/plain".into()).unwrap();
+        assert!(matches!(
+            MaiResourceStore::verify_bytes(&invalid, bytes),
+            Err(MaiResourceStoreError::Identity)
+        ));
+        assert_eq!(fs::read(object).unwrap(), bytes);
     }
 }

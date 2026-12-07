@@ -75,10 +75,10 @@ async fn review_billing_reads_the_accepted_input_before_and_after_completion() {
     let agent_id = Uuid::new_v4();
     let input_id = Uuid::new_v4().to_string();
     let turn_id = format!("input:{input_id}:canonical");
-    let ledger = sessions.join("any-agent-v1").join("billing-v1.sqlite3");
+    let ledger = sessions.join("any-agent-v1").join("billing-v2.sqlite3");
     std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
     {
-        // 复刻旧账本的持久布局，用不同轮次 ID、其他输入及其他 Agent 当干扰数据。
+        // 复刻当前账本的持久布局，用不同轮次 ID、其他输入及其他 Agent 当干扰数据。
         let db = Connection::open(ledger).unwrap();
         db.execute_batch(
             "PRAGMA application_id=0x4D414942;
@@ -124,7 +124,10 @@ async fn review_billing_reads_the_accepted_input_before_and_after_completion() {
                         "logicalRequestId": attempt, "coreAttemptId": attempt, "generation": 0,
                         "stage": "stream", "outcome": "succeeded", "usageIsTerminal": true
                     },
-                    "accounting": {"usage": {}, "pricing": {"kind":"noCharge"}}, "recordedAt": 42
+                    "accounting": {"usage": {}, "costs": {
+                        "standard": {"value": {"kind": "unknown", "reason": "missingPrice"}},
+                        "actual": {"value": {"kind": "unknown", "reason": "missingPrice"}}
+                    }}, "recordedAt": 42
                 });
                 db.execute(
                     "INSERT INTO ledger(inference_id,agent_id,turn_id,record) VALUES (?1,?2,?3,?4)",

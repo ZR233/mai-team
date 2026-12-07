@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 any-agent.workspace = true
+pl-model.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true

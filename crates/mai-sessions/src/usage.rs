@@ -5,7 +5,7 @@ use std::sync::Arc;
 use any_agent::{
     AgentCommittedEvent,
     model::{InferenceAttemptOutcome, ModelUsage},
-    thread::{AttemptOutcome, ThreadEffectBatch, UsageCost, UsageSummary},
+    thread::{AttemptOutcome, ThreadEffectBatch, UsageSummary},
     usage::{UsageOutcome, UsageSource},
 };
 
@@ -22,7 +22,7 @@ pub(super) fn fold(summary: &mut UsageSummary, effect: &ThreadEffectBatch) {
         Ok(records) => records,
         Err(error) => {
             tracing::warn!(agent_id = %effect.thread_id, %error, "无法读取 SDK 用量收据");
-            summary.pricing.incomplete = true;
+            summary.pricing.mark_unknown();
             Vec::new()
         }
     };
@@ -33,21 +33,7 @@ pub(super) fn fold(summary: &mut UsageSummary, effect: &ThreadEffectBatch) {
         })
     });
     for (index, record) in records.iter().enumerate() {
-        summary.pricing.incomplete |= record.accounting.has_unpriced_usage();
-        for cost in record.accounting.estimated_costs() {
-            add_cost(
-                &mut summary.pricing.estimated_costs,
-                cost.currency,
-                cost.amount,
-            );
-        }
-        for cost in record.accounting.estimated_cache_savings() {
-            add_cost(
-                &mut summary.pricing.estimated_cache_savings,
-                cost.currency,
-                cost.amount,
-            );
-        }
+        summary.pricing.add_costs(&record.accounting.costs);
         if Some(index) == final_receipt {
             continue;
         }
@@ -136,12 +122,7 @@ pub(super) fn fold(summary: &mut UsageSummary, effect: &ThreadEffectBatch) {
         None,
         terminal,
     );
-    summary.pricing.incomplete |= receipt.is_none();
-}
-
-fn add_cost(totals: &mut Vec<UsageCost>, currency: String, amount: f64) {
-    match totals.iter_mut().find(|cost| cost.currency == currency) {
-        Some(cost) => cost.amount += amount,
-        None => totals.push(UsageCost { currency, amount }),
+    if receipt.is_none() {
+        summary.pricing.mark_unknown();
     }
 }

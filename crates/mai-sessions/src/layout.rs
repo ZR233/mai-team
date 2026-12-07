@@ -26,15 +26,39 @@ impl Paths {
     }
 
     pub fn current(&self) -> PathBuf {
-        self.agent().join("current-v3.json")
+        self.agent().join("current-v4.json")
     }
 
     pub fn archive(&self) -> PathBuf {
-        self.agent().join("archive-v1.sqlite3")
+        self.agent().join("archive-v2.sqlite3")
+    }
+
+    /// 旧格式只能由显式离线维护处理，不能被当作新建会话。
+    pub fn reject_legacy(&self) -> Result<()> {
+        reject_legacy_ledger(&self.layout)?;
+        for name in [
+            "current-v1.json",
+            "current-v2.json",
+            "current-v3.json",
+            "archive-v1.sqlite3",
+        ] {
+            let path = self.agent().join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(SessionStoreError::Invalid(format!(
+                        "{} 需要显式 v3→v4 离线维护；原始记录未修改",
+                        path.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     pub fn ledger(&self) -> PathBuf {
-        self.layout.join("billing-v1.sqlite3")
+        self.layout.join(BILLING_FILE)
     }
 
     pub fn check_agent_dir(&self) -> Result<bool> {
@@ -44,6 +68,7 @@ impl Paths {
     }
 
     pub fn writer(&self) -> Result<File> {
+        self.reject_legacy()?;
         fs::create_dir_all(
             self.layout
                 .parent()
@@ -57,6 +82,7 @@ impl Paths {
     }
 
     pub fn reader(&self) -> Result<Option<File>> {
+        self.reject_legacy()?;
         if !self.check_agent_dir()? {
             return Ok(None);
         }
@@ -105,6 +131,19 @@ impl Paths {
             .create(true)
             .truncate(false)
             .open(path)?)
+    }
+}
+
+pub(super) const BILLING_FILE: &str = "billing-v2.sqlite3";
+pub(super) const LEGACY_BILLING_FILE: &str = "billing-v1.sqlite3";
+
+pub(super) fn reject_legacy_ledger(layout: &Path) -> Result<()> {
+    match fs::symlink_metadata(layout.join(LEGACY_BILLING_FILE)) {
+        Ok(_) => Err(SessionStoreError::Invalid(
+            "旧计费库需要显式 v3→v4 离线维护".into(),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

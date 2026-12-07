@@ -5,7 +5,7 @@
 
 use any_agent::context::ContextSource;
 use any_agent::thread::{
-    ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState, UsageCost,
+    ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState,
     UsageSummary,
     cold::{PersistenceState, StorageExecutionPhase, StorageFaultKind},
     input::{InputExecution, InputState},
@@ -345,6 +345,17 @@ pub(crate) fn project_usage_snapshot(
     updated_at: i64,
 ) -> RuntimeUsageSnapshot {
     let totals = &summary.totals;
+    let legacy: LegacyPricingProjection = summary
+        .pricing
+        .legacy_unclassified
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str(raw).unwrap_or_else(|_| LegacyPricingProjection {
+                incomplete: true,
+                ..LegacyPricingProjection::default()
+            })
+        })
+        .unwrap_or_default();
     RuntimeUsageSnapshot {
         has_incomplete_usage: summary.has_incomplete_usage(),
         model: summary
@@ -368,22 +379,24 @@ pub(crate) fn project_usage_snapshot(
         reasoning_tokens: totals.reasoning_tokens,
         inference_count: totals.inference_count,
         total_tokens: totals.total_tokens,
-        estimated_costs: runtime_costs(&summary.pricing.estimated_costs),
-        estimated_cache_savings: runtime_costs(&summary.pricing.estimated_cache_savings),
-        has_unpriced_usage: summary.pricing.incomplete,
+        estimated_costs: legacy.estimated_costs,
+        estimated_cache_savings: legacy.estimated_cache_savings,
+        has_unpriced_usage: legacy.incomplete
+            // SDK 将有金额的旧汇总标记为不能解释成新维度；纯旧仍沿用原完整性语义。
+            || (summary.pricing.legacy_unclassified.is_none() && summary.pricing.standard.incomplete)
+            || summary.pricing.standard.known_calls != 0
+            || summary.pricing.standard.unknown_calls != 0,
         updated_at,
     }
 }
 
-/// core 的估算成本 → 产品运行时成本。
-fn runtime_costs(costs: &[UsageCost]) -> Vec<RuntimeCostAmount> {
-    costs
-        .iter()
-        .map(|cost| RuntimeCostAmount {
-            currency: cost.currency.clone(),
-            amount: cost.amount,
-        })
-        .collect()
+/// 旧 API 只显示有证据属于旧口径的金额，不冒充标准价或实际费用。
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyPricingProjection {
+    estimated_costs: Vec<RuntimeCostAmount>,
+    estimated_cache_savings: Vec<RuntimeCostAmount>,
+    incomplete: bool,
 }
 
 #[cfg(test)]
@@ -394,6 +407,63 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn pricing_wire_marks_new_and_mixed_usage_without_exporting_new_dimensions() {
+        let old = json!({
+            "estimatedCosts": [{"currency": "USD", "amount": 1.25}],
+            "estimatedCacheSavings": [{"currency": "USD", "amount": 0.25}],
+            "incomplete": false,
+        });
+        let new = json!({
+            "standard": {
+                "incomplete": false, "knownCalls": 1, "unknownCalls": 0, "zeroCalls": 0,
+                "estimatedCosts": [{"currency":"USD","amount":"3"}], "confirmedCosts": [], "cacheSavings": []
+            },
+            "actual": {
+                "incomplete": false, "knownCalls": 1, "unknownCalls": 0, "zeroCalls": 0,
+                "estimatedCosts": [], "confirmedCosts": [{"currency":"USD","amount":"2"}], "cacheSavings": []
+            }
+        });
+        let mut mixed = new.clone();
+        mixed["legacyUnclassified"] = json!(old.to_string());
+        for (name, pricing, expected) in [
+            ("仅新", new, (None, None, json!(true))),
+            (
+                "混合",
+                mixed,
+                (
+                    Some(old["estimatedCosts"].clone()),
+                    Some(old["estimatedCacheSavings"].clone()),
+                    json!(true),
+                ),
+            ),
+            (
+                "纯旧",
+                old.clone(),
+                (
+                    Some(old["estimatedCosts"].clone()),
+                    Some(old["estimatedCacheSavings"].clone()),
+                    json!(false),
+                ),
+            ),
+        ] {
+            let summary = UsageSummary {
+                pricing: serde_json::from_value(pricing).unwrap(),
+                ..UsageSummary::default()
+            };
+            let wire = serde_json::to_value(project_usage_snapshot(&summary, 0)).unwrap();
+            assert_eq!(
+                (
+                    wire.get("estimatedCosts").cloned(),
+                    wire.get("estimatedCacheSavings").cloned(),
+                    wire["hasUnpricedUsage"].clone()
+                ),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn runtime_projects_active_skills_and_frozen_mcp_servers() {

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 any-agent.workspace = true
+pl-model-wire.workspace = true
+pl-model-runtime.workspace = true
 futures.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

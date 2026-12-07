@@ -161,7 +161,7 @@ mod tests {
             directory
                 .join("any-agent-v1/agents")
                 .join(agent.to_string())
-                .join("archive-v1.sqlite3"),
+                .join("archive-v2.sqlite3"),
         )
         .unwrap();
         let effect = ThreadEffectBatch {

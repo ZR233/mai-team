@@ -154,7 +154,7 @@ mod tests {
             .join("any-agent-v1")
             .join("agents")
             .join(&thread)
-            .join("archive-v1.sqlite3");
+            .join("archive-v2.sqlite3");
         let mut db = Connection::open(archive_path).unwrap();
         let tx = db.transaction().unwrap();
         // 起始 effect 在第二页，终态后的提交携带本次窗口的累计用量。

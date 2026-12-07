@@ -1,0 +1,52 @@
+[
+  [
+    "index",
+    "sqlite_autoindex_events_1",
+    null
+  ],
+  [
+    "index",
+    "sqlite_autoindex_terminal_tasks_1",
+    null
+  ],
+  [
+    "index",
+    "sqlite_autoindex_terminal_tasks_2",
+    null
+  ],
+  [
+    "index",
+    "sqlite_autoindex_terminal_turns_1",
+    null
+  ],
+  [
+    "index",
+    "sqlite_autoindex_tool_deliveries_1",
+    null
+  ],
+  [
+    "index",
+    "terminal_turns_cursor",
+    "CREATE INDEX terminal_turns_cursor ON terminal_turns(cursor)"
+  ],
+  [
+    "table",
+    "events",
+    "CREATE TABLE events (\n            cursor INTEGER PRIMARY KEY,\n            runtime_epoch TEXT NOT NULL,\n            sequence INTEGER NOT NULL,\n            effect BLOB NOT NULL,\n            view BLOB NOT NULL,\n            UNIQUE(runtime_epoch, sequence)\n        )"
+  ],
+  [
+    "table",
+    "terminal_tasks",
+    "CREATE TABLE terminal_tasks (\n            task_id TEXT PRIMARY KEY,\n            call_id TEXT NOT NULL UNIQUE,\n            record BLOB NOT NULL\n        )"
+  ],
+  [
+    "table",
+    "terminal_turns",
+    "CREATE TABLE terminal_turns (\n            turn_id TEXT PRIMARY KEY,\n            cursor INTEGER NOT NULL,\n            record BLOB NOT NULL\n        )"
+  ],
+  [
+    "table",
+    "tool_deliveries",
+    "CREATE TABLE tool_deliveries (\n            call_id TEXT PRIMARY KEY,\n            record BLOB NOT NULL\n        )"
+  ]
+]

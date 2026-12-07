@@ -111,40 +111,30 @@ impl pl_tool_lua::ToolHost for Host {
             .map_err(thread_failure)?;
         let observed = completion.output();
         let output = observed.and_then(ToolOutput::data).cloned();
-        let diagnostic = match completion.outcome() {
-            ToolOutcome::Succeeded => None,
-            ToolOutcome::Failed(error) if error.kind() == ToolFailureKind::Operation => None,
-            ToolOutcome::Failed(error) => Some((error.control_error_code(), error.to_string())),
-            outcome => {
-                let (code, message) = match outcome {
-                    ToolOutcome::Cancelled => ("cancelled", "工具执行已取消"),
-                    ToolOutcome::TimedOut => ("timed_out", "工具执行超时"),
-                    ToolOutcome::Interrupted => ("interrupted", "工具执行中断"),
-                    ToolOutcome::Succeeded | ToolOutcome::Failed(_) => {
-                        unreachable!("前面的分支已处理正常完成和失败")
-                    }
-                };
-                let mut message = message.to_owned();
-                if let Some(cause) = completion.error() {
-                    message.push_str(&format!(": {cause}"));
-                }
-                Some((code, message))
-            }
-        };
-        let Some((code, mut message)) = diagnostic else {
+        let outcome = completion.outcome();
+        let operation_failed = matches!(
+            outcome,
+            ToolOutcome::Failed(error) if error.kind() == ToolFailureKind::Operation
+        );
+        let Some(mut diagnostic) = outcome.diagnostic().filter(|_| !operation_failed) else {
             if let Some(observed) = observed {
                 self.retain_resources(observed.content());
             }
             return Ok(output);
         };
-        if let Some(observed) = observed {
-            append_invocation_diagnostic(&mut message, observed);
+        if matches!(
+            outcome,
+            ToolOutcome::Cancelled | ToolOutcome::TimedOut | ToolOutcome::Interrupted
+        ) && let Some(cause) = completion.error()
+        {
+            diagnostic
+                .message
+                .push_str(&format!(": {}", cause.diagnostic().message));
         }
-        Err(pl_tool_lua::CallFailure {
-            message,
-            code: Some(code),
-            output,
-        })
+        if let Some(observed) = observed {
+            append_invocation_diagnostic(&mut diagnostic.message, observed);
+        }
+        Err(pl_tool_lua::CallFailure { diagnostic, output })
     }
 
     async fn process(&self, call: ProcessCall) -> Result<ProcessOutput<'_>, ProcessError> {
@@ -154,8 +144,7 @@ impl pl_tool_lua::ToolHost for Host {
 
 fn thread_failure(error: ThreadError) -> pl_tool_lua::CallFailure {
     pl_tool_lua::CallFailure {
-        message: error.to_string(),
-        code: Some(error.control_error_code()),
+        diagnostic: error.tool_diagnostic(),
         output: None,
     }
 }

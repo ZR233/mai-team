@@ -13,6 +13,7 @@ mod current;
 mod directory;
 mod layout;
 mod lease;
+pub mod maintenance;
 mod read;
 mod sink;
 mod usage;

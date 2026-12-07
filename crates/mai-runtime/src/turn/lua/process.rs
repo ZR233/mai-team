@@ -214,7 +214,9 @@ fn encode(value: impl Serialize) -> Result<Value, ProcessError> {
 }
 
 fn thread_error(error: any_agent::thread::ThreadError) -> ProcessError {
-    ProcessError::new(error.control_error_code(), error.to_string())
+    ProcessError {
+        diagnostic: error.tool_diagnostic(),
+    }
 }
 
 fn backend_error(error: BackendError) -> ProcessError {
