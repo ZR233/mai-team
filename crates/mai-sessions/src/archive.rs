@@ -19,6 +19,10 @@ use crate::{
     layout::{Paths, SqliteFormat, read_cursor, sqlite_cursor},
 };
 
+mod timeline;
+pub use timeline::{TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow};
+pub(super) use timeline::{timeline_detail, timeline_window};
+
 const FORMAT: SqliteFormat = SqliteFormat {
     application_id: 0x4D41_4948,
     schema: "

@@ -397,15 +397,7 @@ impl TurnAccumulator {
 
     /// `finish_turn` 的保存回执是显式终态正文，与自然 final 具有相同产品语义。
     fn push_completion(&mut self, delivery: &any_agent::thread::ToolDelivery) {
-        if !matches!(delivery.outcome, any_agent::thread::ToolOutcome::Succeeded)
-            || delivery.output.control() != any_agent::tool::ToolControl::EndTurn
-        {
-            return;
-        }
-        if delivery.tool_id != crate::turn::tool_sets::TOOL_FINISH_TURN {
-            return;
-        }
-        let Some(message) = delivery.output.data().and_then(serde_json::Value::as_str) else {
+        let Some(message) = super::effect_items::completion_text(delivery) else {
             return;
         };
         let item = self.item(

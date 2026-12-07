@@ -166,6 +166,14 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
             get(handlers::threads::list_thread_turns),
         )
         .route(
+            "/threads/{thread_id}/timeline",
+            get(handlers::threads::list_thread_timeline),
+        )
+        .route(
+            "/threads/{thread_id}/timeline/details/{source}",
+            get(handlers::threads::get_timeline_detail),
+        )
+        .route(
             "/threads/{thread_id}/active-turn",
             get(handlers::threads::get_active_thread_turn),
         )

@@ -698,7 +698,7 @@ pub(crate) fn ensure_live_canonical_thread(
     }
 }
 
-fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
+pub(crate) fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
     AgentId::parse_str(thread_id).map_err(|error| {
         RuntimeError::InvalidInput(format!("invalid product Thread id `{thread_id}`: {error}"))
     })

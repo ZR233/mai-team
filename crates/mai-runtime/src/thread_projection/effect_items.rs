@@ -181,7 +181,7 @@ fn tool_output(
     ThreadToolOutput::new(delivery_text(delivery), attachments, artifacts, exit_code)
 }
 
-fn delivery_text(delivery: &ToolDelivery) -> String {
+pub(super) fn delivery_text(delivery: &ToolDelivery) -> String {
     let delivered = context_text(&delivery.delivered_context);
     if delivered.is_empty() {
         delivery.output.data().map_or_else(String::new, |data| {
@@ -219,4 +219,15 @@ pub(super) fn completion_item_id(call_id: &str) -> String {
 
 pub(super) fn response_text_id(attempt_id: &str) -> String {
     format!("model:{}:{attempt_id}:text", attempt_id.len())
+}
+
+/// 报告工具交付中的产品 Final 正文，不解释其他工具的数据。
+pub(super) fn completion_text(delivery: &ToolDelivery) -> Option<&str> {
+    if !matches!(delivery.outcome, ToolOutcome::Succeeded)
+        || delivery.output.control() != any_agent::tool::ToolControl::EndTurn
+        || delivery.tool_id != crate::turn::tool_sets::TOOL_FINISH_TURN
+    {
+        return None;
+    }
+    delivery.output.data().and_then(serde_json::Value::as_str)
 }

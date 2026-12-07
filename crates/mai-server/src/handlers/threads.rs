@@ -53,6 +53,47 @@ pub(crate) async fn list_thread_turns(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct TimelineQuery {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TimelineDetailQuery {
+    offset: Option<usize>,
+}
+
+pub(crate) async fn list_thread_timeline(
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+    Query(query): Query<TimelineQuery>,
+) -> Result<Json<mai_runtime::TimelinePage>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .thread_timeline(
+                &thread_id,
+                query.before.as_deref(),
+                query.limit.unwrap_or(40),
+            )
+            .await?,
+    ))
+}
+
+pub(crate) async fn get_timeline_detail(
+    State(state): State<Arc<AppState>>,
+    Path((thread_id, source)): Path<(String, String)>,
+    Query(query): Query<TimelineDetailQuery>,
+) -> Result<Json<mai_runtime::TimelineDetail>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .thread_timeline_detail(&thread_id, &source, query.offset.unwrap_or(0))
+            .await?,
+    ))
+}
+
 pub(crate) async fn get_active_thread_turn(
     State(state): State<Arc<AppState>>,
     Path(thread_id): Path<String>,

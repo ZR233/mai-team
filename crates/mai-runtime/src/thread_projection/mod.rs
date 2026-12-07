@@ -23,6 +23,7 @@ mod effect_items;
 mod history;
 mod snapshot;
 mod sse;
+pub(crate) mod timeline;
 mod tool_presentation;
 mod turns;
 
