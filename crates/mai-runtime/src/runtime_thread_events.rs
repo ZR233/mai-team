@@ -599,27 +599,35 @@ impl AgentRuntime {
         crate::thread_projection::project_completed_turn(&thread_id, &effects, &record.turn_id)
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
     }
-    pub(crate) async fn completed_thread_turn_for_input(
+    /// 按真实身份读取已完成轮次：续跑轮复用既有 turn 读取，普通轮按受理输入。
+    pub(crate) async fn completed_thread_turn_by_identity(
         &self,
         agent_id: AgentId,
-        input_id: &str,
+        identity: &crate::projects::review::ReviewTurnIdentity,
     ) -> Result<Option<ThreadTurnHistory>> {
-        let agent = self.agent(agent_id).await?;
-        ensure_readable_product_thread(&*agent.summary.read().await)?;
-        if let Some(resident) = self.resident_thread(agent_id) {
-            flush_resident_history(&resident).await?;
+        match identity {
+            crate::projects::review::ReviewTurnIdentity::Turn(turn_id) => {
+                self.completed_thread_turn(agent_id, Some(turn_id.as_str())).await
+            }
+            crate::projects::review::ReviewTurnIdentity::Input(input_id) => {
+                let agent = self.agent(agent_id).await?;
+                ensure_readable_product_thread(&*agent.summary.read().await)?;
+                if let Some(resident) = self.resident_thread(agent_id) {
+                    flush_resident_history(&resident).await?;
+                }
+                let reader = self.session_history.read(agent_id).await?;
+                let Some(record) = reader.completed_turn_for_input(input_id).await? else {
+                    return Ok(None);
+                };
+                let effects = turn_effects(&reader, &record.turn_id).await?;
+                crate::thread_projection::project_completed_turn(
+                    &agent_id.to_string(),
+                    &effects,
+                    &record.turn_id,
+                )
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+            }
         }
-        let reader = self.session_history.read(agent_id).await?;
-        let Some(record) = reader.completed_turn_for_input(input_id).await? else {
-            return Ok(None);
-        };
-        let effects = turn_effects(&reader, &record.turn_id).await?;
-        crate::thread_projection::project_completed_turn(
-            &agent_id.to_string(),
-            &effects,
-            &record.turn_id,
-        )
-        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
     }
 }
 

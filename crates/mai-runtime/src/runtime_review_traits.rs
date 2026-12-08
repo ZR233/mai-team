@@ -4,13 +4,13 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
     async fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        input_id: Option<&str>,
+        identity: Option<&projects::review::ReviewTurnIdentity>,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
             crate::session_history::flush_resident_history(&resident).await?;
         }
         let reader = self.session_history.read(reviewer_agent_id).await?;
-        projects::review::history::snapshot(&reader, input_id).await
+        projects::review::history::snapshot(&reader, identity).await
     }
 }
 
@@ -404,10 +404,10 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     async fn last_turn_response(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
     ) -> Result<Option<String>> {
         Ok(self
-            .completed_thread_turn_for_input(agent_id, input_id)
+            .completed_thread_turn_by_identity(agent_id, identity)
             .await?
             .and_then(|history| last_final_text(&history.items)))
     }
@@ -578,6 +578,23 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         .await
     }
 
+    async fn bind_project_review_run_turn(
+        &self,
+        project_id: ProjectId,
+        run_id: Uuid,
+        reviewer_agent_id: AgentId,
+        turn_id: mai_protocol::TurnId,
+    ) -> Result<()> {
+        projects::review::runs::bind_project_review_run_turn(
+            &self.deps.store,
+            project_id,
+            run_id,
+            reviewer_agent_id,
+            turn_id,
+        )
+        .await
+    }
+
     async fn finish_project_review_run(&self, request: FinishReviewRun) -> Result<()> {
         projects::review::runs::finish_project_review_run(&self.deps.store, self.as_ref(), request)
             .await
@@ -622,11 +639,11 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
         cancellation_token: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<crate::runtime_agent_api::ThreadWaitOutcome>> + Send
     {
-        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, input_id, cancellation_token)
+        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, identity, cancellation_token)
     }
 
     async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
@@ -638,9 +655,9 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
     ) -> impl std::future::Future<Output = Result<String>> + Send {
-        projects::review::reviewer::last_turn_response(self, reviewer_id, input_id)
+        projects::review::reviewer::last_turn_response(self, reviewer_id, identity)
     }
 
     async fn reviewer_target_is_stale(&self, reviewer_id: AgentId) -> Result<bool> {

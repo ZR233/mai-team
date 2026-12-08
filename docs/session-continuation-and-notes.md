@@ -40,6 +40,8 @@ Review 的 Job、租约和 `submission_receipt` 继续是任务调度与已提�
 
 SDK 对新 turn/input 的合法身份映射以真实 `ContinuationOperation` 为准，不预设新旧 input 必须相同或不同；禁止将新 turn 的事件写入旧历史归档。绑定、订阅和持久化顺序必须确保首次新事件不会先于业务归属建立而丢失。
 
+输入身份与 turn 身份即使底层都是字符串也不可互换。续跑操作返回的 `turn_id` 只能作为真实 turn 保存和查询；`input_id` 仅在 SDK 有真实受理输入事实时记录，无输入的 continuation 不得伪造受理输入。已知实际 turn 后，等待完成、最终回复、历史归档和 timeline 归属应沿同一真实 turn 解析；输入索引只负责从真实 input 找到对应 turn，不能拿 turn 值去匹配 `$.inputId`。所有受影响生产者与消费者一起更新，保留历史持久数据的可读取性，不以宽松猜测掩盖新记录身份错误。
+
 正常关停通过 SDK 支持的停止/关停控制面表达 `HostShutdown`，等待必要状态与回执落盘后释放 owner。用户主动停止仍表达 `UserStop`，不得把所有 stop 调用统一改成主机关停。异常退出的恢复识别复用 SDK 的 `ProcessInterrupted` 语义，不自建通用事务日志。
 
 ## 三、Review 接续与外部副作用

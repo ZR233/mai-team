@@ -18,7 +18,7 @@ pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
     fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        input_id: Option<&str>,
+        identity: Option<&super::identity::ReviewTurnIdentity>,
     ) -> impl Future<Output = Result<ReviewRunSnapshot>> + Send;
 }
 
@@ -157,6 +157,20 @@ pub(crate) async fn bind_project_review_run_input(
     Ok(())
 }
 
+/// 绑定续跑 attempt 的真实 SDK turn 身份；不写 input_id，避免把 turn 当作受理输入。
+pub(crate) async fn bind_project_review_run_turn(
+    store: &MaiStore,
+    project_id: ProjectId,
+    run_id: Uuid,
+    reviewer_agent_id: AgentId,
+    turn_id: mai_protocol::TurnId,
+) -> Result<()> {
+    store
+        .bind_active_project_review_run_turn(project_id, run_id, reviewer_agent_id, turn_id)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn finish_project_review_run(
     store: &MaiStore,
     snapshot_source: &impl ReviewRunSnapshotSource,
@@ -210,6 +224,7 @@ async fn finish_project_review_run_at(
     let reviewer_agent_id = request
         .reviewer_agent_id
         .or(existing.summary.reviewer_agent_id);
+    let identity = super::identity::ReviewTurnIdentity::from_run(&existing.summary);
     let input_id = existing.summary.accepted_input_id().map(str::to_owned);
     let known_turn_id = existing
         .summary
@@ -223,7 +238,7 @@ async fn finish_project_review_run_at(
                 == mai_protocol::ProjectReviewHistoryStatus::PlV2Archived);
     let snapshot_result = if let Some(reviewer_agent_id) = reviewer_agent_id {
         snapshot_source
-            .snapshot(reviewer_agent_id, input_id.as_deref())
+            .snapshot(reviewer_agent_id, identity.as_ref())
             .await
     } else {
         Ok(ReviewRunSnapshot::default())
@@ -493,7 +508,7 @@ mod tests {
         async fn snapshot(
             &self,
             _reviewer_agent_id: AgentId,
-            _turn_id: Option<&str>,
+            _identity: Option<&crate::projects::review::identity::ReviewTurnIdentity>,
         ) -> Result<ReviewRunSnapshot> {
             Ok(self.snapshot.clone())
         }

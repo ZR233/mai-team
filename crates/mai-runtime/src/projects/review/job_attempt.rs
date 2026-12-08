@@ -397,7 +397,8 @@ async fn execute_turn(
     saved_recovery: Option<mai_sessions::SavedRecovery>,
     cancellation_token: &CancellationToken,
 ) -> Result<ProjectReviewCycleResult> {
-    let turn_id = match saved_recovery {
+    // 身份沿用产生它的那一层：续跑轮是 SDK 新建的 turn，普通轮是受理输入。
+    let identity = match saved_recovery {
         Some(recovery) => match ops.resume_project_reviewer_turn(reviewer_id, recovery).await? {
             Some(turn_id) => {
                 tracing::info!(
@@ -405,16 +406,39 @@ async fn execute_turn(
                     turn_id = %turn_id,
                     "审查 attempt 由 SDK 恢复点接管，未重发审查 prompt"
                 );
-                turn_id
+                crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id)
             }
-            None => start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+            None => crate::projects::review::identity::ReviewTurnIdentity::Input(
+                start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing)
+                    .await?,
+            ),
         },
-        None => start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+        None => crate::projects::review::identity::ReviewTurnIdentity::Input(
+            start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+        ),
     };
-    ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, turn_id.clone())
-        .await?;
+    match &identity {
+        crate::projects::review::identity::ReviewTurnIdentity::Input(input_id) => {
+            ops.bind_project_review_run_input(
+                job.project_id,
+                run_id,
+                reviewer_id,
+                input_id.clone(),
+            )
+            .await?
+        }
+        crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
+            ops.bind_project_review_run_turn(
+                job.project_id,
+                run_id,
+                reviewer_id,
+                turn_id.clone(),
+            )
+            .await?
+        }
+    }
     let wait_outcome = ops
-        .wait_agent_turn(reviewer_id, &turn_id, cancellation_token)
+        .wait_agent_turn(reviewer_id, &identity, cancellation_token)
         .await?;
     if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
         return Err(RuntimeError::TurnCancelled);
@@ -422,7 +446,7 @@ async fn execute_turn(
     let result = match super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
         Some(result) => result,
         None => {
-            parse_reviewer_final_response(ops, reviewer_id, &turn_id, cancellation_token).await?
+            parse_reviewer_final_response(ops, reviewer_id, &identity, cancellation_token).await?
         }
     };
     validate_attempt_result(ops, reviewer_id, &prepared, result).await

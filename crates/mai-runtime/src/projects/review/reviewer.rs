@@ -99,7 +99,7 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
     fn last_turn_response(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::identity::ReviewTurnIdentity,
     ) -> impl Future<Output = Result<Option<String>>> + Send;
 }
 
@@ -354,9 +354,9 @@ pub(crate) async fn start_reviewer_turn(
 pub(crate) async fn last_turn_response(
     ops: &impl ProjectReviewerAgentOps,
     reviewer_id: AgentId,
-    input_id: &mai_protocol::InputId,
+    identity: &crate::projects::review::identity::ReviewTurnIdentity,
 ) -> Result<String> {
-    ops.last_turn_response(reviewer_id, input_id)
+    ops.last_turn_response(reviewer_id, identity)
         .await?
         .ok_or_else(|| {
             RuntimeError::InvalidInput("reviewer did not return a final response".to_string())
@@ -618,7 +618,7 @@ mod tests {
         async fn last_turn_response(
             &self,
             _agent_id: mai_protocol::AgentId,
-            _input_id: &mai_protocol::InputId,
+            _identity: &crate::projects::review::identity::ReviewTurnIdentity,
         ) -> Result<Option<String>> {
             Ok(None)
         }

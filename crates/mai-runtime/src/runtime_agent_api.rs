@@ -431,57 +431,67 @@ impl AgentRuntime {
         Ok(self.get_agent(agent_id).await?.summary)
     }
 
-    /// 等待指定受理输入，绝不从其他输入的轮次推断完成。
+    /// 等待指定轮次到达终态：普通轮按受理输入，SDK 续跑轮按真实 turn。
+    ///
+    /// 两种身份不可互换：续跑轮没有受理输入，绝不用 turn 冒充输入。
     pub(super) async fn wait_agent_turn(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::ReviewTurnIdentity,
         cancellation_token: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
+        use crate::projects::review::ReviewTurnIdentity;
         use any_agent::thread::{ThreadLifecycle, TurnState as CoreState, input::InputState};
         let resident = self.ensure_thread(agent_id).await?;
         let mut snapshots = resident.handle.subscribe();
+        let input_id = match identity {
+            ReviewTurnIdentity::Input(input_id) => Some(input_id),
+            ReviewTurnIdentity::Turn(_) => None,
+        };
         loop {
             let snapshot = tokio::select! {
                 biased;
                 () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
                 next = snapshots.next() => next.ok_or_else(|| RuntimeError::ThreadNotFound(agent_id.to_string()))?,
             };
-            // 续跑产生的 turn 没有新的输入身份，因此也按 turn 身份匹配。
-            let turn = snapshot.turns.iter().rev().find(|turn| {
-                turn.input_id.as_ref() == Some(input_id) || turn.turn_id == *input_id
+            let turn = snapshot.turns.iter().rev().find(|turn| match identity {
+                ReviewTurnIdentity::Input(input_id) => turn.input_id.as_ref() == Some(input_id),
+                ReviewTurnIdentity::Turn(turn_id) => turn.turn_id == *turn_id,
             });
-            let input = snapshot
-                .inputs
-                .iter()
-                .find(|entry| &entry.input.id == input_id)
-                .map(|entry| &entry.state)
-                .or_else(|| {
-                    snapshot
-                        .terminal_inputs
-                        .iter()
-                        .find(|entry| &entry.id == input_id)
-                        .map(|entry| &entry.state)
-                });
+            let input = input_id.and_then(|input_id| {
+                snapshot
+                    .inputs
+                    .iter()
+                    .find(|entry| &entry.input.id == input_id)
+                    .map(|entry| &entry.state)
+                    .or_else(|| {
+                        snapshot
+                            .terminal_inputs
+                            .iter()
+                            .find(|entry| &entry.id == input_id)
+                            .map(|entry| &entry.state)
+                    })
+            });
             if matches!(input, Some(InputState::Discarded)) && turn.is_none() {
                 return Err(RuntimeError::TurnCancelled);
             }
             if turn.is_some_and(|turn| turn.state != CoreState::Running)
-                || (turn.is_none() && !matches!(input, Some(InputState::Pending)))
+                || (turn.is_none() && input_id.is_some() && !matches!(input, Some(InputState::Pending)))
             {
                 let history = tokio::select! {
                     biased;
                     () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
-                    history = self.completed_thread_turn_for_input(agent_id, input_id) => history?,
+                    history = self.completed_thread_turn_by_identity(agent_id, identity) => history?,
                 };
                 if let Some(history) = history {
                     return Ok(ThreadWaitOutcome {
                         last_turn: Some(history.turn),
                     });
                 }
-                if turn.is_none() && input.is_none() {
+                if turn.is_none() && input.is_none() && input_id.is_some() {
                     return Err(RuntimeError::InvalidInput(format!(
-                        "找不到已受理输入 {input_id}"
+                        "找不到已受理输入 {}",
+                        identity.key()
                     )));
                 }
             }
@@ -490,7 +500,8 @@ impl AgentRuntime {
             }
             if thread_projection::status(&snapshot) == ThreadStatus::Faulted {
                 return Err(RuntimeError::InvalidInput(format!(
-                    "输入 {input_id} 未完成：Thread 已故障"
+                    "轮次 {} 未完成：Thread 已故障",
+                    identity.key()
                 )));
             }
         }
