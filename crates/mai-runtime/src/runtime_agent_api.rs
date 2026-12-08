@@ -159,8 +159,15 @@ impl AgentRuntime {
         turn_id: TurnId,
     ) -> Result<()> {
         self.agent(agent_id).await?;
-        let resident = self.ensure_thread(agent_id).await?;
-        crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await
+        // 取消是 SDK 控制面：已有控制 owner 时按精确身份取消，
+        // 不为取消去装配完整审查工具/frozen view。
+        let Some(resident) = self.resident_thread(agent_id) else {
+            return Err(RuntimeError::InvalidInput(format!(
+                "cancel requires a live control owner for agent `{agent_id}`; no owner is resident"
+            )));
+        };
+        resident.handle.cancel_running_turn(turn_id).await?;
+        Ok(())
     }
 
     pub async fn delete_agent(&self, agent_id: AgentId) -> Result<()> {

@@ -55,27 +55,48 @@ fn completion_for_persisted_submission(
 /// 恢复点是否属于该 Job：按 SDK 记录的 source_turn_id 精确比对本期 Job 的
 /// 历史 attempt turn，并要求该 attempt 的 PR 与 Job 一致。共享 reviewer agent
 /// 的旧 checkpoint 不得被当前 Job 接管。
-pub(crate) fn recovery_belongs_to_job(
+/// 恢复点归属判定结果。
+pub(crate) enum ReviewerRecovery {
+    /// 没有可接管的恢复点。
+    None,
+    /// 属于当前 Job，可以接管。
+    Owned(mai_sessions::SavedRecovery),
+    /// 有恢复点但无法证明属于当前 Job：不得静默在其上重发任务。
+    Foreign { source_turn_id: String },
+}
+
+/// 恢复点是否属于该 Job。
+///
+/// 归属证据来自 SDK 记录的真实关系：`source_turn_id` 经终态输入的 `Consumed { turn_id }`
+/// 映射回真实 input，再与该 Job 持久化的 attempt `input_id`/`turn_id` 比对；
+/// 不解析 `input:<id>` 字符串，也不把两个 String 当关系。
+pub(crate) fn recovery_ownership(
     job: &ProjectReviewJobSummary,
     reviewer_id: AgentId,
     attempts: &[mai_protocol::ProjectReviewRunSummary],
+    state: &any_agent::AgentState,
     recovery: &mai_sessions::SavedRecovery,
-) -> bool {
-    if job.reviewer_agent_id != Some(reviewer_id) {
-        return false;
-    }
-    let Some(source_turn_id) = recovery.point.source_turn_id.as_deref() else {
-        return false;
+) -> ReviewerRecovery {
+    let Some(source_turn_id) = recovery.point.source_turn_id.clone() else {
+        return ReviewerRecovery::Foreign {
+            source_turn_id: String::new(),
+        };
     };
-    // 用该 Job 自己持久化的 attempt turn 做精确索引：不做前缀匹配，不把 input 当 turn。
-    attempts.iter().any(|attempt| {
+    if job.reviewer_agent_id != Some(reviewer_id) {
+        return ReviewerRecovery::Foreign { source_turn_id };
+    }
+    let input_of_turn = crate::session_continuation::input_for_turn(state, &source_turn_id);
+    let owned = attempts.iter().any(|attempt| {
         attempt.reviewer_agent_id == Some(reviewer_id)
             && attempt.pr.is_none_or(|pr| pr == job.pr)
-            && attempt
-                .turn_id
-                .as_deref()
-                .is_some_and(|turn_id| turn_id == source_turn_id)
-    })
+            && (attempt.turn_id.as_deref() == Some(source_turn_id.as_str())
+                || (input_of_turn.is_some() && attempt.input_id == input_of_turn))
+    });
+    if owned {
+        ReviewerRecovery::Owned(recovery.clone())
+    } else {
+        ReviewerRecovery::Foreign { source_turn_id }
+    }
 }
 
 /// 为持久化 review job 执行一次 continuation turn 所需的边界。
@@ -85,7 +106,7 @@ pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
         &self,
         reviewer_id: AgentId,
         job: &ProjectReviewJobSummary,
-    ) -> impl Future<Output = Result<Option<mai_sessions::SavedRecovery>>> + Send;
+    ) -> impl Future<Output = Result<ReviewerRecovery>> + Send;
 
     /// 由持 Job 租约的 worker 接管恢复，返回 SDK 实际新建的续跑 turn 身份。
     fn resume_project_reviewer_turn(
@@ -180,11 +201,27 @@ pub(crate) async fn run_project_review_job_attempt(
     // 恢复点必须在装配前读取：SDK 激活会把 Current 的恢复点刷新成新身份与新运行代。
     // 只有 SDK 明确记录的停服中断才进入接管路径；用户停止、步数上限与失败一律不复活。
     let saved_recovery = match job.reviewer_agent_id {
-        Some(reviewer_id) => ops
-            .saved_project_reviewer_recovery(reviewer_id, &job)
-            .await
-            .unwrap_or(None)
-            .filter(crate::session_continuation::resumable),
+        Some(reviewer_id) => {
+            match ops
+                .saved_project_reviewer_recovery(reviewer_id, &job)
+                .await?
+            {
+                ReviewerRecovery::None => None,
+                ReviewerRecovery::Owned(recovery)
+                    if crate::session_continuation::resumable(&recovery) =>
+                {
+                    Some(recovery)
+                }
+                ReviewerRecovery::Owned(_) => None,
+                // 有恢复点却无法证明属于本 Job：不得静默在其上重发完整任务。
+                ReviewerRecovery::Foreign { source_turn_id } => {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "review checkpoint `{source_turn_id}` does not belong to job `{}` (PR #{})",
+                        job.id, job.pr
+                    )));
+                }
+            }
+        }
         None => None,
     };
     let prepare = async {

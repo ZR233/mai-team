@@ -684,7 +684,7 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
         &self,
         reviewer_id: AgentId,
         job: &mai_protocol::ProjectReviewJobSummary,
-    ) -> Result<Option<mai_sessions::SavedRecovery>> {
+    ) -> Result<projects::review::job_attempt::ReviewerRecovery> {
         let reader = self
             .session_history
             .read(reviewer_id)
@@ -694,11 +694,11 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
             .load_state()
             .await
             .map_err(RuntimeError::from)?;
-        let Some(recovery) = state
-            .as_ref()
-            .and_then(mai_sessions::SavedRecovery::from_state)
-        else {
-            return Ok(None);
+        let Some(state) = state.as_ref() else {
+            return Ok(projects::review::job_attempt::ReviewerRecovery::None);
+        };
+        let Some(recovery) = mai_sessions::SavedRecovery::from_state(state) else {
+            return Ok(projects::review::job_attempt::ReviewerRecovery::None);
         };
         let attempts = self
             .deps
@@ -707,21 +707,25 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
             .await
             .map_err(RuntimeError::from)?;
         // 共享 reviewer agent 的旧 checkpoint 不得被当前 Job 接管。
-        if !projects::review::job_attempt::recovery_belongs_to_job(
+        let ownership = projects::review::job_attempt::recovery_ownership(
             job,
             reviewer_id,
             &attempts,
+            state,
             &recovery,
+        );
+        if matches!(
+            ownership,
+            projects::review::job_attempt::ReviewerRecovery::Foreign { .. }
         ) {
-            tracing::info!(
+            tracing::warn!(
                 %reviewer_id,
                 job_id = %job.id,
                 source_turn_id = ?recovery.point.source_turn_id,
-                "恢复点不属于当前 Job，放弃接管"
+                "恢复点归属不明或属于其他 Job，禁止在其上重发任务"
             );
-            return Ok(None);
         }
-        Ok(Some(recovery))
+        Ok(ownership)
     }
 
     async fn resume_project_reviewer_turn(

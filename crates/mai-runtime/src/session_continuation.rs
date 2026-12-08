@@ -16,6 +16,21 @@ pub(crate) fn resumable(recovery: &SavedRecovery) -> bool {
         )
 }
 
+/// SDK 记录的真实 input→turn 关系：终态输入以 `Consumed { turn_id }` 记住其执行轮。
+///
+/// 归属判定用它把恢复点的 `source_turn_id` 还原成真实 input，而不是解析 turn 字符串。
+pub(crate) fn input_for_turn(state: &any_agent::AgentState, turn_id: &str) -> Option<String> {
+    let current = state.clone().into_current();
+    current.state.terminal_inputs.iter().find_map(|identity| match &identity.state {
+        any_agent::thread::input::InputState::Consumed { turn_id: consumed, .. }
+            if consumed == turn_id =>
+        {
+            Some(identity.id.clone())
+        }
+        _ => None,
+    })
+}
+
 /// 没有被打断的执行、只有 SDK 已准入输入时驱动队列；用户主动停止过的队列不复活。
 fn drivable_pending(recovery: &SavedRecovery) -> bool {
     !recovery.interrupted_execution && recovery.point.reason != Some(ContinuationReason::UserStop)
