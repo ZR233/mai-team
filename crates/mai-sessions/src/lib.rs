@@ -24,7 +24,7 @@ use uuid::Uuid as AgentId;
 
 pub use archive::{HistoryEffect, HistoryEvent, HistoryPage, HistoryQuery};
 pub use archive::{TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow};
-pub use billing::{BillingBefore, BillingEntry, BillingQuery};
+pub use billing::{BillingBefore, BillingBeforeTurn, BillingEntry, BillingQuery};
 pub use directory::SessionStores;
 pub use lease::{CurrentReceipt, SessionLease};
 pub use read::SessionReadLease;

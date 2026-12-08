@@ -33,19 +33,24 @@ pub(crate) async fn snapshot(
             },
         )
         .await?;
-        // 续跑轮没有受理输入，可直接按 turn 身份定位，无需等待输入出现。
-        let reached_input = match identity {
-            Some(ReviewTurnIdentity::Input(id)) => {
-                page.effects.iter().any(|event| {
-                    event.effect.inputs.iter().any(|change| {
-                        matches!(change, InputChange::Accepted(record) if record.input.id == *id)
-                    })
+        effects.extend(page.effects);
+        // Input 身份回到受理输入所在页；Turn 身份回到该 turn 的首帧（Running）。
+        // 只看最新一页会让长轮次被截断、也会漏掉不在最新页的终态。
+        let reached_identity = match identity {
+            Some(ReviewTurnIdentity::Input(id)) => effects.iter().any(|event| {
+                event.effect.inputs.iter().any(|change| {
+                    matches!(change, InputChange::Accepted(record) if record.input.id == *id)
                 })
+            }),
+            Some(ReviewTurnIdentity::Turn(id)) => {
+                effects.iter().any(|event| {
+                    event.effect.turn.as_ref().is_some_and(|turn| {
+                        turn.turn_id == *id && turn.state == TurnState::Running
+                    })
+                }) || page.next_before_sequence.is_none()
             }
-            Some(ReviewTurnIdentity::Turn(_)) => true,
             None => false,
         };
-        effects.extend(page.effects);
         // 先用 Run 已绑定的 input 找到确切终态轮次，不为每一页重复解码所有候选轮次。
         let terminal = effects.iter().find_map(|event| {
             event.effect.turn.as_ref().filter(|turn| {
@@ -60,7 +65,7 @@ pub(crate) async fn snapshot(
             })
         });
         if let Some(record) = terminal
-            && (reached_input
+            && (reached_identity
                 || page.next_before_sequence.is_none()
                 || effects.iter().any(|event| {
                     event.effect.turn.as_ref().is_some_and(|turn| {
@@ -72,7 +77,7 @@ pub(crate) async fn snapshot(
                 .map_err(|error| SessionStoreError::Invalid(error.to_string()))?;
         }
         match page.next_before_sequence {
-            Some(next) if identity.is_some() && !reached_input => before_sequence = Some(next),
+            Some(next) if identity.is_some() && !reached_identity => before_sequence = Some(next),
             _ => break None,
         }
     };

@@ -188,21 +188,39 @@ impl AgentRuntime {
         let detail =
             projects::review::runs::get_project_review_run(&self.deps.store, project_id, run_id)
                 .await?;
-        let (Some(agent_id), Some(input_id)) = (
+        let (Some(agent_id), Some(identity)) = (
             detail.summary.reviewer_agent_id,
-            detail.summary.accepted_input_id(),
+            projects::review::identity::ReviewTurnIdentity::from_run(&detail.summary),
         ) else {
             return Ok(ReviewInferenceBillingPage {
                 records: Vec::new(),
                 next_before_sequence: None,
             });
         };
-        // 账本以受理输入聚合，可在轮次仍在运行、甚至 Run 未写入 turn_id 时分页。
-        // 旧 Run 则由 accepted_input_id 按原语义读取旧列里的输入 ID。
-        self.session_history
-            .billing_for_input(agent_id, input_id, before_sequence, limit)
-            .await
-            .map_err(RuntimeError::from)
+        // 账本按 Run 的真实身份精确读取：普通轮走受理输入，续跑轮直接走 SDK turn。
+        match identity {
+            projects::review::identity::ReviewTurnIdentity::Input(input_id) => self
+                .session_history
+                .billing_for_input(agent_id, &input_id, before_sequence, limit)
+                .await
+                .map_err(RuntimeError::from),
+            projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
+                let page = self
+                    .session_history
+                    .billing_for_turn(agent_id, &turn_id, before_sequence, limit)
+                    .await
+                    .map_err(RuntimeError::from)?;
+                if !page.records.is_empty() || before_sequence.is_some() {
+                    return Ok(page);
+                }
+                // 旧格式：turn 列里存的是受理输入。只有按输入真能查到记录时才回退，
+                // 新续跑轮两条查询都为空即如实返回空页，不伪造身份。
+                self.session_history
+                    .billing_for_input(agent_id, &turn_id, before_sequence, limit)
+                    .await
+                    .map_err(RuntimeError::from)
+            }
+        }
     }
 
     pub async fn list_project_pull_request_reviews(

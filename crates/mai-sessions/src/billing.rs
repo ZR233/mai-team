@@ -61,6 +61,15 @@ pub struct BillingBefore {
     pub limit: usize,
 }
 
+/// 以 SDK 轮次定位账本分页；续跑轮没有受理输入时使用。
+pub struct BillingBeforeTurn {
+    pub agent_id: AgentId,
+    /// SDK `TurnRecord.turn_id`，不是受理输入。
+    pub turn_id: String,
+    pub before: Option<u64>,
+    pub limit: usize,
+}
+
 impl Default for BillingQuery {
     fn default() -> Self {
         Self {
@@ -151,6 +160,29 @@ pub(super) fn page(layout: &Path, query: BillingQuery) -> Result<Vec<BillingEntr
         Some(id) => statement.query(params![after, limit, id.to_string()])?,
         None => statement.query(params![after, limit])?,
     };
+    decode_entries(&mut rows)
+}
+
+/// 按 SDK 轮次精确分页：账本以 `agent_id + turn_id` 建索引，不经过输入映射。
+pub(super) fn before_turn(layout: &Path, query: BillingBeforeTurn) -> Result<Vec<BillingEntry>> {
+    if !directory_exists(layout)? {
+        return Ok(Vec::new());
+    }
+    reject_legacy_ledger(layout)?;
+    let Some(db) = FORMAT.read(&layout.join(BILLING_FILE))? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = db.prepare(
+        "SELECT l.cursor, l.agent_id, l.inference_id, l.turn_id, l.record FROM ledger l
+         WHERE l.agent_id=?1 AND l.turn_id=?2 AND (?3 IS NULL OR l.cursor<?3)
+         ORDER BY l.cursor DESC LIMIT ?4",
+    )?;
+    let mut rows = statement.query(params![
+        query.agent_id.to_string(),
+        query.turn_id,
+        query.before.map(sqlite_cursor).transpose()?,
+        query.limit.clamp(1, 1001) as i64,
+    ])?;
     decode_entries(&mut rows)
 }
 

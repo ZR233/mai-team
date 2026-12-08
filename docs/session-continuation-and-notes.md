@@ -42,6 +42,10 @@ SDK 对新 turn/input 的合法身份映射以真实 `ContinuationOperation` 为
 
 输入身份与 turn 身份即使底层都是字符串也不可互换。续跑操作返回的 `turn_id` 只能作为真实 turn 保存和查询；`input_id` 仅在 SDK 有真实受理输入事实时记录，无输入的 continuation 不得伪造受理输入。已知实际 turn 后，等待完成、最终回复、历史归档和 timeline 归属应沿同一真实 turn 解析；输入索引只负责从真实 input 找到对应 turn，不能拿 turn 值去匹配 `$.inputId`。所有受影响生产者与消费者一起更新，保留历史持久数据的可读取性，不以宽松猜测掩盖新记录身份错误。
 
+身份在绑定阶段确立；收尾只保留原始身份并更新结果，绝不通过历史 fallback 再推导或回填 `input_id`。`input_id=NULL, turn_id=真实 turn` 是新 continuation 的合法状态，不是旧格式的证据。旧数据隔离仅在有可核验证据证明为旧身份格式时使用；读取错误、历史缺失或无法判定的身份不得自动降级为 legacy 而吞掉。
+
+真实 turn 的历史优先使用 SDK 已有定位能力；需要读 effect 分页时沿 opaque continuation 回溯到该 turn 起点或明确结束，不能固定只查最新一页就声称完整。Live Review timeline 也必须能以真实 turn 绑定，不可把无新输入的活跃续跑显示成“等待输入”。计费列表按 Run 的真实身份选择对应 SDK 查询，不拿 turn 伪装 input；没有公开查询能力时明确报告能力限制，不能返回整个会话账目充当本轮。
+
 正常关停通过 SDK 支持的停止/关停控制面表达 `HostShutdown`，等待必要状态与回执落盘后释放 owner。用户主动停止仍表达 `UserStop`，不得把所有 stop 调用统一改成主机关停。异常退出的恢复识别复用 SDK 的 `ProcessInterrupted` 语义，不自建通用事务日志。
 
 ## 三、Review 接续与外部副作用

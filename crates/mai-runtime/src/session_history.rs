@@ -9,7 +9,10 @@ use billing_projection::project_billing;
 use mai_protocol::{
     AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus,
 };
-use mai_sessions::{BillingBefore, HistoryEffect, HistoryQuery, SessionStoreError, SessionStores};
+use mai_sessions::{
+    BillingBefore, BillingBeforeTurn, BillingEntry, HistoryEffect, HistoryQuery,
+    SessionStoreError, SessionStores,
+};
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
 
 use crate::{Result as RuntimeResult, agent_registry::ResidentAgent};
@@ -63,6 +66,47 @@ impl SessionHistory {
                 limit: limit + 1,
             })
             .await?;
+        project_billing_entries(entries, limit)
+    }
+
+    /// 按 SDK 轮次精确分页：续跑轮没有受理输入，仍读取该轮自己的账本。
+    pub(crate) async fn billing_for_turn(
+        &self,
+        id: AgentId,
+        turn_id: &str,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<ReviewInferenceBillingPage, SessionStoreError> {
+        let limit = limit.clamp(1, 1000);
+        let entries = self
+            .stores
+            .billing_before_turn(BillingBeforeTurn {
+                agent_id: id,
+                turn_id: turn_id.to_owned(),
+                before: before_sequence,
+                limit: limit + 1,
+            })
+            .await?;
+        project_billing_entries(entries, limit)
+    }
+
+    pub(crate) async fn delete(&self, id: AgentId) -> Result<bool, SessionStoreError> {
+        self.stores.delete(id).await
+    }
+
+    pub(crate) async fn close_idle(&self, id: AgentId) -> Result<(), SessionStoreError> {
+        self.stores.close(id).await
+    }
+
+    pub(crate) async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
+        self.stores.shutdown().await
+    }
+}
+
+fn project_billing_entries(
+    entries: Vec<BillingEntry>,
+    limit: usize,
+) -> Result<ReviewInferenceBillingPage, SessionStoreError> {
         let next_before_sequence = (entries.len() > limit).then(|| entries[limit - 1].cursor);
         let mut records = Vec::new();
         for entry in entries.into_iter().take(limit) {
@@ -95,19 +139,6 @@ impl SessionHistory {
             next_before_sequence,
         })
     }
-
-    pub(crate) async fn delete(&self, id: AgentId) -> Result<bool, SessionStoreError> {
-        self.stores.delete(id).await
-    }
-
-    pub(crate) async fn close_idle(&self, id: AgentId) -> Result<(), SessionStoreError> {
-        self.stores.close(id).await
-    }
-
-    pub(crate) async fn shutdown(&self) -> Vec<(AgentId, Arc<SessionStoreError>)> {
-        self.stores.shutdown().await
-    }
-}
 
 /// 从同一读租约查询指定游标之前的提交，保持原生事件的运行代和原始序号。
 pub(crate) async fn effects_before(

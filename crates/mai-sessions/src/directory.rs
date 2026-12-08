@@ -140,6 +140,20 @@ impl SessionStores {
         .await?
     }
 
+    /// 按 SDK 轮次精确分页账本；续跑轮没有受理输入时使用。
+    pub async fn billing_before_turn(
+        &self,
+        query: crate::BillingBeforeTurn,
+    ) -> Result<Vec<BillingEntry>> {
+        let admitted = self.admit().await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admitted = admitted;
+            billing::before_turn(&root, query)
+        })
+        .await?
+    }
+
     /// 按原始账本游标倒序读取一个 Agent 的已保存结算。
     pub async fn billing_before(&self, query: crate::BillingBefore) -> Result<Vec<BillingEntry>> {
         let admitted = self.admit().await?;
