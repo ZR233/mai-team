@@ -683,6 +683,7 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
     async fn saved_project_reviewer_recovery(
         &self,
         reviewer_id: AgentId,
+        job: &mai_protocol::ProjectReviewJobSummary,
     ) -> Result<Option<mai_sessions::SavedRecovery>> {
         let reader = self
             .session_history
@@ -693,9 +694,34 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
             .load_state()
             .await
             .map_err(RuntimeError::from)?;
-        Ok(state
+        let Some(recovery) = state
             .as_ref()
-            .and_then(mai_sessions::SavedRecovery::from_state))
+            .and_then(mai_sessions::SavedRecovery::from_state)
+        else {
+            return Ok(None);
+        };
+        let attempts = self
+            .deps
+            .store
+            .load_project_review_job_attempts(job.id, job.attempt_count)
+            .await
+            .map_err(RuntimeError::from)?;
+        // 共享 reviewer agent 的旧 checkpoint 不得被当前 Job 接管。
+        if !projects::review::job_attempt::recovery_belongs_to_job(
+            job,
+            reviewer_id,
+            &attempts,
+            &recovery,
+        ) {
+            tracing::info!(
+                %reviewer_id,
+                job_id = %job.id,
+                source_turn_id = ?recovery.point.source_turn_id,
+                "恢复点不属于当前 Job，放弃接管"
+            );
+            return Ok(None);
+        }
+        Ok(Some(recovery))
     }
 
     async fn resume_project_reviewer_turn(
@@ -1372,6 +1398,19 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             })?;
         self.reconcile_project_review_submission(&token, &project_summary, intent)
             .await
+    }
+
+    async fn reviewer_recovery_resumable(&self, agent_id: AgentId) -> bool {
+        let Ok(reader) = self.session_history.read(agent_id).await else {
+            return false;
+        };
+        let Ok(state) = reader.load_state().await else {
+            return false;
+        };
+        state
+            .as_ref()
+            .and_then(mai_sessions::SavedRecovery::from_state)
+            .is_some_and(|recovery| crate::session_continuation::resumable(&recovery))
     }
 
     fn cancel_agent_turn(

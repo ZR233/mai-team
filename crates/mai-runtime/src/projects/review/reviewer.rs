@@ -296,6 +296,15 @@ pub(crate) async fn resume_project_reviewer(
             project_revision: context.project_revision.clone(),
         });
     }
+    // 恢复不得对既有冻结卷做 `rm -rf` 重克隆：没有可核对的上下文时明确阻塞并保留现场，
+    // 由持租约方按持久 Job/历史 Run 重建后再接管。新任务初始化走别的入口。
+    if ops.agent_summary(reviewer_id).await?.role == Some(mai_protocol::AgentRole::Reviewer) {
+        return Err(RuntimeError::InvalidInput(format!(
+            "review resume blocked: reviewer `{reviewer_id}` has no attached frozen review context \
+             for job `{job_id}` (PR #{})",
+            request.pr
+        )));
+    }
     let project_revision = ops
         .sync_project_repository_for_review(project_id, target.clone())
         .await?;

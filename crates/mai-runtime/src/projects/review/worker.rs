@@ -213,6 +213,11 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
         job: ProjectReviewJobSummary,
     ) -> impl Future<Output = Result<Option<mai_protocol::ProjectReviewSubmissionReceipt>>> + Send;
 
+    /// 该 reviewer 是否存在仍可接管的 SDK 冷恢复点。
+    ///
+    /// Startup 清理据此把「结束旧 Run」与「取消 SDK 执行」分开：可接管的执行不得被取消。
+    fn reviewer_recovery_resumable(&self, agent_id: AgentId) -> impl Future<Output = bool> + Send;
+
     fn cancel_agent_turn(
         &self,
         agent_id: AgentId,
@@ -1497,6 +1502,10 @@ mod tests {
             _job: ProjectReviewJobSummary,
         ) -> crate::Result<Option<mai_protocol::ProjectReviewSubmissionReceipt>> {
             Ok(None)
+        }
+
+        async fn reviewer_recovery_resumable(&self, _agent_id: Uuid) -> bool {
+            false
         }
 
         async fn cancel_agent_turn(&self, agent_id: Uuid, turn_id: TurnId) -> crate::Result<()> {

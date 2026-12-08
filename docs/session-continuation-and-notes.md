@@ -91,3 +91,22 @@ Review 会话不能由通用 `ensure_thread` 路径无条件启动恢复，否�
 观察真实已有会话的非空历史、恢复原因、operation/turn/attempt 映射、后续事件和完成回执；观察 note 是否仍有未开始容量拒绝、实际工具错误或台账失败。日志只保留必要身份、时间、计数和错误，不输出秘密或私密正文。不为制造证据另发合成模型任务或重复 GitHub Review。
 
 依实际现象局部返修并重建替换。若观察窗口内没有合适活跃会话或 note 调用，明确未覆盖，不伪造已验证续跑。最终独立成员只做静态与实际证据核对，不跑测试；PR 写明 SDK 来源、恢复边界、生产观察、未测试和风险，不自行合并。
+
+## 首次生产观察后确认的宿主接入修正（c99f3e0 之后）
+
+首次替换已实际读入旧 Current 并发起 checkpoint 接管，但执行未完成。源码与新输入记录证明
+`MissingNativeControls` 不是旧工具快照被重放：SDK 使用当前 registry 的 frozen plan 并覆盖保存的
+工具声明；mai 只注册了三个顶层控制，缺 `wait`、`end_turn`，因此所有 Native 请求同样失败。
+
+- **顶层控制**：复用 SDK 的 `WaitControl::prepare()` / `EndTurnControl::prepare()` 与真实实现，
+  在 `turn/tool_sets.rs` 作为顶层 `DirectOnly` 注册，使 frozen plan 恰为
+  `run_code / discover_tools / task / wait / end_turn` 五项。不复制 schema、不写占位实现、
+  不改保存的 modelCall、请求 digest 或计费身份。
+- **恢复准备**：进程内 `ProjectReviewContext` 重启后为空，恢复分支不得据此对既有冻结卷执行
+  `rm -rf /workspace/repo` 或重克隆；缺上下文时明确阻塞并保留现场，由持租约方按持久 Job/历史 Run、
+  SDK source turn 与容器/工作区收据重建后再接管。新任务初始化保持独立边界。
+- **恢复资格**：`saved_project_reviewer_recovery` 携带 Job 上下文，按 `ContinuationPoint.source_turn_id`
+  与该 Job 持久化的 attempt turn 精确比对（另需 PR/reviewer 一致）；外 Job 恢复点不接管、不销毁、
+  不静默重发完整 prompt。
+- **启动清理**：旧 Run 仍如实记为 Interrupted，但对可接管冷 checkpoint 的 reviewer 不主动取消 SDK 执行
+  （`reviewer_recovery_resumable` 判定）；取消装配失败向上传播，不伪装成已取消。
