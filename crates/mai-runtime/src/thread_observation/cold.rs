@@ -51,19 +51,26 @@ pub(super) async fn snapshot(
     summary: AgentSummary,
 ) -> Result<mai_protocol::ThreadSnapshot> {
     let reader = runtime.session_history.read(agent_id).await?;
-    let source = loop {
-        if let Some(latest) = reader.latest_export().await? {
-            break ColdSource::Durable(latest);
-        }
-        let Some(saved) = reader.load_state().await? else {
-            break ColdSource::Uninitialized;
-        };
-        // 只有水位为 0 才能用 Current 投影；读后复核水位，一旦出现提交就重新建立切点，
-        // 不把两代或两种来源的数据混在一起。
-        if reader.durable_through().await? != 0 {
-            continue;
-        }
-        break ColdSource::Checkpoint(Box::new(saved.into_current()));
+    // 持久事实的唯一真相是 archive 的同事务末行：`latest_export` 给出的 `durable_through`
+    // 就是该末行 cursor。Slot 水位只是“数据可能前进”的唤醒信号，不能在这里当第二份存储
+    // 真相，也不能用它反推“存在提交”。
+    let source = match reader.latest_export().await? {
+        Some(latest) => ColdSource::Durable(latest),
+        None => match reader.load_state().await? {
+            // 没有末行、也没有 Current：只剩产品实体元数据。
+            None => ColdSource::Uninitialized,
+            Some(saved) => {
+                // Current 与 archive 是两份独立持久文件：读 Current 期间可能刚好落盘一笔
+                // 真实提交。用同事务末行复核一次基线（一次，不是重试循环）；出现末行就改用
+                // 该持久切面，不把暂停投影建在已有提交之上。
+                match reader.latest_export().await? {
+                    Some(latest) => ColdSource::Durable(latest),
+                    // 复核后仍无末行：这是水位为 0 的暂停投影；此后的提交由订阅的持久通知
+                    // 唤醒并重新建立基线，不在这里猜测或空转。
+                    None => ColdSource::Checkpoint(Box::new(saved.into_current())),
+                }
+            }
+        },
     };
     match source {
         ColdSource::Durable(latest) => durable_snapshot(runtime, agent_id, summary, latest).await,

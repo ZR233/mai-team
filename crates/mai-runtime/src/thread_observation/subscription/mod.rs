@@ -52,7 +52,7 @@ struct LiveSource {
 enum Wake {
     Cancelled,
     Durable(bool),
-    Publication(std::result::Result<bool, watch::error::RecvError>),
+    Publication(std::result::Result<(), watch::error::RecvError>),
     Committed(std::result::Result<Option<AgentCommittedEvent>, EventReadError>),
     View(Option<Arc<CoreThreadSnapshot>>),
 }
@@ -69,7 +69,7 @@ pub struct MaiThreadEventSubscription {
     thread_id: String,
     lifecycle: tokio_util::sync::CancellationToken,
     validator: ThreadUpdateValidator,
-    publication: watch::Receiver<Option<AgentId>>,
+    publication: watch::Receiver<()>,
     durable: DurableSubscription,
     durable_open: bool,
     publication_open: bool,
@@ -224,8 +224,8 @@ impl MaiThreadEventSubscription {
                     }
                 }
                 Wake::Publication(result) => match result {
-                    Ok(true) => self.reselect(Reselect::Publication).await,
-                    Ok(false) => Ok(()),
+                    // 电平失效通知：不按身份过滤，同代/换代由真实 registry 状态判断。
+                    Ok(()) => self.reselect(Reselect::Publication).await,
                     Err(_) => {
                         self.publication_open = false;
                         Ok(())
@@ -272,7 +272,6 @@ impl MaiThreadEventSubscription {
                 }
                 result = publication_wait(
                     &mut self.publication,
-                    self.agent_id,
                     self.publication_open,
                 ) => Wake::Publication(result),
                 event = live.events.next() => Wake::Committed(event),
@@ -286,7 +285,6 @@ impl MaiThreadEventSubscription {
                 }
                 result = publication_wait(
                     &mut self.publication,
-                    self.agent_id,
                     self.publication_open,
                 ) => Wake::Publication(result),
             },
@@ -302,18 +300,16 @@ async fn durable_wait(durable: &mut DurableSubscription, open: bool) -> bool {
     durable.changed().await
 }
 
-/// 等待发布代变化，并报告它是否属于该 Agent；通道关闭后挂起。
+/// 等待下一次发布状态变化；通道关闭后挂起。
+///
+/// 这是电平触发的失效通知，不携带身份：任何变化都唤醒，同代/换代由
+/// [`Reselect::Publication`] 重读 registry 判断，避免按最后一次变化的身份漏掉自己。
 async fn publication_wait(
-    publication: &mut watch::Receiver<Option<AgentId>>,
-    agent_id: AgentId,
+    publication: &mut watch::Receiver<()>,
     open: bool,
-) -> std::result::Result<bool, watch::error::RecvError> {
+) -> std::result::Result<(), watch::error::RecvError> {
     if !open {
-        return std::future::pending::<std::result::Result<bool, watch::error::RecvError>>().await;
+        return std::future::pending::<std::result::Result<(), watch::error::RecvError>>().await;
     }
-    publication.changed().await?;
-    Ok(publication
-        .borrow_and_update()
-        .as_ref()
-        .is_some_and(|changed| *changed == agent_id))
+    publication.changed().await
 }

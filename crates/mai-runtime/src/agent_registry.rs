@@ -100,7 +100,8 @@ struct Registry {
     state: Mutex<State>,
     changed: Notify,
     /// 发布代变化：某 Agent 的完整发布上线或撤销。它只做通知，不是第二份 owner 注册表。
-    publication: watch::Sender<Option<AgentId>>,
+    /// 发布状态可能变化的电平信号；不携带身份，读者必须重读目标 Agent 的真实状态。
+    publication: watch::Sender<()>,
 }
 
 impl Default for Registry {
@@ -108,7 +109,7 @@ impl Default for Registry {
         Self {
             state: Mutex::default(),
             changed: Notify::new(),
-            publication: watch::channel(None).0,
+            publication: watch::channel(()).0,
         }
     }
 }
@@ -207,7 +208,7 @@ impl AgentRegistry {
             }
             drop(state);
             if published {
-                let _ = reservation.registry.publication.send_replace(Some(id));
+                let _ = reservation.registry.publication.send_replace(());
             }
             drop(reservation);
             result
@@ -281,8 +282,11 @@ impl AgentRegistry {
         })
     }
 
-    /// 登记发布代变化；读者在建立基线之前订阅，之后按真实来源重新观察。
-    pub(crate) fn subscribe_publication(&self) -> watch::Receiver<Option<AgentId>> {
+    /// 登记发布状态可能变化；读者在建立基线之前订阅，之后重读目标 Agent 的真实发布状态。
+    ///
+    /// 这是电平触发的失效通知，不携带“哪个 Agent 变了”：两次唤醒之间的多次变化可以合并，
+    /// 但任何一次变化都必须让读者重查自己的目标，不能按最后一次变化的身份过滤。
+    pub(crate) fn subscribe_publication(&self) -> watch::Receiver<()> {
         self.0.publication.subscribe()
     }
 
@@ -300,7 +304,7 @@ impl AgentRegistry {
             Arc::clone(&slot.entry)
         };
         // 先通知观察者发布已撤销，再开始真正的关闭。
-        let _ = self.0.publication.send_replace(Some(id));
+        let _ = self.0.publication.send_replace(());
         let _close = entry.close.lock().await;
         entry.agent.close().await?;
         let mut state = self.0.state();

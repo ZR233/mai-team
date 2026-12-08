@@ -508,11 +508,11 @@ impl AgentRuntime {
                             durable_open = false;
                         }
                     }
-                    result = publication_changed(&mut publications, agent_id), if publications_open => {
+                    result = publication_changed(&mut publications), if publications_open => {
                         match result {
-                            // 发布代变化：旧端口不再代表当前 owner，重新观察。
-                            Ok(true) => ended = true,
-                            Ok(false) => {}
+                            // 全局发布信号只是失效通知：任何变化都要重查目标 Agent 的真实
+                            // 状态，不能按最后一次变化的身份过滤，否则会漏掉被覆盖的发布。
+                            Ok(()) => ended = true,
                             Err(_) => publications_open = false,
                         }
                     }
@@ -629,19 +629,15 @@ fn live_turn_failure(
     Ok(())
 }
 
-/// 等待下一次发布状态变化，并报告它是否属于该 Agent。
+/// 等待下一次发布状态变化。
 ///
-/// 通知只携带变更身份，真实运行代与基线仍从 registry 端口读取；这样等待方不会把一次全局
-/// 唤醒误当成目标 owner 换代。
+/// 通道是电平触发的失效通知，不携带身份：任何变化都返回，由调用方重读目标 Agent 的真实
+/// registry 状态。按“最后一次变化的 AgentId”过滤，会在两次唤醒之间被其他 Agent 覆盖时
+/// 漏掉目标自己的发布，只能靠 feed EOF 收敛。
 async fn publication_changed(
-    publications: &mut tokio::sync::watch::Receiver<Option<AgentId>>,
-    agent_id: AgentId,
-) -> std::result::Result<bool, tokio::sync::watch::error::RecvError> {
-    publications.changed().await?;
-    Ok(publications
-        .borrow_and_update()
-        .as_ref()
-        .is_some_and(|changed| *changed == agent_id))
+    publications: &mut tokio::sync::watch::Receiver<()>,
+) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+    publications.changed().await
 }
 
 /// 持久切面中该输入是否已被显式丢弃。
