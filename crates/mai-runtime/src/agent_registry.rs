@@ -7,10 +7,13 @@ use std::{
 
 use any_agent::{
     AgentHost,
-    thread::{ThreadLifecycle, input::InputDriverOptions},
+    thread::{
+        AgentSnapshot, ThreadLifecycle, ThreadSubscription, current::RuntimeEpoch,
+        input::InputDriverOptions,
+    },
 };
 use mai_protocol::AgentId;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{Result, RuntimeError};
 
@@ -48,6 +51,21 @@ impl From<RuntimeError> for AgentLaunchFailure {
     }
 }
 
+/// 一代完整发布 owner 的生命周期中立只读端口。
+///
+/// 只在 setup/tools/projection 全部完成并发布后可取得。它只携带运行代、真实持久基线、
+/// `observe()` 的原子视图与每订阅独立的合并快照流；不携带 [`AgentHost`]、resident、
+/// storage 或 Session 写租约，因此读端可以安全地把它带出 registry 的控制区。旧 owner
+/// 关闭后流自然结束，读端既不拥有它的关闭权，也不会延长它的生命。
+pub(crate) struct PublishedObservation {
+    pub(crate) epoch: RuntimeEpoch,
+    pub(crate) history_base: u64,
+    /// `AgentHost::observe()` 的原子视图；其游标与快照来自同一发布边界。
+    pub(crate) snapshot: AgentSnapshot,
+    /// 同一代的合并实时快照流；每次调用都新建一个独立游标。
+    pub(crate) subscription: ThreadSubscription,
+}
+
 struct Entry {
     agent: ResidentAgent,
     close: tokio::sync::Mutex<()>,
@@ -56,6 +74,8 @@ struct Entry {
 struct ResidentSlot {
     entry: Arc<Entry>,
     published: bool,
+    /// 该发布代的真实持久基线；由已构造 resident 的既有 storage 复制，读端不再持 storage。
+    history_base: u64,
 }
 
 #[derive(Default)]
@@ -65,10 +85,21 @@ struct State {
     entries: BTreeMap<AgentId, ResidentSlot>,
 }
 
-#[derive(Default)]
 struct Registry {
     state: Mutex<State>,
     changed: Notify,
+    /// 发布代变化：某 Agent 的完整发布上线或撤销。它只做通知，不是第二份 owner 注册表。
+    publication: watch::Sender<Option<AgentId>>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Notify::new(),
+            publication: watch::channel(None).0,
+        }
+    }
 }
 
 impl Registry {
@@ -144,6 +175,12 @@ impl AgentRegistry {
                     false,
                 ),
             };
+            let history_base = agent.as_ref().map_or(0, |agent| {
+                agent
+                    .storage
+                    .as_ref()
+                    .map_or(0, |lease| lease.history_base())
+            });
             if let Some(agent) = agent {
                 state.entries.insert(
                     id,
@@ -153,10 +190,14 @@ impl AgentRegistry {
                             close: tokio::sync::Mutex::new(()),
                         }),
                         published,
+                        history_base,
                     },
                 );
             }
             drop(state);
+            if published {
+                let _ = reservation.registry.publication.send_replace(Some(id));
+            }
             drop(reservation);
             result
         })
@@ -180,6 +221,34 @@ impl AgentRegistry {
             .map(|slot| slot.entry.agent.clone())
     }
 
+    /// 只读取得当前完整发布代的观察端口；半装配、已撤销发布或非 Open 一律不暴露。
+    ///
+    /// 同步阶段只在 registry 的发布快照上取数：调用方拿到的是运行代、真实持久基线、
+    /// `observe()` 的原子视图和一个独立快照流，返回后不再引用 `AgentHost`。
+    pub(crate) fn observe_published(&self, id: AgentId) -> Option<PublishedObservation> {
+        let state = self.0.state();
+        if state.closing {
+            return None;
+        }
+        let slot = state.entries.get(&id)?;
+        if !slot.published || slot.entry.agent.handle.snapshot().lifecycle != ThreadLifecycle::Open
+        {
+            return None;
+        }
+        let (snapshot, _events) = slot.entry.agent.handle.observe();
+        Some(PublishedObservation {
+            epoch: slot.entry.agent.handle.runtime_epoch(),
+            history_base: slot.history_base,
+            snapshot,
+            subscription: slot.entry.agent.handle.subscribe(),
+        })
+    }
+
+    /// 登记发布代变化；读者在建立基线之前订阅，之后按真实来源重新观察。
+    pub(crate) fn subscribe_publication(&self) -> watch::Receiver<Option<AgentId>> {
+        self.0.publication.subscribe()
+    }
+
     /// 关闭成功后释放身份。失败的实例保持隐藏，并允许后续关闭重试。
     pub(crate) async fn close(&self, id: AgentId) -> Result<()> {
         let entry = {
@@ -193,6 +262,8 @@ impl AgentRegistry {
             slot.published = false;
             Arc::clone(&slot.entry)
         };
+        // 先通知观察者发布已撤销，再开始真正的关闭。
+        let _ = self.0.publication.send_replace(Some(id));
         let _close = entry.close.lock().await;
         entry.agent.close().await?;
         let mut state = self.0.state();

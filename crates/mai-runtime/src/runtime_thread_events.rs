@@ -7,9 +7,9 @@ use any_agent::thread::{
     ThreadSubscription as CoreThreadSubscription, TurnState,
 };
 use mai_protocol::{
-    AgentId, AgentResourceState, AgentSummary, ThreadContextDisposition, ThreadNotification,
-    ThreadNotificationEnvelope, ThreadSnapshot, ThreadSubscriptionUpdate, ThreadTurnHistory,
-    ThreadTurnPage, Turn,
+    AgentId, AgentResourceState, AgentSummary, ThreadActiveTurnObservation,
+    ThreadContextDisposition, ThreadNotification, ThreadNotificationEnvelope, ThreadObservation,
+    ThreadSnapshot, ThreadSubscriptionUpdate, ThreadTurnHistory, ThreadTurnPage, Turn,
 };
 use mai_sessions::{HistoryEffect, HistoryEvent, HistoryQuery, SessionLease};
 use tokio::sync::watch;
@@ -71,7 +71,7 @@ struct SubscriptionState {
     /// 已投递通知的水位；首帧后等于权威快照的 revision。
     revision: u64,
     /// 广播生命周期标识；一次订阅内固定。
-    epoch: u64,
+    epoch: String,
 }
 
 /// 当前读连接最后宣布的归档水位。归档发布进度与通知投递进度各自推进。
@@ -189,9 +189,24 @@ impl MaiThreadEventSubscription {
     }
 
     async fn project(&self, state: &CoreThreadSnapshot, base: u64) -> Result<ThreadSnapshot> {
+        let observation = ThreadObservation::Live {
+            epoch: self.state.epoch.clone(),
+            durable_through: self.archive.published().unwrap_or(0),
+        };
+        self.project_observed(state, base, &observation).await
+    }
+
+    /// 用指定来源投影一帧。重连回放属于持久切面，不能用当前 owner 的 live 来源冒充。
+    async fn project_observed(
+        &self,
+        state: &CoreThreadSnapshot,
+        base: u64,
+        observation: &ThreadObservation,
+    ) -> Result<ThreadSnapshot> {
         let summary = self.agent.summary.read().await.clone();
         let active_mcp_servers = self.agent.active_mcp_servers.read().await;
-        let snapshot = project_thread_snapshot(&summary, state, &active_mcp_servers)?;
+        let snapshot =
+            project_thread_snapshot(&summary, state, observation, Some(&active_mcp_servers))?;
         translate_snapshot(snapshot, base)
     }
 
@@ -336,7 +351,7 @@ impl MaiThreadEventSubscription {
             let revision = self.state.revision.saturating_add(1);
             let envelope = ThreadNotificationEnvelope::new(
                 thread_id.to_owned(),
-                self.state.epoch,
+                self.state.epoch.clone(),
                 self.state.revision,
                 revision,
                 mai_protocol::now().timestamp(),
@@ -392,7 +407,7 @@ impl AgentRuntime {
         let resident = self.ensure_thread(product_agent_id).await?;
         ensure_live_canonical_thread(&thread_id, &resident.handle.snapshot())?;
         let inner = resident.handle.subscribe();
-        let epoch = connection_epoch(resident.handle.runtime_epoch());
+        let epoch = resident.handle.runtime_epoch().to_string();
         let published = match &resident.storage {
             Some(lease) => Some(lease.subscribe_history_published().await?),
             None => None,
@@ -450,7 +465,14 @@ impl AgentRuntime {
                 .ok_or_else(|| RuntimeError::InvalidInput("重连游标早于 SDK 序号".into()))?;
             subscription.initial = Some(
                 subscription
-                    .project(&event.export.state, epoch_base)
+                    .project_observed(
+                        &event.export.state,
+                        epoch_base,
+                        &ThreadObservation::Durable {
+                            epoch: event.runtime_epoch.to_string(),
+                            durable_through: after,
+                        },
+                    )
                     .await?,
             );
             subscription.history_cursor = after;
@@ -458,41 +480,27 @@ impl AgentRuntime {
         Ok(subscription)
     }
 
-    /// 读取一个产品 Thread 的 authoritative snapshot。
+    /// 读取一个产品 Thread 的权威快照；来源由统一观察视图决定。
+    ///
+    /// 这条纯读链不启动执行 owner，也不要求容器/MCP 已装配：冷态读 archive 切面或 Current
+    /// 投影，无事实时只陈述产品实体元数据。
     pub async fn thread_snapshot(self: &Arc<Self>, thread_id: String) -> Result<ThreadSnapshot> {
         let product_agent_id = parse_thread_agent_id(&thread_id)?;
-        let agent = self.agent(product_agent_id).await?;
-        let summary = agent.summary.read().await.clone();
-        ensure_readable_product_thread(&summary)?;
-        let resident = self.ensure_thread(product_agent_id).await?;
-        let state = resident.handle.snapshot();
-        ensure_live_canonical_thread(&thread_id, &state)?;
-        let active_mcp_servers = agent.active_mcp_servers.read().await;
-        let snapshot = project_thread_snapshot(&summary, &state, &active_mcp_servers)?;
-        translate_snapshot(
-            snapshot,
-            resident
-                .storage
-                .as_ref()
-                .map_or(0, |lease| lease.history_base()),
-        )
+        Ok(self.observe_thread_read(product_agent_id).await?.snapshot)
     }
 
     /// 将 SDK 的当前 Turn 与已经落盘的历史组成运行中聊天。
+    ///
+    /// 只有 live 来源才提供完整载荷；非 live 来源返回 `history: None`，不把“当前不可观察”
+    /// 当成“实时确认无活动轮”。
     pub async fn active_thread_turn_history(
         self: &Arc<Self>,
         agent_id: AgentId,
-    ) -> Result<Option<ThreadTurnHistory>> {
-        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
-        let Some(turn) = snapshot.active_turn else {
-            return Ok(None);
-        };
-        self.read_active_turn_history(agent_id, turn)
-            .await
-            .map(Some)
+    ) -> Result<ThreadActiveTurnObservation> {
+        self.active_turn_read(agent_id).await
     }
 
-    async fn read_active_turn_history(
+    pub(crate) async fn read_active_turn_history(
         &self,
         agent_id: AgentId,
         turn: Turn,
@@ -607,7 +615,8 @@ impl AgentRuntime {
     ) -> Result<Option<ThreadTurnHistory>> {
         match identity {
             crate::projects::review::ReviewTurnIdentity::Turn(turn_id) => {
-                self.completed_thread_turn(agent_id, Some(turn_id.as_str())).await
+                self.completed_thread_turn(agent_id, Some(turn_id.as_str()))
+                    .await
             }
             crate::projects::review::ReviewTurnIdentity::Input(input_id) => {
                 let agent = self.agent(agent_id).await?;
@@ -686,13 +695,6 @@ pub(crate) fn translate_snapshot(
             .transpose()?;
     }
     Ok(snapshot)
-}
-
-fn connection_epoch(epoch: any_agent::thread::current::RuntimeEpoch) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::hash::DefaultHasher::new();
-    epoch.hash(&mut hash);
-    hash.finish() & ((1_u64 << 53) - 1)
 }
 
 fn validate_commit_cut(

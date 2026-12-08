@@ -302,8 +302,9 @@ pub enum ThreadSubscriptionUpdate {
 
 /// 一次 active-turn 读取的真实观察结果。
 ///
-/// `turn` 只在 `live` 来源下作为当前活跃轮提供；非 live 来源一律为 `None`，
-/// 调用方不得据此推断 execution 已结束。
+/// `history` 只在 `live` 来源下作为当前活跃轮的完整载荷提供（`turn`、`items` 与
+/// `context_disposition` 一次给全）；非 live 来源一律为 `None`，调用方不得据此推断
+/// execution 已结束，也不得把“当前不可观察”当成“实时确认无活动轮”。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -311,7 +312,7 @@ pub struct ThreadActiveTurnObservation {
     pub observation: ThreadObservation,
     #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<Turn>,
+    pub history: Option<ThreadTurnHistory>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

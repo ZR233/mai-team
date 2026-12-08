@@ -131,7 +131,6 @@ impl SessionStores {
     pub async fn read(&self, id: AgentId) -> Result<SessionReadLease> {
         let service = self.admit().await?;
         let slot = self.slot(id);
-        let published = Arc::clone(&slot.published);
         let agent = Arc::clone(&slot.access).read_owned().await;
         let paths = self.paths(id);
         tokio::task::spawn_blocking(move || {
@@ -139,11 +138,11 @@ impl SessionStores {
             // 读端在 writer 出现前也能拿到真实水位：存在会话时用同一次冷读播种，
             // 不存在时不产生任何目录、数据库或锁文件之外的状态。
             if file.is_some() {
-                published.advance(archive::durable_through(&paths)?);
+                slot.published.advance(archive::durable_through(&paths)?);
             }
             Ok(SessionReadLease {
                 paths,
-                published,
+                slot,
                 guard: Arc::new(ReadGuard {
                     _service: service,
                     _agent: agent,

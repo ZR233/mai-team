@@ -63,6 +63,7 @@ mod skills;
 mod state;
 mod tasks;
 mod thread_host;
+mod thread_observation;
 mod thread_projection;
 mod thread_resources;
 mod thread_subscriptions;

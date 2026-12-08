@@ -42,9 +42,11 @@ archive 水位大于零却找不到对应切面、格式/锁/校验错误等仍�
 
 `ThreadSnapshot` 新增必需 `observation`。schemaVersion 递增一版，Rust 生产者、TS 生成物、严格校验器与 reducer 同步更新，不保留双版本解析或兼容兜底。
 
-`AgentDetail` 增加同一 `observation`，其 thread 元数据与 usage 来自同一读视图。active-turn 返回 `ThreadActiveTurnObservation { observation, turn? }`，不把“当前不可观察”与“实时已确认无活动轮”混为一谈。
+`AgentDetail` 增加同一 `observation`，其 thread 元数据与 usage 来自同一读视图。active-turn 返回 `ThreadActiveTurnObservation { observation, history? }`；`history` 保留原 `ThreadTurnHistory` 的完整 `turn`、`items`、`context_disposition` 载荷，不缩成 `Option<Turn>`。不把“当前不可观察”与“实时已确认无活动轮”混为一谈。
 
 所有内部调用方也须适配：不能把 `Unobserved`、冷态 `active_turn=None` 或新响应中的缺失值当作 execution 已结束。执行等待/取消收尾使用已有 SDK 执行控制和持久终态原语，不经公共读 DTO 猜测业务完成；不因读取无实时源而重建执行 owner。
+
+执行等待的完成条件直接来自既有 `completed_thread_turn_by_identity` / `SessionReadLease::completed_turn` 的真实持久终态。Input 与 Turn 两类身份均先查终态，不能以 `snapshot.turns` 中仍有该 turn 或存在 input_id 为查询门槛；新 SDK 的活动窗口只保留 Running，恢复 turn 结束后消失不是 Unknown，也不能凭消失直接成功。先登记持久提交通知，再查终态，并在 SDK 观察或持久提交通知到达后重查，避免 SDK 终态已发布而 SQLite 尚未落盘时错过最后一次提交。Input 的显式丢弃/拒绝与执行终态分开，Consumed 不等于执行完成；保留真实错误、取消和存储失败语义。实际终态让原 await 自然返回、进入既有 finish_attempt 并结束 heartbeat，不手工补 Run、不凭 receipt 强标成功、不依赖租约过期扫描。
 
 给 `ThreadStatus` 增加 `Unobserved`：非 live 来源使用该状态，UI 根据来源显示“尚无观察数据”或“尚未连接实时状态”，而非默认 Idle。live 保留现有真实 SDK 状态投影。冷态不把物理 owner 的 preserve-close 映射成逻辑会话归档：对仍存在的实体，不因历史 SDK lifecycle=Closed 设置 archived=true；实际删除/归档事实仍按产品自身约束处理。
 

@@ -8,7 +8,7 @@ use futures::Stream;
 use serde::Deserialize;
 
 use mai_protocol::{
-    AgentId, SendMessageRequest, SendMessageResponse, ThreadSnapshot, ThreadTurnHistory,
+    AgentId, SendMessageRequest, SendMessageResponse, ThreadActiveTurnObservation, ThreadSnapshot,
     ThreadTurnPage,
 };
 
@@ -99,7 +99,7 @@ pub(crate) async fn get_timeline_detail(
 pub(crate) async fn get_active_thread_turn(
     State(state): State<Arc<AppState>>,
     Path(thread_id): Path<String>,
-) -> Result<Json<Option<ThreadTurnHistory>>, ApiError> {
+) -> Result<Json<ThreadActiveTurnObservation>, ApiError> {
     let agent_id = AgentId::parse_str(&thread_id).map_err(|error| ApiError {
         status: StatusCode::BAD_REQUEST,
         message: format!("invalid product Thread id `{thread_id}`: {error}"),

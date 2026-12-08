@@ -12,7 +12,7 @@ use crate::{Result, RuntimeError};
 /// 都表示订阅会拼出一个有洞的视图，因此直接失败而不是继续降级。
 #[derive(Debug, Default)]
 pub(crate) struct ThreadUpdateValidator {
-    epoch: Option<u64>,
+    epoch: Option<String>,
     revision: Option<u64>,
 }
 
@@ -57,13 +57,13 @@ impl ThreadUpdateValidator {
         }
         if matches!(envelope.notification, ThreadNotification::Lagged { .. }) {
             // lagged 帧携带新的 epoch 与水位，客户端据此重同步而不是继续拼接。
-            self.epoch = Some(envelope.epoch);
+            self.epoch = Some(envelope.epoch.clone());
             self.revision = Some(envelope.revision);
             return Ok(());
         }
-        match self.epoch {
-            None => self.epoch = Some(envelope.epoch),
-            Some(epoch) if epoch == envelope.epoch => {}
+        match &self.epoch {
+            None => self.epoch = Some(envelope.epoch.clone()),
+            Some(epoch) if epoch == &envelope.epoch => {}
             Some(epoch) => {
                 return invalid_thread_update(format!(
                     "epoch changed from {epoch} to {}",

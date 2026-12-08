@@ -104,6 +104,19 @@ impl<T> Default for HistoryPage<T> {
     }
 }
 
+/// 一次一致的最新提交切面。
+///
+/// `cursor` 与 `durable_through` 来自同一条末行查询：宿主持久游标按提交顺序连续分配，
+/// 末行游标就是同一读事务的 durable 水位。`export.state` 是 SDK 自己导出的持久切面，
+/// 不是当前实时状态，也不能代替 `Current`。
+#[derive(Debug, Clone)]
+pub struct LatestExport {
+    pub cursor: u64,
+    pub durable_through: u64,
+    pub runtime_epoch: RuntimeEpoch,
+    pub export: Arc<HistoryExport>,
+}
+
 pub(super) fn initialize(paths: &Paths) -> Result<u64> {
     let db = FORMAT.create(&paths.archive())?;
     watermark(&db)
@@ -250,6 +263,49 @@ pub(super) fn history_effects(
     query: HistoryQuery,
 ) -> Result<HistoryPage<HistoryEffect>> {
     read_history(paths, query, "", |_, event| Ok(event))
+}
+
+/// 在单条末行查询中读取最新已提交切面。
+///
+/// 不需要先读水位再按范围取页：两条查询之间可能有新提交，导致 `freshness` 与切面不一致。
+/// 末行游标由 `ORDER BY cursor DESC LIMIT 1` 与读事务同时固定，因此它就是这一刀的水位。
+/// 没有会话文件或没有提交时返回 `None`；格式、归属或序号损坏向上报错，不降级成空切面。
+pub(super) fn latest_export(paths: &Paths) -> Result<Option<LatestExport>> {
+    let Some(mut db) = FORMAT.read(&paths.archive())? else {
+        return Ok(None);
+    };
+    let tx = db.transaction()?;
+    let mut statement = tx.prepare(
+        "SELECT cursor, runtime_epoch, sequence, effect, view FROM events
+        ORDER BY cursor DESC LIMIT 1",
+    )?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let cursor = read_cursor(row.get(0)?)?;
+    let epoch: String = row.get(1)?;
+    let sequence = read_cursor(row.get(2)?)?;
+    let effect: ThreadEffectBatch =
+        serde_json::from_slice(row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?)?;
+    let state: ThreadSnapshot =
+        serde_json::from_slice(row.get_ref(4)?.as_blob().map_err(rusqlite::Error::from)?)?;
+    if effect.thread_id != paths.id.to_string()
+        || effect.sequence != sequence
+        || state.commit_sequence != effect.sequence
+    {
+        return Err(invalid("归档中的 History 顺序或归属不符"));
+    }
+    Ok(Some(LatestExport {
+        cursor,
+        durable_through: cursor,
+        runtime_epoch: epoch.parse()?,
+        export: Arc::new(HistoryExport {
+            effect: Arc::new(effect),
+            state,
+            output_claim: None,
+        }),
+    }))
 }
 
 fn read_history<T>(

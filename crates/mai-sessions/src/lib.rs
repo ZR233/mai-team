@@ -23,11 +23,13 @@ use any_agent::{CurrentError, ThreadError};
 use uuid::Uuid as AgentId;
 
 pub use archive::{HistoryEffect, HistoryEvent, HistoryPage, HistoryQuery};
-pub use archive::{TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow};
+pub use archive::{
+    LatestExport, TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow,
+};
 pub use billing::{BillingBefore, BillingBeforeTurn, BillingEntry, BillingQuery};
 pub use directory::SessionStores;
 pub use lease::{CurrentReceipt, SessionLease};
-pub use read::{LatestExport, SessionReadLease};
+pub use read::{DurableSubscription, SessionReadLease};
 pub use recovery::SavedRecovery;
 
 /// 与宿主集成的存储协议版本。SDK 的 Current schema 版本由 SDK 自行验证。
