@@ -166,8 +166,8 @@ impl AgentRuntime {
                 "cancel requires a live control owner for agent `{agent_id}`; no owner is resident"
             )));
         };
-        resident.handle.cancel_running_turn(turn_id).await?;
-        Ok(())
+        // 同一身份感知流程：命中的运行轮按 turn 中断，未消费的受理输入按 input 丢弃。
+        crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await
     }
 
     pub async fn delete_agent(&self, agent_id: AgentId) -> Result<()> {

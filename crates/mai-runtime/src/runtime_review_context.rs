@@ -33,7 +33,11 @@ impl AgentRuntime {
         let project = self.project(project_id).await?;
         let repo_sync_guard = project.repo_sync_lock.lock().await;
         let preparation = self
-            .create_project_review_repository_view(project_id, &repository_view)
+            .create_project_review_repository_view(
+                project_id,
+                &repository_view,
+                ReviewSnapshotPolicy::CreateIfAbsent,
+            )
             .await?;
         drop(repo_sync_guard);
         repository_view.base_sha = preparation.base_sha.clone();
@@ -277,16 +281,58 @@ impl AgentRuntime {
         }
     }
 
+    /// 重启后按持久事实重建冻结上下文。
+    ///
+    /// 只读存活快照（`ExistingOnly`）：缺快照直接失败并保留现场，绝不创建、清理或重克隆。
+    /// `base_sha` 以快照真实 detached HEAD 为真值，默认分支名只作标签。
+    pub(super) async fn restore_project_review_context_from_snapshot(
+        &self,
+        job_id: Uuid,
+        project_id: ProjectId,
+        target: projects::review::target::ResolvedProjectReviewTarget,
+        reviewer_id: AgentId,
+    ) -> Result<Arc<ProjectReviewContext>> {
+        let agent = self.agent(reviewer_id).await?;
+        let summary = agent.summary.read().await.clone();
+        if summary.review_run_id != Some(job_id) {
+            return Err(RuntimeError::InvalidInput(format!(
+                "reviewer `{reviewer_id}` is bound to run {:?}, not to job `{job_id}`",
+                summary.review_run_id
+            )));
+        }
+        let project = self.project(project_id).await?;
+        let branch = project.summary.read().await.branch.clone();
+        let view = ProjectRepositoryView::for_job(
+            project_cache_volume(&project_id.to_string()),
+            job_id,
+            String::new(),
+        );
+        let preparation = self
+            .create_project_review_repository_view(
+                project_id,
+                &view,
+                ReviewSnapshotPolicy::ExistingOnly,
+            )
+            .await?;
+        let revision = projects::workspace::ProjectRepositoryRevision {
+            branch,
+            base_sha: preparation.base_sha,
+        };
+        self.prepare_project_review_context(project_id, job_id, target, revision)
+            .await
+    }
+
     async fn create_project_review_repository_view(
         &self,
         project_id: ProjectId,
         view: &ProjectRepositoryView,
+        policy: ReviewSnapshotPolicy,
     ) -> Result<ReviewSnapshotPreparation> {
         let output = self
             .capture_project_repository_command(
                 project_id,
                 &view.volume,
-                &create_review_snapshot_command(view),
+                &create_review_snapshot_command(view, policy),
                 "review snapshot creation",
             )
             .await?;
@@ -631,13 +677,37 @@ struct ReviewSnapshotPreparation {
     created: bool,
 }
 
-fn create_review_snapshot_command(view: &ProjectRepositoryView) -> String {
+/// 冻结快照入口策略。
+///
+/// `CreateIfAbsent` 是新任务初始化；恢复必须用 `ExistingOnly`：只校验并回吐存活快照的
+/// 原始 SHA，缺目录直接失败，绝不走会 `worktree add` 的创建分支。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewSnapshotPolicy {
+    CreateIfAbsent,
+    ExistingOnly,
+}
+
+fn create_review_snapshot_command(view: &ProjectRepositoryView, policy: ReviewSnapshotPolicy) -> String {
     let snapshot = shell_quote_word(&view.workspace_path());
     let base_sha = shell_quote_word(&view.base_sha);
+    let absent = match policy {
+        ReviewSnapshotPolicy::CreateIfAbsent => r#"test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{commit}")" = "$base_sha"
+mkdir -p "$(dirname "$snapshot")"
+git --git-dir=/workspace/repo.git worktree prune
+git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha" >&2
+test "$(git -C "$snapshot" rev-parse HEAD)" = "$base_sha"
+test -z "$(git -C "$snapshot" status --porcelain)"
+printf 'created %s\n' "$base_sha"
+"#,
+        ReviewSnapshotPolicy::ExistingOnly => r#"printf '%s\n' 'frozen review snapshot is missing' >&2
+exit 1
+"#,
+    };
     format!(
         r#"set -eu
 snapshot={snapshot}
 base_sha={base_sha}
+absent_tail={absent_tail}
 test "$(git --git-dir=/workspace/repo.git rev-parse --is-bare-repository)" = true
 if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
     test -d "$snapshot" && test ! -L "$snapshot" && test -f "$snapshot/.git" || exit 1
@@ -654,14 +724,9 @@ if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
     printf 'existing %s\n' "$original_sha"
     exit 0
 fi
-test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{{commit}}")" = "$base_sha"
-mkdir -p "$(dirname "$snapshot")"
-git --git-dir=/workspace/repo.git worktree prune
-git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha" >&2
-test "$(git -C "$snapshot" rev-parse HEAD)" = "$base_sha"
-test -z "$(git -C "$snapshot" status --porcelain)"
-printf 'created %s\n' "$base_sha"
-"#
+eval "$absent_tail"
+"#,
+        absent_tail = absent
     )
 }
 
@@ -836,7 +901,7 @@ mod tests {
             base_sha.clone(),
         );
         run_shell(&host_command(
-            &create_review_snapshot_command(&view),
+            &create_review_snapshot_command(&view, ReviewSnapshotPolicy::CreateIfAbsent),
             &volume_root,
         ));
 
@@ -861,7 +926,7 @@ mod tests {
         assert_eq!(
             output(Command::new("/bin/sh").args([
                 "-c",
-                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+                &host_command(&create_review_snapshot_command(&advanced, ReviewSnapshotPolicy::CreateIfAbsent), &volume_root),
             ])),
             format!("existing {base_sha}")
         );
@@ -889,7 +954,7 @@ mod tests {
         let dirty_snapshot = Command::new("/bin/sh")
             .args([
                 "-c",
-                &host_command(&create_review_snapshot_command(&advanced), &volume_root),
+                &host_command(&create_review_snapshot_command(&advanced, ReviewSnapshotPolicy::CreateIfAbsent), &volume_root),
             ])
             .output()
             .expect("核对冻结文件");
@@ -913,11 +978,11 @@ mod tests {
             base_sha,
         );
         run_shell(&host_command(
-            &create_review_snapshot_command(&view),
+            &create_review_snapshot_command(&view, ReviewSnapshotPolicy::CreateIfAbsent),
             &volume_root,
         ));
         run_shell(&host_command(
-            &create_review_snapshot_command(&second_view),
+            &create_review_snapshot_command(&second_view, ReviewSnapshotPolicy::CreateIfAbsent),
             &volume_root,
         ));
         run_shell(&host_command(

@@ -65,6 +65,14 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
         context: Arc<ProjectReviewContext>,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// 重启后按持久 Job/快照事实重建冻结上下文；只读存活快照，不创建不清理。
+    fn rebuild_project_review_context(
+        &self,
+        job_id: Uuid,
+        reviewer_id: AgentId,
+        request: ProjectReviewRequest,
+    ) -> impl Future<Output = Result<Arc<ProjectReviewContext>>> + Send;
+
     fn attached_project_review_context(
         &self,
         agent_id: AgentId,
@@ -296,22 +304,11 @@ pub(crate) async fn resume_project_reviewer(
             project_revision: context.project_revision.clone(),
         });
     }
-    // 恢复不得对既有冻结卷做 `rm -rf` 重克隆：没有可核对的上下文时明确阻塞并保留现场，
-    // 由持租约方按持久 Job/历史 Run 重建后再接管。新任务初始化走别的入口。
-    if ops.agent_summary(reviewer_id).await?.role == Some(mai_protocol::AgentRole::Reviewer) {
-        return Err(RuntimeError::InvalidInput(format!(
-            "review resume blocked: reviewer `{reviewer_id}` has no attached frozen review context \
-             for job `{job_id}` (PR #{})",
-            request.pr
-        )));
-    }
-    let project_revision = ops
-        .sync_project_repository_for_review(project_id, target.clone())
-        .await?;
+    // 重启后进程内上下文必空：按持久 Job/快照事实重建，只读存活快照，
+    // 不 `rm -rf`、不重克隆、不用 fresh 镜像替代原收据；缺快照直接失败并保留现场。
     let context = ops
-        .create_project_review_context(project_id, job_id, target, project_revision)
+        .rebuild_project_review_context(job_id, reviewer_id, request)
         .await?;
-    // 冻结工作区由 Job 持有。附加失败时保留现有容器挂载和下次恢复所需的目录。
     ops.attach_project_review_context(reviewer_id, Arc::clone(&context))
         .await?;
     ops.ensure_project_reviewer_container(reviewer_id, Arc::clone(&context))

@@ -344,6 +344,34 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
         Ok(())
     }
 
+    async fn rebuild_project_review_context(
+        &self,
+        job_id: Uuid,
+        reviewer_id: AgentId,
+        request: projects::review::target::ProjectReviewRequest,
+    ) -> Result<Arc<projects::review::context::ProjectReviewContext>> {
+        let head_sha = request.head_sha_hint.ok_or_else(|| {
+            RuntimeError::InvalidInput(format!(
+                "review resume requires the job head for PR #{}",
+                request.pr
+            ))
+        })?;
+        let agent = AgentRuntime::agent(self.as_ref(), reviewer_id).await?;
+        let project_id = agent.summary.read().await.project_id.ok_or_else(|| {
+            RuntimeError::InvalidInput(format!("reviewer `{reviewer_id}` has no project"))
+        })?;
+        self.restore_project_review_context_from_snapshot(
+            job_id,
+            project_id,
+            projects::review::target::ResolvedProjectReviewTarget {
+                pr: request.pr,
+                head_sha,
+            },
+            reviewer_id,
+        )
+        .await
+    }
+
     async fn attached_project_review_context(
         &self,
         agent_id: AgentId,
