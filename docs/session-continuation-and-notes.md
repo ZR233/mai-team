@@ -60,6 +60,8 @@ Review 会话不能由通用 `ensure_thread` 路径无条件启动恢复，否�
 
 已存在 `submission_receipt` 的任务不得再次发 Review。已完成工具按 SDK 持久回执恢复，不无条件重放。遇到外部写可能已经发生但结果不确定的窗口，应复用已有 intent/receipt 查询与幂等机制；不能通过盲重试 GitHub 写或 note patch 掩盖不确定性。
 
+取消同样按真实身份分派：Input 使用 SDK 的指定输入取消能力；Turn 使用 SDK 的指定 execution/turn 取消能力，或在现有 owner 排他内确认当前 turn 匹配后停止。不得把 turn 作为输入取消，也不得无条件按 agent 停止而误伤已切换到另一 Job 的会话。匹配任务已结束时幂等结束，不取消其他任务。
+
 如果 SDK 接续与现有 Run/input/timeline 约定发生实质冲突，执行者保留现场，报告具体接口与最小选项，由主代理调整契约。不得自行退回“新会话完整重跑”。
 
 ## 四、输出预算与 session note

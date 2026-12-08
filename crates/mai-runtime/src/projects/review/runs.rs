@@ -587,37 +587,21 @@ mod tests {
         let missing_history = FixedSnapshotSource {
             snapshot: ReviewRunSnapshot::default(),
         };
-        assert_eq!(
+        // input_id 为空且历史缺失的行无法证明是旧格式：如实报错供调查，
+        // 不再降级为 Unavailable 隔离，也不把 turn 列的值回填成受理输入。
+        let recovery =
             recover_expired_terminal_project_review_runs(&store, &missing_history, project_id, now)
-                .await
-                .unwrap(),
-            1
-        );
-        let recovered = store
+                .await;
+        assert!(recovery.is_err(), "无法证明的旧行必须报错而不是隔离");
+        let untouched = store
             .load_project_review_run(project_id, legacy.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (
-                recovered.summary.status.clone(),
-                recovered.summary.history_status,
-                recovered.summary.accepted_input_id()
-            ),
-            (
-                ProjectReviewRunStatus::Succeeded,
-                mai_protocol::ProjectReviewHistoryStatus::Unavailable,
-                Some(legacy_input)
-            )
+            (untouched.summary.finished_at, untouched.summary.input_id),
+            (None, None)
         );
-        assert!(
-            recovered
-                .summary
-                .error
-                .unwrap()
-                .contains("规范 Thread 历史缺失")
-        );
-        assert_eq!(recovered.history, None);
         store
             .recover_expired_project_review_jobs(project_id, now)
             .await

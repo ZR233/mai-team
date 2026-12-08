@@ -402,12 +402,19 @@ pub(crate) async fn stop_project_review_loop(
     if let Some(reviewer_id) = reviewer_id {
         reviewer_ids.insert(reviewer_id);
     }
+    // 取消目标取 Run 的真实身份：普通轮是受理输入，续跑轮是 SDK turn；
+    // 没有身份的活动 Run 不猜当前轮次，避免误杀后续 Job 的 Turn。
     let targets = ops
         .load_active_project_review_runs(project_id)
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|run| Some((run.reviewer_agent_id?, run.accepted_input_id()?.to_owned())))
+        .filter_map(|run| {
+            Some((
+                run.reviewer_agent_id?,
+                crate::projects::review::identity::ReviewTurnIdentity::from_run(&run)?,
+            ))
+        })
         .collect::<Vec<_>>();
     let _ = ops
         .cancel_active_project_review_runs(project_id, None)
@@ -416,15 +423,14 @@ pub(crate) async fn stop_project_review_loop(
     // 项目可见的 review 终态，不能静默当作清理成功。已经删除过的 reviewer 视为幂等完成。
     let mut reviewer_cleanup_failures = Vec::new();
     for reviewer_id in reviewer_ids {
-        let mut cancelled_input = false;
-        for (agent, input_id) in &targets {
+        // 只取消该 reviewer 自己活动 Run 的真实身份；取消接口按身份精确匹配，
+        // 已结束或不匹配时幂等返回，不会停掉新 Job 的 Turn。
+        for (agent, identity) in &targets {
             if *agent == reviewer_id {
-                cancelled_input = true;
-                let _ = ops.cancel_agent_turn(reviewer_id, input_id.clone()).await;
+                let _ = ops
+                    .cancel_agent_turn(reviewer_id, identity.key().to_owned())
+                    .await;
             }
-        }
-        if !cancelled_input && let Ok(Some(turn_id)) = ops.agent_current_turn(reviewer_id).await {
-            let _ = ops.cancel_agent_turn(reviewer_id, turn_id).await;
         }
         match ops.delete_agent(reviewer_id).await {
             Ok(()) | Err(RuntimeError::AgentNotFound(_)) => {}
