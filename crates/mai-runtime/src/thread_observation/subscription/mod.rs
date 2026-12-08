@@ -15,6 +15,8 @@ use std::{collections::VecDeque, fmt};
 
 use std::sync::Arc;
 
+use source::Reselect;
+
 use any_agent::thread::{
     AgentCommittedEvent, CommittedEvents, EventReadError, ThreadSnapshot as CoreThreadSnapshot,
     ThreadSubscription as CoreThreadSubscription,
@@ -86,8 +88,10 @@ pub struct MaiThreadEventSubscription {
     announced: u64,
     /// 当前来源的 epoch；通知封套使用。
     epoch: Option<String>,
-    /// 连续重建基线且没有任何提交投影的次数；用于收敛病态代理。
-    recoveries: u32,
+    /// 已经结束 feed 的 live 代；同一代不再重附，等待真实发布通知换代。
+    ended_generation: Option<String>,
+    /// 本次连接已投递过的逻辑终态；有界，只抑制同一终态的重复帧。
+    terminal_marks: VecDeque<String>,
 }
 
 impl fmt::Debug for MaiThreadEventSubscription {
@@ -168,7 +172,8 @@ impl AgentRuntime {
             delivered: 0,
             announced: 0,
             epoch: None,
-            recoveries: 0,
+            ended_generation: None,
+            terminal_marks: VecDeque::new(),
         };
         match after {
             Some(after) => subscription.start_after(after).await?,
@@ -222,7 +227,7 @@ impl MaiThreadEventSubscription {
                     }
                 }
                 Wake::Publication(result) => match result {
-                    Ok(true) => self.reselect().await,
+                    Ok(true) => self.reselect(Reselect::Publication).await,
                     Ok(false) => Ok(()),
                     Err(_) => {
                         self.publication_open = false;
@@ -231,11 +236,13 @@ impl MaiThreadEventSubscription {
                 },
                 Wake::Committed(result) => match result {
                     Ok(Some(event)) => self.on_live_commit(event).await,
-                    // 提交 feed 结束或出现显式 lag/future：重新建立观察基线。
-                    Ok(None) | Err(_) => self.reselect().await,
+                    // owner 的提交 feed 已结束：这一代不再重附，转入持久来源等待真实通知。
+                    Ok(None) => self.reselect(Reselect::Ended).await,
+                    // 显式 gap/future：同一代重建原子基线，由真实持久历史补齐。
+                    Err(_) => self.reselect(Reselect::Lag).await,
                 },
                 Wake::View(Some(view)) => self.on_live_view(view).await,
-                Wake::View(None) => self.reselect().await,
+                Wake::View(None) => self.reselect(Reselect::Ended).await,
             };
             if let Err(error) = result {
                 tracing::warn!(thread_id = %self.thread_id, %error, "会话订阅无法继续");

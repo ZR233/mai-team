@@ -124,8 +124,9 @@ impl ThreadUpdateValidator {
 /// 由相邻两帧权威快照推导 typed 通知。
 ///
 /// 只投影 snapshot 本身能确定的事实：Turn 生命周期、interaction、runtime、storage 与 activity。
-/// 已经提交的终态 Turn 不在快照里，由调用方从 effect window 补齐后传入 `terminal_turn`；缺失时
-/// 不生成 `TurnCompleted`，绝不把一个运行中的 Turn 冒充成终态。
+/// 已经提交的终态 Turn 不在快照里，由调用方从 SDK 真实终态事实补齐后传入；传入前必须按逻辑
+/// 终态身份去重，缺失时不生成 `TurnCompleted`，绝不把活动轮为空推导成完成，也不把运行中的
+/// Turn 冒充成终态。
 pub(crate) fn project_notifications(
     previous: &ThreadSnapshot,
     next: &ThreadSnapshot,
@@ -137,36 +138,38 @@ pub(crate) fn project_notifications(
             status: next.thread.status,
         });
     }
+    // 同一终态在一帧里只表达一次；历史重放没有活动轮，完成仍来自提交携带的终态事实。
+    let mut completed: Option<&str> = None;
     match (previous.active_turn.as_ref(), next.active_turn.as_ref()) {
         (None, Some(turn)) => {
             notifications.push(ThreadNotification::TurnStarted { turn: turn.clone() })
         }
-        (Some(before), Some(after)) => {
-            if before.id != after.id {
-                if let Some(turn) = terminal_turn.filter(|turn| turn.id == before.id) {
-                    notifications.push(ThreadNotification::TurnCompleted { turn: turn.clone() });
-                }
-                notifications.push(ThreadNotification::TurnStarted {
-                    turn: after.clone(),
-                });
-            } else if before != after {
+        (Some(before), Some(after)) if before.id == after.id => {
+            if before != after {
                 notifications.push(ThreadNotification::TurnUpdated {
                     turn: after.clone(),
                 });
             }
         }
+        (Some(before), Some(after)) => {
+            if let Some(turn) = terminal_turn.filter(|turn| turn.id == before.id) {
+                completed = Some(turn.id.as_str());
+                notifications.push(ThreadNotification::TurnCompleted { turn: turn.clone() });
+            }
+            notifications.push(ThreadNotification::TurnStarted {
+                turn: after.clone(),
+            });
+        }
         (Some(before), None) => {
             if let Some(turn) = terminal_turn.filter(|turn| turn.id == before.id) {
+                completed = Some(turn.id.as_str());
                 notifications.push(ThreadNotification::TurnCompleted { turn: turn.clone() });
             }
         }
         (None, None) => {}
     }
     if let Some(turn) = terminal_turn
-        && previous
-            .active_turn
-            .as_ref()
-            .is_none_or(|active| active.id != turn.id)
+        && completed != Some(turn.id.as_str())
     {
         notifications.insert(0, ThreadNotification::TurnCompleted { turn: turn.clone() });
     }

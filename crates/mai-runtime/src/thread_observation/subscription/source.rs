@@ -6,14 +6,25 @@ use any_agent::thread::HistoryExport;
 use mai_protocol::ThreadObservation;
 use mai_sessions::{HistoryEvent, HistoryQuery};
 
-use super::frames::terminal_turn;
+use super::frames::{same_source, terminal_identity, terminal_turn};
 use super::*;
 use crate::agent_registry::PublishedObservation;
 use crate::runtime_thread_events::{EFFECT_PAGE_LIMIT, cursor};
 use crate::thread_projection::invalid_thread_update;
 
-/// 连续重建基线却没有投影任何提交的容忍次数；超过即收敛，不进入热循环。
-const MAX_RECOVERIES: u32 = 8;
+/// 重选来源的真实原因。
+///
+/// 不同原因不能互相冒充：发布通知没有换代时不能重发基线，feed 结束后不能在同一代上重附，
+/// 显式 lag/gap 才需要同代重建原子基线。收敛只依赖真实通知与持久事实，不靠次数或延时。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reselect {
+    /// registry 发布变化：只有真实换代或从冷态回到 live 才重建。
+    Publication,
+    /// 当前代 feed 已结束：标记该代，转入持久来源等待真实通知，不重附。
+    Ended,
+    /// 显式 lag/gap 或提交视图不可读：同一代重建原子基线。
+    Lag,
+}
 
 impl MaiThreadEventSubscription {
     /// 没有 `after` 时直接建立当前来源与基线。
@@ -21,7 +32,7 @@ impl MaiThreadEventSubscription {
         if let Some(published) = self.runtime.agent_registry.observe_published(self.agent_id) {
             self.install_live(published).await
         } else {
-            self.install_cold(true).await
+            self.install_cold().await
         }
     }
 
@@ -48,6 +59,10 @@ impl MaiThreadEventSubscription {
         let snapshot = self
             .project_state(&event.export.state, &observation, base)
             .await?;
+        // 客户端声明已有该切点，切点自身携带的终态已包含在内，不再补发完成通知。
+        if let Some(turn_id) = terminal_identity(&event.export) {
+            self.remember_terminal(turn_id);
+        }
         self.accept_epoch(&observation);
         self.send_snapshot(snapshot)?;
         self.delivered = after;
@@ -74,20 +89,34 @@ impl MaiThreadEventSubscription {
 
     /// 回填结束后建立当前真实来源；历史切点已经投递，但仍按来源切换规则补完整基线。
     pub(super) async fn resume_source(&mut self) -> Result<()> {
-        if let Some(published) = self.runtime.agent_registry.observe_published(self.agent_id) {
-            self.install_live(published).await
-        } else {
-            self.install_cold(false).await
+        match self.runtime.agent_registry.observe_published(self.agent_id) {
+            Some(published) if Some(published.epoch.to_string()) != self.ended_generation => {
+                self.install_live(published).await
+            }
+            // 该代 feed 已经结束：不重附同一个 owner，按真实持久事实继续观察。
+            _ => self.install_cold().await,
         }
     }
 
-    /// 来源候选变化（发布代变化、SDK feed 结束、显式 lag）后重新选源。
-    pub(super) async fn reselect(&mut self) -> Result<()> {
-        self.recoveries = self.recoveries.saturating_add(1);
-        if self.recoveries > MAX_RECOVERIES {
-            return Err(RuntimeError::InvalidInput(
-                "会话订阅连续重建观察基线且没有提交进展".into(),
-            ));
+    /// 来源候选变化后重新选源；没有真实变化时保持现状，不产生自旋或重复基线。
+    pub(super) async fn reselect(&mut self, reason: Reselect) -> Result<()> {
+        match reason {
+            Reselect::Publication => {
+                if let (Some(Source::Live(live)), Some(published)) = (
+                    &self.source,
+                    self.runtime.agent_registry.observe_published(self.agent_id),
+                ) && live.epoch == published.epoch.to_string()
+                {
+                    // 发布通知没有带来换代：不重发基线，回到通知等待。
+                    return Ok(());
+                }
+            }
+            Reselect::Ended => {
+                if let Some(Source::Live(live)) = &self.source {
+                    self.ended_generation = Some(live.epoch.clone());
+                }
+            }
+            Reselect::Lag => {}
         }
         // 旧代 feed 随 Source 替换退役；迟到帧不再被轮询，也不会拼进新代。
         self.source = None;
@@ -118,28 +147,33 @@ impl MaiThreadEventSubscription {
         self.latest_view = None;
         self.delivered = self.delivered.max(observation.durable_through());
         self.announced = self.announced.max(self.delivered);
+        self.ended_generation = None;
         Ok(())
     }
 
-    /// 安装冷态基线。`send` 为假时表示 `after` 回填已把视图推进到该切面，无需重复快照。
-    async fn install_cold(&mut self, send: bool) -> Result<()> {
+    /// 安装冷态基线；同一来源同一切面已经投递过时不重复发快照。
+    async fn install_cold(&mut self) -> Result<()> {
         let summary = self.agent.summary.read().await.clone();
         let snapshot = super::super::cold::snapshot(&self.runtime, self.agent_id, summary).await?;
         // 冷读期间出现完整发布 owner：切换到 live 基线，避免把两代数据混在一起。
-        if let Some(published) = self.runtime.agent_registry.observe_published(self.agent_id) {
+        // 已经结束 feed 的同一代不再重附，否则会在已关闭的 feed 上自旋。
+        if let Some(published) = self.runtime.agent_registry.observe_published(self.agent_id)
+            && Some(published.epoch.to_string()) != self.ended_generation
+        {
             return self.install_live(published).await;
         }
         let durable_through = snapshot.observation.durable_through();
-        let sent = send || self.previous.is_none();
-        if sent {
+        // 同一来源同一 revision 的冷切面已经投递过：重建来源不重复发基线。
+        let unchanged = self.previous.as_ref().is_some_and(|previous| {
+            same_source(&previous.observation, &snapshot.observation)
+                && previous.revision == snapshot.revision
+        });
+        if !unchanged {
             self.accept_epoch(&snapshot.observation);
             self.send_snapshot(snapshot)?;
             // 完整快照已经让客户端看到这个切面，投递游标可以随之前进。
             self.delivered = self.delivered.max(durable_through);
             self.announced = self.announced.max(self.delivered);
-        } else if durable_through > self.delivered {
-            // 没有发送快照：只能按顺序补齐到新切面，不能把游标直接跳过去。
-            self.backfill = Some(durable_through);
         }
         self.source = Some(Source::Cold);
         self.latest_view = None;
@@ -182,7 +216,7 @@ impl MaiThreadEventSubscription {
         };
         let sequence = event.effect.sequence;
         let Some(export) = self.commit_view(sequence, base, &epoch).await? else {
-            return self.reselect().await;
+            return self.reselect(Reselect::Lag).await;
         };
         let observation = ThreadObservation::Live {
             epoch: epoch.clone(),
@@ -193,11 +227,10 @@ impl MaiThreadEventSubscription {
             .await?;
         let absolute = cursor(base, sequence)?;
         let terminal = terminal_turn(&self.thread_id, &export, absolute)?;
-        self.apply_or_rebase(snapshot, terminal.as_ref())?;
+        self.apply_or_rebase(snapshot, terminal)?;
         if let Some(Source::Live(live)) = &mut self.source {
             live.cursor = absolute;
         }
-        self.recoveries = 0;
         self.advance_delivered();
         self.announce_projected();
         self.apply_latest_view(base, epoch).await?;
@@ -333,6 +366,10 @@ impl MaiThreadEventSubscription {
             framed |= self.apply_durable_event(event).await?;
         }
         if self.delivered < target {
+            // 水位已经前进但 archive 没有对应提交：这是真实游标缺口，显式失败而不是空转。
+            if self.durable.current() > self.delivered {
+                return invalid_thread_update("durable 水位前进了但 archive 没有对应提交");
+            }
             return Ok(false);
         }
         if !framed && self.delivered > self.announced {
@@ -356,9 +393,8 @@ impl MaiThreadEventSubscription {
             .project_state(&event.export.state, &observation, base)
             .await?;
         let terminal = terminal_turn(&self.thread_id, &event.export, event.cursor)?;
-        let framed = self.apply_or_rebase(snapshot, terminal.as_ref())?;
+        let framed = self.apply_or_rebase(snapshot, terminal)?;
         self.delivered = self.delivered.max(event.cursor);
-        self.recoveries = 0;
         Ok(framed)
     }
 }
