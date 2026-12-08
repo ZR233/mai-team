@@ -90,7 +90,7 @@ use projects::review::runs::FinishReviewRun;
 use projects::review::state::ReviewStateUpdate;
 use projects::skills::ProjectSkillSourceDir;
 use projects::workspace::ProjectWorkspaceManager;
-pub use runtime_thread_events::MaiThreadEventSubscription;
+pub use thread_observation::MaiThreadEventSubscription;
 use state::{AgentRecord, ProjectRecord, RuntimeState, TaskRecord};
 
 const DEFAULT_SIDECAR_IMAGE: &str = "ghcr.io/zr233/mai-team-sidecar:latest";

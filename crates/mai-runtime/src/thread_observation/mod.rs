@@ -6,6 +6,9 @@
 
 mod cold;
 mod live;
+mod subscription;
+
+pub use subscription::MaiThreadEventSubscription;
 
 use any_agent::thread::ThreadSnapshot as CoreThreadSnapshot;
 use mai_protocol::{

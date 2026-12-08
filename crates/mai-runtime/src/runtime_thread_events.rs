@@ -1,485 +1,25 @@
 //! 产品 Thread 快照、订阅帧与 Turn 历史的运行时门面。
 
-use std::{fmt, num::NonZeroUsize, sync::Arc};
+use std::sync::Arc;
 
-use any_agent::thread::{
-    ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot,
-    ThreadSubscription as CoreThreadSubscription, TurnState,
-};
+use any_agent::thread::TurnState;
 use mai_protocol::{
     AgentId, AgentResourceState, AgentSummary, ThreadActiveTurnObservation,
-    ThreadContextDisposition, ThreadNotification, ThreadNotificationEnvelope, ThreadObservation,
-    ThreadSnapshot, ThreadSubscriptionUpdate, ThreadTurnHistory, ThreadTurnPage, Turn,
+    ThreadContextDisposition, ThreadSnapshot, ThreadTurnHistory, ThreadTurnPage, Turn,
 };
-use mai_sessions::{HistoryEffect, HistoryEvent, HistoryQuery, SessionLease};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use mai_sessions::HistoryEffect;
 
-use crate::runtime_agent_api::project_thread_snapshot;
 use crate::session_history::{EffectWindow, effects_before, flush_resident_history};
-use crate::state::AgentRecord;
 use crate::thread_projection::{
-    ThreadUpdateValidator, invalid_thread_update, project_notifications,
-};
-use crate::thread_projection::{
-    project_active_turn_items_from_effects, project_turn, project_turn_history_from_effects,
+    project_active_turn_items_from_effects, project_turn_history_from_effects,
     turn_terminal_sequence,
 };
 use crate::{AgentRuntime, Result, RuntimeError};
 
 /// Turn history 单页上限，与 pl-core Thread effect 查询的页大小上限一致。
-const EFFECT_PAGE_LIMIT: usize = 256;
-
-/// 产品权限校验后直接持有的 canonical Thread 订阅。
-///
-/// 首帧是 `project_thread_snapshot` 生成的权威 [`ThreadSnapshot`]；其后每一帧都是把新的 canonical
-/// 快照与上一帧比较后得到的 typed [`ThreadNotification`]。核心订阅是 coalescing 的 watch，
-/// 因此重复或回退的 commit_sequence 会被丢弃，不会伪造增量。
-pub struct MaiThreadEventSubscription {
-    inner: CoreThreadSubscription,
-    runtime: Arc<AgentRuntime>,
-    agent_id: AgentId,
-    agent: Arc<AgentRecord>,
-    host: any_agent::AgentHost,
-    storage: Option<Arc<SessionLease>>,
-    history_cursor: u64,
-    archive: ArchiveProgress,
-    initial: Option<ThreadSnapshot>,
-    target: Option<CoreThreadSnapshot>,
-    thread_id: String,
-    lifecycle: CancellationToken,
-    validator: ThreadUpdateValidator,
-    state: SubscriptionState,
-}
-
-impl fmt::Debug for MaiThreadEventSubscription {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MaiThreadEventSubscription")
-            .field("thread_id", &self.thread_id)
-            .field("pending_updates", &self.state.pending.len())
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Default)]
-struct SubscriptionState {
-    previous: Option<ThreadSnapshot>,
-    pending: std::collections::VecDeque<(ThreadSubscriptionUpdate, u64)>,
-    /// 已完整投递的历史提交。一个提交生成的通知全部发出后才推进。
-    delivered: u64,
-    /// 已投递通知的水位；首帧后等于权威快照的 revision。
-    revision: u64,
-    /// 广播生命周期标识；一次订阅内固定。
-    epoch: String,
-}
-
-/// 当前读连接最后宣布的归档水位。归档发布进度与通知投递进度各自推进。
-#[derive(Default)]
-struct ArchiveProgress {
-    published: Option<watch::Receiver<u64>>,
-    announced: u64,
-}
-
-impl ArchiveProgress {
-    fn published(&self) -> Option<u64> {
-        self.published.as_ref().map(|published| *published.borrow())
-    }
-
-    fn take_advance(&mut self) -> Option<u64> {
-        let published = self.published()?;
-        (published > self.announced).then(|| {
-            self.announced = published;
-            published
-        })
-    }
-
-    async fn wait(&mut self) {
-        if let Some(published) = &mut self.published
-            && published.changed().await.is_ok()
-        {
-            return;
-        }
-        // 无存储或写端已关闭：保留最后真实水位，但不再唤醒。
-        std::future::pending::<()>().await;
-    }
-}
-
-impl MaiThreadEventSubscription {
-    /// 接收同一 Thread 的 authoritative snapshot 或 typed notification。
-    pub async fn recv(&mut self) -> Option<ThreadSubscriptionUpdate> {
-        loop {
-            if let Some((update, cursor)) = self.state.pending.pop_front() {
-                if self
-                    .state
-                    .pending
-                    .front()
-                    .is_none_or(|(_, next)| *next != cursor)
-                {
-                    self.state.delivered = cursor;
-                }
-                return Some(update);
-            }
-            if self.lifecycle.is_cancelled() {
-                return None;
-            }
-            if let Some(snapshot) = self.initial.take() {
-                return self.first_frame(snapshot);
-            }
-            if self.state.previous.is_some()
-                && let Some(durable_through) = self.archive.take_advance()
-            {
-                return Some(ThreadSubscriptionUpdate::HistoryAdvanced {
-                    thread_id: self.thread_id.clone(),
-                    durable_through,
-                });
-            }
-            let state = match self.target.take() {
-                Some(state) => state,
-                None => tokio::select! {
-                    _ = self.lifecycle.cancelled() => return None,
-                    state = self.inner.next() => state?,
-                    () = self.archive.wait(), if self.state.previous.is_some() => continue,
-                },
-            };
-            if self.state.previous.is_none() {
-                let snapshot = match self.project(&state, self.history_base()).await {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        tracing::warn!(thread_id = %self.thread_id, %error, "会话首帧投影失败");
-                        return None;
-                    }
-                };
-                self.history_cursor = snapshot.revision;
-                return self.first_frame(snapshot);
-            }
-            match self.advance(&state).await {
-                Ok(true) => self.target = Some(state),
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(thread_id = %self.thread_id, %error, "会话订阅无法衔接提交");
-                    return None;
-                }
-            }
-        }
-    }
-
-    pub fn thread_id(&self) -> &str {
-        &self.thread_id
-    }
-
-    /// 同时已交付客户端和已写进历史存储的水位，可用于断线重连。
-    pub fn delivered_durable_cursor(&self) -> Option<u64> {
-        let committed = self.archive.published()?;
-        let delivered = self.state.delivered.min(committed);
-        (delivered > 0).then_some(delivered)
-    }
-
-    fn first_frame(&mut self, snapshot: ThreadSnapshot) -> Option<ThreadSubscriptionUpdate> {
-        if let Err(error) = self.validator.validate_snapshot(&self.thread_id, &snapshot) {
-            tracing::warn!(thread_id = %self.thread_id, %error, "无效的会话首帧");
-            return None;
-        }
-        self.state.revision = snapshot.revision;
-        self.state.delivered = snapshot.revision;
-        self.state.previous = Some(snapshot.clone());
-        Some(ThreadSubscriptionUpdate::Snapshot {
-            snapshot: Box::new(snapshot),
-        })
-    }
-
-    async fn project(&self, state: &CoreThreadSnapshot, base: u64) -> Result<ThreadSnapshot> {
-        let observation = ThreadObservation::Live {
-            epoch: self.state.epoch.clone(),
-            durable_through: self.archive.published().unwrap_or(0),
-        };
-        self.project_observed(state, base, &observation).await
-    }
-
-    /// 用指定来源投影一帧。重连回放属于持久切面，不能用当前 owner 的 live 来源冒充。
-    async fn project_observed(
-        &self,
-        state: &CoreThreadSnapshot,
-        base: u64,
-        observation: &ThreadObservation,
-    ) -> Result<ThreadSnapshot> {
-        let summary = self.agent.summary.read().await.clone();
-        let active_mcp_servers = self.agent.active_mcp_servers.read().await;
-        let snapshot =
-            project_thread_snapshot(&summary, state, observation, Some(&active_mcp_servers))?;
-        translate_snapshot(snapshot, base)
-    }
-
-    fn history_base(&self) -> u64 {
-        self.storage
-            .as_ref()
-            .map_or(0, |lease| lease.history_base())
-    }
-
-    /// 每次读一个有界提交页，消费者取完本页通知后再继续同一个追赶目标。
-    async fn advance(&mut self, state: &CoreThreadSnapshot) -> Result<bool> {
-        let base = self.history_base();
-        let through = cursor(base, state.commit_sequence)?;
-        if self.history_cursor < through {
-            for event in self.commits_through(through).await? {
-                let effect = &event.export.effect;
-                let event_base = event.cursor.checked_sub(effect.sequence).ok_or_else(|| {
-                    RuntimeError::InvalidInput("持久游标小于原始 SDK 序号".into())
-                })?;
-                let next = self.project(&event.export.state, event_base).await?;
-                let terminal = effect
-                    .turn
-                    .as_ref()
-                    .filter(|turn| turn.state != TurnState::Running)
-                    .map(|record| {
-                        project_turn(
-                            &self.thread_id,
-                            &event.export.state,
-                            record,
-                            None,
-                            effect.committed_at.saturating_sub(
-                                record.elapsed_ms.unwrap_or(0).div_ceil(1000) as i64,
-                            ),
-                            effect.committed_at,
-                            event.cursor,
-                        )
-                    })
-                    .transpose()
-                    .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-                self.apply_snapshot(next, terminal.as_ref())?;
-                self.history_cursor = event.cursor;
-            }
-        }
-        if self.history_cursor == through {
-            let snapshot = self.project(state, base).await?;
-            self.apply_snapshot(snapshot, None)?;
-        }
-        Ok(self.history_cursor < through)
-    }
-
-    async fn commits_through(&self, through: u64) -> Result<Vec<HistoryEvent>> {
-        let base = self.history_base();
-        let query = HistoryQuery {
-            after: self.history_cursor,
-            through: Some(through),
-            limit: EFFECT_PAGE_LIMIT,
-        };
-        let mut events = self
-            .runtime
-            .session_history
-            .read(self.agent_id)
-            .await?
-            .history(query)
-            .await?
-            .events;
-        if events.is_empty() && self.history_cursor >= base {
-            let local_cursor = self.history_cursor - base;
-            let limit = (through - self.history_cursor).min(EFFECT_PAGE_LIMIT as u64) as usize;
-            match self.host.history_export_page(
-                local_cursor,
-                NonZeroUsize::new(limit).expect("存在待读提交"),
-            ) {
-                Ok(exports) => {
-                    for export in exports {
-                        events.push(HistoryEvent {
-                            cursor: cursor(base, export.effect.sequence)?,
-                            runtime_epoch: self.host.runtime_epoch(),
-                            export,
-                        });
-                    }
-                }
-                Err(error) if self.storage.is_some() => {
-                    // 确认可能在两次读取之间释放 SDK 窗口，从持久页重读同一排他下界。
-                    events = self
-                        .runtime
-                        .session_history
-                        .read(self.agent_id)
-                        .await?
-                        .history(query)
-                        .await?
-                        .events;
-                    if events.is_empty() {
-                        return Err(RuntimeError::InvalidInput(format!(
-                            "缺少已提交的 SDK 历史：{error}"
-                        )));
-                    }
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        validate_commit_cut(
-            &events,
-            self.host.runtime_epoch(),
-            base,
-            self.history_cursor,
-            through,
-        )?;
-        Ok(events)
-    }
-
-    fn apply_snapshot(
-        &mut self,
-        mut snapshot: ThreadSnapshot,
-        terminal: Option<&Turn>,
-    ) -> Result<()> {
-        if let Some(next) = snapshot.activity.as_mut()
-            && let Some(previous) = self
-                .state
-                .previous
-                .as_ref()
-                .and_then(|view| view.activity.as_ref())
-            && previous.identity == next.identity
-        {
-            next.revision = previous.revision;
-            if next != previous {
-                next.revision = previous.revision.saturating_add(1);
-            }
-        }
-        let previous = self.state.previous.replace(snapshot).expect("已经投递快照");
-        let next = self.state.previous.as_ref().expect("刚安装快照");
-        let notifications = project_notifications(&previous, next, terminal);
-        self.enqueue(&self.thread_id.clone(), next.revision, notifications)
-    }
-
-    fn enqueue(
-        &mut self,
-        thread_id: &str,
-        cursor: u64,
-        notifications: Vec<ThreadNotification>,
-    ) -> Result<()> {
-        for notification in notifications {
-            let revision = self.state.revision.saturating_add(1);
-            let envelope = ThreadNotificationEnvelope::new(
-                thread_id.to_owned(),
-                self.state.epoch.clone(),
-                self.state.revision,
-                revision,
-                mai_protocol::now().timestamp(),
-                notification,
-            );
-            self.validator.validate_notification(thread_id, &envelope)?;
-            self.state.revision = revision;
-            self.state.pending.push_back((
-                ThreadSubscriptionUpdate::Notification {
-                    notification: Box::new(envelope),
-                },
-                cursor,
-            ));
-        }
-        Ok(())
-    }
-}
+pub(crate) const EFFECT_PAGE_LIMIT: usize = 256;
 
 impl AgentRuntime {
-    /// 校验产品 Thread 所有权后建立隔离的 canonical subscription。
-    pub async fn subscribe_thread(
-        self: &Arc<Self>,
-        thread_id: String,
-    ) -> Result<MaiThreadEventSubscription> {
-        self.observe_thread(thread_id, None).await
-    }
-
-    /// 使用客户端已知的持久历史游标发送旧切点的首帧，并衔接持久历史与当前运行代。
-    /// 通知封套中的 `revision` 仍属于本次连接的帧序号。
-    pub async fn subscribe_thread_after(
-        self: &Arc<Self>,
-        thread_id: String,
-        after: u64,
-    ) -> Result<MaiThreadEventSubscription> {
-        self.observe_thread(thread_id, Some(after)).await
-    }
-
-    async fn observe_thread(
-        self: &Arc<Self>,
-        thread_id: String,
-        after: Option<u64>,
-    ) -> Result<MaiThreadEventSubscription> {
-        let product_agent_id = parse_thread_agent_id(&thread_id)?;
-        let agent = self.agent(product_agent_id).await?;
-        let summary = agent.summary.read().await.clone();
-        ensure_readable_product_thread(&summary)?;
-        let lifecycle = self
-            .state
-            .thread_subscriptions
-            .guard(product_agent_id)
-            .await
-            .ok_or_else(|| RuntimeError::ThreadNotFound(thread_id.clone()))?;
-        let resident = self.ensure_thread(product_agent_id).await?;
-        ensure_live_canonical_thread(&thread_id, &resident.handle.snapshot())?;
-        let inner = resident.handle.subscribe();
-        let epoch = resident.handle.runtime_epoch().to_string();
-        let published = match &resident.storage {
-            Some(lease) => Some(lease.subscribe_history_published().await?),
-            None => None,
-        };
-        let mut subscription = MaiThreadEventSubscription {
-            inner,
-            runtime: Arc::clone(self),
-            agent_id: product_agent_id,
-            agent,
-            host: resident.handle,
-            storage: resident.storage,
-            history_cursor: 0,
-            archive: ArchiveProgress {
-                published,
-                ..Default::default()
-            },
-            initial: None,
-            target: None,
-            thread_id,
-            lifecycle,
-            validator: ThreadUpdateValidator::default(),
-            state: SubscriptionState {
-                epoch,
-                ..SubscriptionState::default()
-            },
-        };
-        if let Some(after) = after {
-            if after
-                > cursor(
-                    subscription.history_base(),
-                    subscription.host.snapshot().commit_sequence,
-                )?
-            {
-                return invalid_thread_update("重连游标超出当前已发布水位");
-            }
-            let lower = after.checked_sub(1).ok_or_else(|| {
-                RuntimeError::InvalidInput("重连游标必须是已提交的历史游标".into())
-            })?;
-            let page = self
-                .session_history
-                .read(product_agent_id)
-                .await?
-                .history(HistoryQuery {
-                    after: lower,
-                    through: Some(after),
-                    limit: 1,
-                })
-                .await?;
-            let event =
-                page.events.into_iter().next().ok_or_else(|| {
-                    RuntimeError::InvalidInput("重连游标没有已持久化的提交".into())
-                })?;
-            let epoch_base = after
-                .checked_sub(event.export.effect.sequence)
-                .ok_or_else(|| RuntimeError::InvalidInput("重连游标早于 SDK 序号".into()))?;
-            subscription.initial = Some(
-                subscription
-                    .project_observed(
-                        &event.export.state,
-                        epoch_base,
-                        &ThreadObservation::Durable {
-                            epoch: event.runtime_epoch.to_string(),
-                            durable_through: after,
-                        },
-                    )
-                    .await?,
-            );
-            subscription.history_cursor = after;
-        }
-        Ok(subscription)
-    }
-
     /// 读取一个产品 Thread 的权威快照；来源由统一观察视图决定。
     ///
     /// 这条纯读链不启动执行 owner，也不要求容器/MCP 已装配：冷态读 archive 切面或 Current
@@ -671,7 +211,7 @@ async fn turn_effects(
     }
 }
 
-fn cursor(base: u64, sequence: u64) -> Result<u64> {
+pub(crate) fn cursor(base: u64, sequence: u64) -> Result<u64> {
     base.checked_add(sequence)
         .ok_or_else(|| RuntimeError::InvalidInput("持久会话游标溢出".into()))
 }
@@ -697,29 +237,6 @@ pub(crate) fn translate_snapshot(
     Ok(snapshot)
 }
 
-fn validate_commit_cut(
-    events: &[HistoryEvent],
-    epoch: any_agent::thread::current::RuntimeEpoch,
-    base: u64,
-    mut after: u64,
-    through: u64,
-) -> Result<()> {
-    if events.is_empty() {
-        return invalid_thread_update("提交页没有推进游标");
-    }
-    for event in events {
-        after = cursor(after, 1)?;
-        if event.cursor != after
-            || event.cursor > through
-            || (after > base
-                && (event.runtime_epoch != epoch || event.export.effect.sequence != after - base))
-        {
-            return invalid_thread_update("持久提交与当前运行代无法连续衔接");
-        }
-    }
-    Ok(())
-}
-
 fn parse_turn_cursor(cursor: &str) -> Result<u64> {
     cursor.parse::<u64>().map_err(|error| {
         RuntimeError::InvalidInput(format!("invalid Thread turn cursor `{cursor}`: {error}"))
@@ -737,19 +254,6 @@ pub(crate) fn ensure_readable_product_thread(summary: &AgentSummary) -> Result<(
     }
 }
 
-/// canonical Thread 是否仍处于可观察的 open 生命周期。
-pub(crate) fn ensure_live_canonical_thread(
-    thread_id: &str,
-    snapshot: &CoreThreadSnapshot,
-) -> Result<()> {
-    match snapshot.lifecycle {
-        ThreadLifecycle::Open => Ok(()),
-        ThreadLifecycle::Closing | ThreadLifecycle::Closed => {
-            Err(RuntimeError::ThreadNotFound(thread_id.to_owned()))
-        }
-    }
-}
-
 pub(crate) fn parse_thread_agent_id(thread_id: &str) -> Result<AgentId> {
     AgentId::parse_str(thread_id).map_err(|error| {
         RuntimeError::InvalidInput(format!("invalid product Thread id `{thread_id}`: {error}"))
@@ -761,7 +265,6 @@ mod late_archive_tests;
 
 #[cfg(test)]
 mod tests {
-    use any_agent::thread::ThreadSnapshot as CoreThreadSnapshot;
     use chrono::Utc;
     use mai_protocol::{
         AgentResourceSnapshot, AgentSummary, RuntimeUsageSnapshot, ThreadNotification,
@@ -770,49 +273,16 @@ mod tests {
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
 
+    use crate::thread_projection::{ThreadUpdateValidator, project_notifications};
+
     use super::*;
 
     #[test]
-    fn reconnect_replays_past_run_then_checks_the_live_run_sequence() {
-        fn event(
-            cursor: u64,
-            sequence: u64,
-            runtime_epoch: any_agent::thread::current::RuntimeEpoch,
-        ) -> HistoryEvent {
-            HistoryEvent {
-                cursor,
-                runtime_epoch,
-                export: Arc::new(any_agent::thread::HistoryExport {
-                    effect: Arc::new(any_agent::thread::ThreadEffectBatch {
-                        sequence,
-                        ..Default::default()
-                    }),
-                    state: CoreThreadSnapshot {
-                        commit_sequence: sequence,
-                        ..Default::default()
-                    },
-                    output_claim: None,
-                }),
-            }
-        }
-        let previous = any_agent::thread::current::RuntimeEpoch::new();
-        let live = any_agent::thread::current::RuntimeEpoch::new();
-        let seam = [event(3, 3, previous), event(4, 1, live)];
-        assert!(validate_commit_cut(&seam, live, 3, 2, 4).is_ok());
-        assert!(validate_commit_cut(&seam[1..], live, 3, 2, 4).is_err());
-        assert!(validate_commit_cut(&seam, previous, 3, 2, 4).is_err());
-        assert!(validate_commit_cut(&seam, live, 3, 3, 4).is_err());
-    }
-
-    #[test]
-    fn thread_readability_and_liveness_follow_resource_and_lifecycle() {
+    fn thread_readability_follows_product_resource_state() {
         let id = Uuid::new_v4();
-        let thread_id = id.to_string();
         let mut summary = summary(id);
-        let mut snapshot = CoreThreadSnapshot::default();
 
         assert!(ensure_readable_product_thread(&summary).is_ok());
-        assert!(ensure_live_canonical_thread(&thread_id, &snapshot).is_ok());
 
         summary.resource.state = AgentResourceState::Ready;
         assert!(ensure_readable_product_thread(&summary).is_ok());
@@ -822,11 +292,6 @@ mod tests {
         assert!(ensure_readable_product_thread(&summary).is_err());
         summary.resource.state = AgentResourceState::Deleted;
         assert!(ensure_readable_product_thread(&summary).is_err());
-
-        snapshot.lifecycle = ThreadLifecycle::Closing;
-        assert!(ensure_live_canonical_thread(&thread_id, &snapshot).is_err());
-        snapshot.lifecycle = ThreadLifecycle::Closed;
-        assert!(ensure_live_canonical_thread(&thread_id, &snapshot).is_err());
     }
 
     #[test]
@@ -835,11 +300,10 @@ mod tests {
         validator
             .validate_snapshot("thread-a", &ThreadSnapshot::empty("thread-a"))
             .expect("authoritative snapshot");
-        assert!(
-            validator
-                .validate_snapshot("thread-a", &ThreadSnapshot::empty("thread-a"))
-                .is_err()
-        );
+        // 来源/epoch 变化时服务端会再发完整快照；校验器把它当作新的基线并重置水位。
+        validator
+            .validate_snapshot("thread-a", &ThreadSnapshot::empty("thread-a"))
+            .expect("rebase snapshot");
 
         let first = notification(
             "thread-a",
@@ -930,7 +394,7 @@ mod tests {
     ) -> ThreadNotificationEnvelope {
         ThreadNotificationEnvelope::new(
             thread_id,
-            0,
+            "epoch-test",
             revision.saturating_sub(1),
             revision,
             i64::try_from(revision).expect("revision timestamp"),

@@ -1,6 +1,6 @@
 //! 真实 SDK owner 与 SQLite 提交晚到的订阅边界。
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use any_agent::{
     AgentHost, ModelStepLimit,
@@ -12,10 +12,12 @@ use any_agent::{
     thread::{TurnInput, input::InputDriverOptions},
 };
 use mai_docker::DockerClient;
+use mai_protocol::{ThreadNotification, ThreadSubscriptionUpdate};
 use pretty_assertions::assert_eq;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::{RuntimeConfig, agent_registry::ResidentAgent};
+use crate::{RuntimeConfig, agent_registry::ResidentAgent, state::AgentRecord};
 
 struct UnusedProgram(pl_agent_tool::ToolDefinition);
 

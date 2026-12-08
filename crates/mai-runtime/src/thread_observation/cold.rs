@@ -30,17 +30,30 @@ pub(super) async fn read_view(
     agent: &Arc<AgentRecord>,
     summary: AgentSummary,
 ) -> Result<super::ThreadReadView> {
-    let agent_id = summary.id;
+    let snapshot = snapshot(runtime, summary.id, summary.clone()).await?;
+    // 读期间出现完整发布 owner：切换到 live 切点，不把冷态切面与实时来源混合。
+    if !snapshot.observation.is_live()
+        && let Some(published) = runtime.agent_registry.observe_published(summary.id)
+    {
+        let summary = agent.summary.read().await.clone();
+        return super::live::read_view(runtime, agent, summary, published).await;
+    }
+    Ok(super::read_view(summary, snapshot))
+}
+
+/// 只建立冷态快照，不切换到 live 来源。
+///
+/// 订阅需要自己持有 live 的每订阅 feed，因此由调用方在拿到快照后复查发布代；这里只保证
+/// 快照本身来自一个真实冷来源：archive 同事务切面、Current 暂停投影或无事实实体。
+pub(super) async fn snapshot(
+    runtime: &AgentRuntime,
+    agent_id: AgentId,
+    summary: AgentSummary,
+) -> Result<mai_protocol::ThreadSnapshot> {
     let reader = runtime.session_history.read(agent_id).await?;
     let source = loop {
         if let Some(latest) = reader.latest_export().await? {
             break ColdSource::Durable(latest);
-        }
-        // C=0 分支的切点建立前复核发布代：读取期间出现完整发布 owner 时切换到 live 切点，
-        // 而不是把 Current/无事实和实时来源混在一起。
-        if let Some(published) = runtime.agent_registry.observe_published(agent_id) {
-            let summary = agent.summary.read().await.clone();
-            return super::live::read_view(runtime, agent, summary, published).await;
         }
         let Some(saved) = reader.load_state().await? else {
             break ColdSource::Uninitialized;
@@ -53,21 +66,21 @@ pub(super) async fn read_view(
         break ColdSource::Checkpoint(Box::new(saved.into_current()));
     };
     match source {
-        ColdSource::Durable(latest) => durable_view(runtime, agent_id, summary, latest).await,
+        ColdSource::Durable(latest) => durable_snapshot(runtime, agent_id, summary, latest).await,
         ColdSource::Checkpoint(current) => {
-            checkpoint_view(runtime, agent_id, summary, current.as_ref()).await
+            checkpoint_snapshot(runtime, agent_id, summary, current.as_ref()).await
         }
-        ColdSource::Uninitialized => uninitialized_view(summary),
+        ColdSource::Uninitialized => Ok(project_uninitialized_thread_snapshot(&summary)?),
     }
 }
 
 /// archive 同事务切面：`cursor` 与 `export.state` 来自同一条末行查询。
-async fn durable_view(
+async fn durable_snapshot(
     runtime: &AgentRuntime,
     agent_id: AgentId,
     summary: AgentSummary,
     latest: LatestExport,
-) -> Result<super::ThreadReadView> {
+) -> Result<mai_protocol::ThreadSnapshot> {
     let base = latest
         .cursor
         .checked_sub(latest.export.effect.sequence)
@@ -81,8 +94,7 @@ async fn durable_view(
     let state = &latest.export.state;
     let summary = super::apply_summary_facts(runtime, agent_id, summary, state).await?;
     let snapshot = project_thread_snapshot(&summary, state, &observation, None)?;
-    let snapshot = translate_snapshot(snapshot, base)?;
-    Ok(super::read_view(summary, snapshot))
+    translate_snapshot(snapshot, base)
 }
 
 /// Current 的纯暂停投影。
@@ -90,24 +102,17 @@ async fn durable_view(
 /// `to_paused_snapshot()` 会把物理 lifecycle 设为 Open、清除实时 execution 并从零编号；
 /// 调用者保留来源 lifecycle/execution 事实，只把 epoch 与零水位写进观察来源，不把该结果
 /// 说成原保存态仍 Open 或存在当前执行。
-async fn checkpoint_view(
+async fn checkpoint_snapshot(
     runtime: &AgentRuntime,
     agent_id: AgentId,
     summary: AgentSummary,
     current: &ThreadCurrent,
-) -> Result<super::ThreadReadView> {
+) -> Result<mai_protocol::ThreadSnapshot> {
     let observation = ThreadObservation::Checkpoint {
         epoch: current.saved_runtime_epoch.to_string(),
         durable_through: 0,
     };
     let state = current.state.to_paused_snapshot();
     let summary = super::apply_summary_facts(runtime, agent_id, summary, &state).await?;
-    let snapshot = project_thread_snapshot(&summary, &state, &observation, None)?;
-    Ok(super::read_view(summary, snapshot))
-}
-
-/// 只有产品实体元数据：不构造 SDK 空快照，也不覆盖产品已有累计事实。
-fn uninitialized_view(summary: AgentSummary) -> Result<super::ThreadReadView> {
-    let snapshot = project_uninitialized_thread_snapshot(&summary)?;
-    Ok(super::read_view(summary, snapshot))
+    project_thread_snapshot(&summary, &state, &observation, None)
 }

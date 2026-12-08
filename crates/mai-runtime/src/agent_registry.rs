@@ -8,11 +8,12 @@ use std::{
 use any_agent::{
     AgentHost,
     thread::{
-        AgentSnapshot, ThreadLifecycle, ThreadSubscription, current::RuntimeEpoch,
-        input::InputDriverOptions,
+        AgentSnapshot, CommittedEvents, HistoryExport, ThreadLifecycle, ThreadSubscription,
+        current::RuntimeEpoch, input::InputDriverOptions,
     },
 };
 use mai_protocol::AgentId;
+use std::num::NonZeroUsize;
 use tokio::sync::{Notify, watch};
 
 use crate::{Result, RuntimeError};
@@ -54,16 +55,26 @@ impl From<RuntimeError> for AgentLaunchFailure {
 /// 一代完整发布 owner 的生命周期中立只读端口。
 ///
 /// 只在 setup/tools/projection 全部完成并发布后可取得。它只携带运行代、真实持久基线、
-/// `observe()` 的原子视图与每订阅独立的合并快照流；不携带 [`AgentHost`]、resident、
-/// storage 或 Session 写租约，因此读端可以安全地把它带出 registry 的控制区。旧 owner
-/// 关闭后流自然结束，读端既不拥有它的关闭权，也不会延长它的生命。
+/// `observe()` 的原子视图、每订阅独立的提交 feed 与合并快照流；不携带 [`AgentHost`]、
+/// resident、storage 或 Session 写租约，因此读端可以安全地把它带出 registry 的控制区。
+/// 旧 owner 关闭后流自然结束，读端既不拥有它的关闭权，也不会延长它的生命。
 pub(crate) struct PublishedObservation {
     pub(crate) epoch: RuntimeEpoch,
     pub(crate) history_base: u64,
     /// `AgentHost::observe()` 的原子视图；其游标与快照来自同一发布边界。
     pub(crate) snapshot: AgentSnapshot,
+    /// 与 `snapshot` 同切点的每订阅独立提交 feed；游标不可与其他订阅共享。
+    pub(crate) events: CommittedEvents,
     /// 同一代的合并实时快照流；每次调用都新建一个独立游标。
     pub(crate) subscription: ThreadSubscription,
+}
+
+/// 一页 SDK 原始历史 export 及其所属发布代。
+///
+/// 调用方必须核对 `epoch` 与自己的 feed 代一致，避免把新代的视图拼到旧代提交上。
+pub(crate) struct ExportPage {
+    pub(crate) epoch: RuntimeEpoch,
+    pub(crate) exports: std::result::Result<Vec<Arc<HistoryExport>>, any_agent::ThreadError>,
 }
 
 struct Entry {
@@ -235,12 +246,38 @@ impl AgentRegistry {
         {
             return None;
         }
-        let (snapshot, _events) = slot.entry.agent.handle.observe();
+        let (snapshot, events) = slot.entry.agent.handle.observe();
         Some(PublishedObservation {
             epoch: slot.entry.agent.handle.runtime_epoch(),
             history_base: slot.history_base,
             snapshot,
+            events,
             subscription: slot.entry.agent.handle.subscribe(),
+        })
+    }
+
+    /// 在完整发布 owner 上读取一页原始历史 export；返回后不保留 `AgentHost`。
+    ///
+    /// `None` 表示当前没有可观察的发布代（读端应转入冷来源）；`Some(Err)` 是 SDK 的真实
+    /// 读取错误（例如保留窗口已释放），不能伪装成空页。
+    pub(crate) fn read_export_page(
+        &self,
+        id: AgentId,
+        after: u64,
+        limit: NonZeroUsize,
+    ) -> Option<ExportPage> {
+        let state = self.0.state();
+        if state.closing {
+            return None;
+        }
+        let slot = state.entries.get(&id)?;
+        if !slot.published || slot.entry.agent.handle.snapshot().lifecycle != ThreadLifecycle::Open
+        {
+            return None;
+        }
+        Some(ExportPage {
+            epoch: slot.entry.agent.handle.runtime_epoch(),
+            exports: slot.entry.agent.handle.history_export_page(after, limit),
         })
     }
 

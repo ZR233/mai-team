@@ -8,8 +8,9 @@ use crate::{Result, RuntimeError};
 
 /// 产品通知封套的所有权与序号校验。
 ///
-/// 校验与产品客户端一致：Thread 身份必须匹配、epoch 必须稳定、水位必须严格逐帧 +1。任何不一致
-/// 都表示订阅会拼出一个有洞的视图，因此直接失败而不是继续降级。
+/// 校验与产品客户端一致：Thread 身份必须匹配、同一来源 epoch 内水位必须严格逐帧 +1。任何
+/// 不一致都表示订阅会拼出一个有洞的视图，因此直接失败而不是继续降级。来源或 epoch 变化时
+/// 服务端先发完整 Snapshot 重建基线，该快照会重置本校验器；同一连接内允许出现多帧快照。
 #[derive(Debug, Default)]
 pub(crate) struct ThreadUpdateValidator {
     epoch: Option<String>,
@@ -17,15 +18,15 @@ pub(crate) struct ThreadUpdateValidator {
 }
 
 impl ThreadUpdateValidator {
-    /// 校验权威首帧，并用它的 revision 播下通知水位。
+    /// 接受一帧权威快照，并用它的 revision 重播通知水位。
+    ///
+    /// 快照既可以是首帧，也可以是来源/epoch 变化后的基线替换；两种情况都重置 epoch 与
+    /// 通知水位，后续通知从这帧 revision 连续递增。
     pub(crate) fn validate_snapshot(
         &mut self,
         thread_id: &str,
         snapshot: &ThreadSnapshot,
     ) -> Result<()> {
-        if self.revision.is_some() {
-            return invalid_thread_update("subscription emitted more than one snapshot");
-        }
         if snapshot.thread.id != thread_id {
             return invalid_thread_update(format!(
                 "snapshot belongs to {}, expected {thread_id}",
@@ -39,6 +40,7 @@ impl ThreadUpdateValidator {
         {
             return invalid_thread_update("snapshot active Turn crossed Thread ownership");
         }
+        self.epoch = None;
         self.revision = Some(snapshot.revision);
         Ok(())
     }
