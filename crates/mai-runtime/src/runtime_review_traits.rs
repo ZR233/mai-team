@@ -1374,11 +1374,6 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             .await
     }
 
-    async fn agent_current_turn(&self, agent_id: AgentId) -> Result<Option<TurnId>> {
-        let agent = AgentRuntime::agent(self.as_ref(), agent_id).await?;
-        Ok(agent.summary.read().await.active_turn())
-    }
-
     fn cancel_agent_turn(
         &self,
         agent_id: AgentId,

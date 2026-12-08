@@ -213,11 +213,6 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
         job: ProjectReviewJobSummary,
     ) -> impl Future<Output = Result<Option<mai_protocol::ProjectReviewSubmissionReceipt>>> + Send;
 
-    fn agent_current_turn(
-        &self,
-        agent_id: AgentId,
-    ) -> impl Future<Output = Result<Option<TurnId>>> + Send;
-
     fn cancel_agent_turn(
         &self,
         agent_id: AgentId,
@@ -1502,16 +1497,6 @@ mod tests {
             _job: ProjectReviewJobSummary,
         ) -> crate::Result<Option<mai_protocol::ProjectReviewSubmissionReceipt>> {
             Ok(None)
-        }
-
-        async fn agent_current_turn(&self, agent_id: Uuid) -> crate::Result<Option<TurnId>> {
-            Ok(self
-                .auto_reviewers
-                .lock()
-                .await
-                .iter()
-                .find(|agent| agent.id == agent_id)
-                .and_then(mai_protocol::AgentSummary::active_turn))
         }
 
         async fn cancel_agent_turn(&self, agent_id: Uuid, turn_id: TurnId) -> crate::Result<()> {
