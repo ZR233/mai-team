@@ -44,6 +44,14 @@ impl SessionHistory {
         self.stores.open(id).await
     }
 
+    /// 只打开已存在的会话。取消等控制面操作不得为不存在的会话创建目录。
+    pub(crate) async fn open_existing(
+        &self,
+        id: AgentId,
+    ) -> Result<Option<SessionLease>, SessionStoreError> {
+        self.stores.open_existing(id).await
+    }
+
     pub(crate) async fn read(&self, id: AgentId) -> Result<SessionReadLease, SessionStoreError> {
         self.stores.read(id).await
     }

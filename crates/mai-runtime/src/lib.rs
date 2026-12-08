@@ -33,6 +33,7 @@ mod runtime_agent_recovery;
 mod runtime_agent_traits;
 mod runtime_bootstrap;
 mod runtime_config;
+mod runtime_control_owner;
 mod runtime_environment;
 mod runtime_input_cancel;
 mod runtime_product_api;

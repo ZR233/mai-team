@@ -159,15 +159,13 @@ impl AgentRuntime {
         turn_id: TurnId,
     ) -> Result<()> {
         self.agent(agent_id).await?;
-        // 取消是 SDK 控制面：已有控制 owner 时按精确身份取消，
-        // 不为取消去装配完整审查工具/frozen view。
-        let Some(resident) = self.resident_thread(agent_id) else {
-            return Err(RuntimeError::InvalidInput(format!(
-                "cancel requires a live control owner for agent `{agent_id}`; no owner is resident"
-            )));
-        };
+        // 取消是 SDK 控制面：常驻 owner 直接按精确身份取消；没有常驻 owner 时
+        // 由仅控制 owner 打开同一会话表达取消，两种情况都不装配完整审查工具/frozen view。
         // 同一身份感知流程：命中的运行轮按 turn 中断，未消费的受理输入按 input 丢弃。
-        crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await
+        if let Some(resident) = self.resident_thread(agent_id) {
+            return crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await;
+        }
+        self.cancel_without_resident(agent_id, &turn_id).await
     }
 
     pub async fn delete_agent(&self, agent_id: AgentId) -> Result<()> {

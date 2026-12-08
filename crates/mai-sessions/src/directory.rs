@@ -74,6 +74,19 @@ impl SessionStores {
         .await?
     }
 
+    /// 打开**已存在**会话的独占写端。没有会话目录时返回 `None`，不为只读控制面创建空会话。
+    ///
+    /// 存在性检查先于写端打开，因为写端会创建布局与 Agent 目录。真正的排他仍由写端锁决定，
+    /// 并发装配期间返回 [`SessionStoreError::Busy`] 而不是排队。
+    pub async fn open_existing(&self, id: AgentId) -> Result<Option<SessionLease>> {
+        let paths = self.paths(id);
+        let exists = tokio::task::spawn_blocking(move || paths.check_agent_dir()).await??;
+        if !exists {
+            return Ok(None);
+        }
+        self.open(id).await.map(Some)
+    }
+
     /// 准入一次短期冷读。没有历史的 Agent 可返回空页，也无需启动执行 owner。
     pub async fn read(&self, id: AgentId) -> Result<SessionReadLease> {
         let service = self.admit().await?;
