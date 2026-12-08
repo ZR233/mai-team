@@ -11,12 +11,32 @@ const MAX_MANIFEST_CHANGED_FILES: usize = 80;
 const MAX_MANIFEST_CHANGED_FILE_CHARS: usize = 240;
 
 impl AgentRuntime {
+    /// 新任务初始化：快照缺失时按 `base_sha` 创建。
     pub(super) async fn prepare_project_review_context(
         &self,
         project_id: ProjectId,
         run_id: Uuid,
         target: projects::review::target::ResolvedProjectReviewTarget,
+        project_revision: projects::workspace::ProjectRepositoryRevision,
+    ) -> Result<Arc<ProjectReviewContext>> {
+        self.prepare_project_review_context_with(
+            project_id,
+            run_id,
+            target,
+            project_revision,
+            ReviewSnapshotPolicy::CreateIfAbsent,
+        )
+        .await
+    }
+
+    /// 冻结快照策略贯穿到最终 prepare：恢复链整体 ExistingOnly，不留下可创建的第二跳。
+    async fn prepare_project_review_context_with(
+        &self,
+        project_id: ProjectId,
+        run_id: Uuid,
+        target: projects::review::target::ResolvedProjectReviewTarget,
         mut project_revision: projects::workspace::ProjectRepositoryRevision,
+        snapshot_policy: ReviewSnapshotPolicy,
     ) -> Result<Arc<ProjectReviewContext>> {
         let root = self
             .cache_root
@@ -33,11 +53,7 @@ impl AgentRuntime {
         let project = self.project(project_id).await?;
         let repo_sync_guard = project.repo_sync_lock.lock().await;
         let preparation = self
-            .create_project_review_repository_view(
-                project_id,
-                &repository_view,
-                ReviewSnapshotPolicy::CreateIfAbsent,
-            )
+            .create_project_review_repository_view(project_id, &repository_view, snapshot_policy)
             .await?;
         drop(repo_sync_guard);
         repository_view.base_sha = preparation.base_sha.clone();
@@ -302,24 +318,20 @@ impl AgentRuntime {
         }
         let project = self.project(project_id).await?;
         let branch = project.summary.read().await.branch.clone();
-        let view = ProjectRepositoryView::for_job(
-            project_cache_volume(&project_id.to_string()),
-            job_id,
-            String::new(),
-        );
-        let preparation = self
-            .create_project_review_repository_view(
-                project_id,
-                &view,
-                ReviewSnapshotPolicy::ExistingOnly,
-            )
-            .await?;
+        // 单次 ExistingOnly：base_sha 由 prepare 内部从存活快照的 detached HEAD 读回；
+        // 缺快照即失败，全链不存在会 `worktree add` 的第二跳。
         let revision = projects::workspace::ProjectRepositoryRevision {
             branch,
-            base_sha: preparation.base_sha,
+            base_sha: String::new(),
         };
-        self.prepare_project_review_context(project_id, job_id, target, revision)
-            .await
+        self.prepare_project_review_context_with(
+            project_id,
+            job_id,
+            target,
+            revision,
+            ReviewSnapshotPolicy::ExistingOnly,
+        )
+        .await
     }
 
     async fn create_project_review_repository_view(
