@@ -142,8 +142,14 @@ pub(crate) async fn events(
 
 /// 客户端断点只接受规范的 `history:<正数>`；完全缺省才是新订阅。
 ///
-/// header 与 query 同时出现时必须一致；非法、裸 revision、0 与冲突都返回参数错误，不能
-/// 悄悄退化成全新订阅或 latest。
+/// `query.after` 是创建 `EventSource` 时的首连下界，`Last-Event-ID` 是该连接后续原生自动
+/// 重连的真实进度（URL 不随重连改写）。两者都合法时这是明确的时序关系，不是同义值兜底：
+///
+/// - `header >= query`：正常推进，采用 header；
+/// - `header < query`：真正的进度回退，报参数错误。
+///
+/// 只有一项时使用该项。任何已提供项自身非法、裸 revision 或 0 都直接报错，不因另一项有效
+/// 而吞掉；也不退化成全新订阅或 latest。
 fn resume_cursor(headers: &HeaderMap, query: Option<u64>) -> Result<Option<u64>, ApiError> {
     let header = headers
         .get("last-event-id")
@@ -161,8 +167,9 @@ fn resume_cursor(headers: &HeaderMap, query: Option<u64>) -> Result<Option<u64>,
         return Err(invalid_resume("after 必须是正数持久断点"));
     }
     match (header, query) {
-        (Some(header), Some(query)) if header != query => Err(invalid_resume(format!(
-            "Last-Event-ID 与 after 冲突：{header} != {query}"
+        (Some(header), Some(query)) if header >= query => Ok(Some(header)),
+        (Some(header), Some(query)) => Err(invalid_resume(format!(
+            "Last-Event-ID 早于 after 首连下界：{header} < {query}"
         ))),
         (header, query) => Ok(header.or(query)),
     }
