@@ -9,7 +9,6 @@ use std::{
 use any_agent::model::InferenceBillingRecord;
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
-use serde::Serialize;
 
 use super::{billing::schema, ensure, invalid};
 use crate::{
@@ -18,27 +17,22 @@ use crate::{
     layout::{BILLING_FILE, LAYOUT, LEGACY_BILLING_FILE},
 };
 
-/// 运行主线前接续；恢复仅用于反向接续之前已经移动的同一个账本。
-pub enum BillingHandoffDirection {
-    Forward,
-    Restore,
-}
+mod receipt;
+pub use receipt::BillingHandoff;
+use receipt::{Direction, Outcome, RECEIPT_VERSION, Snapshot};
 
-/// 仅记录改名路径；即使目录同步失败，也返回已经移动的文件。
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum BillingHandoff {
-    NoChange,
-    Renamed {
-        from: PathBuf,
-        to: PathBuf,
-        directory_synced: bool,
-    },
+/// 运行主线前接续；恢复只接受本轮正向移动的回执。
+pub enum BillingHandoffDirection<'a> {
+    Forward,
+    Restore(&'a BillingHandoff),
 }
 
 /// 持有现有的服务锁，预检唯一的共享账本后无覆盖改名。
 /// 不创建数据目录、锁文件、账本、备份或 SQLite 伴随文件。
-pub fn handoff_billing(root: &Path, direction: BillingHandoffDirection) -> Result<BillingHandoff> {
+pub fn handoff_billing(
+    root: &Path,
+    direction: BillingHandoffDirection<'_>,
+) -> Result<BillingHandoff> {
     ensure(root.is_absolute(), "数据目录必须是绝对路径")?;
     let root = root.canonicalize()?;
     ensure(root.to_str().is_some(), "路径必须可写入 UTF-8 接续回执")?;
@@ -54,47 +48,89 @@ pub fn handoff_billing(root: &Path, direction: BillingHandoffDirection) -> Resul
     lock.try_lock()
         .map_err(|_| invalid("无法独占服务锁；请确认服务已停止且没有其他维护进程"))?;
 
-    let sessions = root.join("sessions");
-    let layout = sessions.join(LAYOUT);
+    let relative_layout = Path::new("sessions").join(LAYOUT);
+    let v1 = relative_layout.join(LEGACY_BILLING_FILE);
+    let v2 = relative_layout.join(BILLING_FILE);
+    let (direction, expected_identity) = match direction {
+        BillingHandoffDirection::Forward => (Direction::Forward, None),
+        BillingHandoffDirection::Restore(receipt) => {
+            ensure(receipt.version == RECEIPT_VERSION, "不支持该接续回执版本")?;
+            ensure(
+                receipt.direction == Direction::Forward,
+                "恢复只接受正向接续回执",
+            )?;
+            ensure(
+                receipt.data_dir.as_os_str() == root.as_os_str(),
+                "回执数据目录与指定目录不一致",
+            )?;
+            let Outcome::Moved {
+                from, to, identity, ..
+            } = &receipt.outcome
+            else {
+                return Err(invalid("恢复只接受已发生移动的回执"));
+            };
+            ensure(
+                from.as_os_str() == v1.as_os_str() && to.as_os_str() == v2.as_os_str(),
+                "回执账本路径与固定布局不一致",
+            )?;
+            (Direction::Restore, Some(identity))
+        }
+    };
+    let mut report = BillingHandoff {
+        version: RECEIPT_VERSION,
+        direction,
+        data_dir: root,
+        outcome: Outcome::NoChange,
+    };
+
+    let sessions = report.data_dir.join("sessions");
+    let layout = report.data_dir.join(relative_layout);
     for path in [&sessions, &layout] {
         match fs::symlink_metadata(path) {
             Ok(meta) => ensure(meta.is_dir(), "会话路径不是普通目录")?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return match direction {
-                    BillingHandoffDirection::Forward => Ok(BillingHandoff::NoChange),
-                    BillingHandoffDirection::Restore => Err(invalid("找不到待恢复账本的目录")),
+                return match &report.direction {
+                    Direction::Forward => Ok(report),
+                    Direction::Restore => Err(invalid("找不到待恢复账本的目录")),
                 };
             }
             Err(error) => return Err(error.into()),
         }
     }
-    let v1 = layout.join(LEGACY_BILLING_FILE);
-    let v2 = layout.join(BILLING_FILE);
     let (old, new) = check_paths(&layout)?;
-    let (from, to) = match (direction, old, new) {
+    let (from, to) = match (&report.direction, old, new) {
         (_, true, true) => return Err(invalid("两种名称的账本并存；不允许合并或覆盖")),
-        (BillingHandoffDirection::Forward, true, false) => (v1, v2),
-        (BillingHandoffDirection::Forward, false, _) => {
-            return Ok(BillingHandoff::NoChange);
-        }
-        (BillingHandoffDirection::Restore, false, true) => (v2, v1),
-        (BillingHandoffDirection::Restore, true, false)
-        | (BillingHandoffDirection::Restore, false, false) => {
+        (Direction::Forward, true, false) => (v1, v2),
+        (Direction::Forward, false, _) => return Ok(report),
+        (Direction::Restore, false, true) => (v2, v1),
+        (Direction::Restore, true, false) | (Direction::Restore, false, false) => {
             return Err(invalid("反向接续只接受唯一存在的 v2 账本"));
         }
     };
-    validate_source(&from)?;
+    let source = report.data_dir.join(&from);
+    let target = report.data_dir.join(&to);
+    let snapshot = Snapshot::read(&source)?;
+    if let Some(expected) = expected_identity {
+        ensure(
+            expected == &snapshot.identity,
+            "账本与本轮接续回执身份或内容不一致；保留现场",
+        )?;
+    }
+    validate_source(&source)?;
     let dir = File::open(&layout)?;
     ensure(
         check_paths(&layout)? == (old, new),
         "账本路径在预检期间变动",
     )?;
-    renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
-    Ok(BillingHandoff::Renamed {
+    snapshot.require_same_file(&fs::symlink_metadata(&source)?)?;
+    renameat_with(CWD, &source, CWD, &target, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+    report.outcome = Outcome::Moved {
         from,
         to,
+        identity: snapshot.identity,
         directory_synced: dir.sync_all().is_ok(),
-    })
+    };
+    Ok(report)
 }
 
 fn check_paths(layout: &Path) -> Result<(bool, bool)> {
