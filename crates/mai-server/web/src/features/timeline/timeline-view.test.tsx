@@ -81,7 +81,7 @@ describe("ThreadTimeline PL v2 原生时间线", () => {
     ]} />)
 
     expect(screen.getByText("Run command")).toBeVisible()
-    expect(screen.getByText("Active")).toHaveClass("sr-only")
+    expect(screen.getByText("Active")).toBeVisible()
     expect(screen.getByText(/still thinking/)).toBeVisible()
   })
 
@@ -177,7 +177,6 @@ it("按需查看真实嵌套调用与工具输出，折叠行只显示一个摘�
   expect(screen.queryByText("Check the repository")).not.toBeInTheDocument()
   await userEvent.click(screen.getByRole("button", { name: /2 work items/ }))
   const header = screen.getByRole("button", { name: /Run program Check the repository/ })
-  expect(header).toHaveClass("whitespace-nowrap")
   expect(header.querySelector("p")).toBeNull()
   expect(within(header).getAllByText("Check the repository")).toHaveLength(1)
   expect(screen.queryByText("git status")).not.toBeInTheDocument()

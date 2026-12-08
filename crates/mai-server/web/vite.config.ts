@@ -53,7 +53,6 @@ export default defineConfig({
           if (!packageName) return undefined
           if (["react", "react-dom", "scheduler", "react-router", "react-router-dom"].includes(packageName)) return "react"
           if (["@tanstack/react-query", "zustand"].includes(packageName)) return "state"
-          if (["marked", "dompurify", "highlight.js"].includes(packageName)) return "content"
           if (packageName === "radix-ui" || packageName.startsWith("@radix-ui/") || packageName === "lucide-react" || packageName === "sonner") return "ui"
           return undefined
         },

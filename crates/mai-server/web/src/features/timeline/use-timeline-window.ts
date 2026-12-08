@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query"
-import { useCallback, useEffect, useId, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 
-import type { ThreadStore, ThreadStoreState } from "@/events/thread-store"
+import { ApiError } from "@/api/client"
 
 import { getTimelinePage, type TimelinePage, type TimelineRow } from "./window-api"
 import { mergeWindowRows } from "./window-entries"
@@ -11,6 +11,7 @@ const TAIL_THROTTLE_MS = 300
 export class EarlierCursorError extends Error {}
 
 interface WindowState {
+  availability?: TimelinePage["availability"]
   rows: TimelineRow[]
   viewKey: number
   nextBefore: string | null
@@ -28,63 +29,61 @@ const EMPTY_WINDOW: WindowState = {
 }
 
 function applyTail(current: WindowState, page: TimelinePage, reset: boolean): WindowState {
-  const previousCut = current.durableThrough
-  if (!reset && previousCut !== null && page.durable_through < previousCut) {
+  if (!reset && current.durableThrough !== null && page.consistency === "reload_required") {
     return { ...current, pending: false, tailError: undefined, reloadSuggested: true }
   }
-  const first = page.rows[0]
-  const disjoint = !reset && previousCut !== null
-    && ((page.coverage.scanned_from ?? previousCut) > previousCut + 1
-      || (page.coverage.scanned_from === previousCut + 1 && first?.source_sequence === previousCut + 1
-        && first.source_position > 1 && page.next_before !== null))
   return {
     ...current,
     pending: false,
+    availability: page.availability,
     tailError: undefined,
     viewKey: reset ? current.viewKey + 1 : current.viewKey,
     olderError: reset ? undefined : current.olderError,
     olderResult: reset ? undefined : current.olderResult,
     rows: mergeWindowRows(reset ? [] : current.rows, page.rows, "tail"),
-    nextBefore: reset || previousCut === null ? page.next_before : current.nextBefore,
+    nextBefore: reset || current.durableThrough === null
+      ? (page.continuation.kind === "earlier" ? page.continuation.before : null) : current.nextBefore,
     durableThrough: page.durable_through,
-    reloadSuggested: (!reset && current.reloadSuggested) || disjoint || page.coverage.may_require_reload,
+    reloadSuggested: !reset && (current.reloadSuggested || page.consistency === "reload_required"),
   }
 }
 
-function refreshSignal(next: ThreadStoreState, previous: ThreadStoreState) {
-  const before = previous.snapshot
-  const after = next.snapshot
-  if (!after) return false
-  return !before || (next.connection === "live" && previous.connection !== "live")
-    || next.archiveThrough !== previous.archiveThrough
-    || next.durableCursor !== previous.durableCursor
-    || before.activeTurn?.id !== after.activeTurn?.id
-    || before.activeTurn?.revision !== after.activeTurn?.revision
-    || before.thread.status !== after.thread.status
-    || before.activity?.tools?.latestStarted?.callId !== after.activity?.tools?.latestStarted?.callId
-}
+export type SubscribeTimeline = (refresh: () => void) => () => void
 
 /** 最新页与冻结游标分开读取。事件合并节流，无轮询，读取结果不反过来触发请求。 */
-export function useTimelineWindow(threadId: string, store: ThreadStore) {
+export function useTimelineWindow(path: string, subscribe?: SubscribeTimeline, sourceVersion?: string) {
   const queryClient = useQueryClient()
   const windowId = useId()
   const [view, setView] = useState(EMPTY_WINDOW)
-  const actions = useRef<{ tail(reset?: boolean): void; older(before: string): boolean } | null>(null)
+  const actions = useRef<{ tail(reset?: boolean): void; older(before: string): boolean; sourceChanged(): void; invalidate(): void } | null>(null)
 
   useEffect(() => {
     const scope = new AbortController()
     let timer: number | undefined
+    let tailRequest: AbortController | undefined
     let tailRunning = false
     let tailQueued = false
     let resetQueued = false
     let resetRunning = false
     let olderRequest: AbortController | undefined
     let currentBefore: string | null = null
-    let hasTail = false
+    let refreshCursor: string | undefined
+    let frozenCut: number | undefined
     let generation = 0
+    let blocked = false
+    let availability: TimelinePage["availability"] | undefined
     const visited = new Set<string>()
 
+    function invalidate() {
+      blocked = true
+      tailRequest?.abort()
+      olderRequest?.abort()
+      olderRequest = undefined
+      setView((current) => ({ ...current, loadingOlder: false, reloadSuggested: true }))
+    }
+
     function queueTail(reset = false) {
+      if (blocked && !reset) return
       tailQueued = true
       resetQueued ||= reset
       if (tailRunning || timer !== undefined) return
@@ -104,12 +103,19 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
         olderRequest = undefined
         setView((current) => ({ ...current, loadingOlder: false }))
       }
+      const request = new AbortController()
+      tailRequest = request
       try {
-        const page = await getTimelinePage(threadId, scope.signal)
-        if (scope.signal.aborted) return
-        if (reset || !hasTail) {
-          currentBefore = page.next_before
-          hasTail = true
+        const after = reset ? undefined : refreshCursor
+        const page = await getTimelinePage(path, request.signal, { kind: "latest", after })
+        if (scope.signal.aborted || request.signal.aborted) return
+        if (page.consistency === "reload_required") invalidate()
+        else if (reset) blocked = false
+        availability = page.availability
+        if (after === undefined || page.consistency === "mergeable") refreshCursor = page.refresh_cursor
+        if (after === undefined) {
+          frozenCut = page.durable_through
+          currentBefore = page.continuation.kind === "earlier" ? page.continuation.before : null
           if (reset) {
             generation += 1
             visited.clear()
@@ -117,7 +123,7 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
         }
         setView((current) => applyTail(current, page, reset))
       } catch (error) {
-        if (!scope.signal.aborted) setView((current) => ({ ...current, pending: false, tailError: asError(error) }))
+        if (!scope.signal.aborted && !request.signal.aborted) setView((current) => ({ ...current, pending: false, tailError: asError(error) }))
       } finally {
         tailRunning = false
         resetRunning = false
@@ -131,8 +137,8 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
       setView((current) => ({ ...current, loadingOlder: true, olderError: undefined }))
       try {
         const page = await queryClient.fetchQuery({
-          queryKey: ["thread-timeline-earlier", threadId, windowId, generation, before],
-          queryFn: () => getTimelinePage(threadId, request.signal, before),
+          queryKey: ["timeline-earlier", path, windowId, generation, before],
+          queryFn: () => getTimelinePage(path, request.signal, { kind: "earlier", before }),
           retry: false,
           staleTime: 0,
           gcTime: 0,
@@ -140,21 +146,26 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
           networkMode: "always",
         })
         if (request.signal.aborted) return
-        if (page.next_before !== null && (page.next_before === before || visited.has(page.next_before))) {
+        if (page.durable_through !== frozenCut) {
+          throw new EarlierCursorError("The earlier history cut changed")
+        }
+        const next = page.continuation.kind === "earlier" ? page.continuation.before : null
+        if (next !== null && (next === before || visited.has(next))) {
           throw new EarlierCursorError("The earlier history cursor did not advance")
         }
         visited.add(before)
-        currentBefore = page.next_before
+        currentBefore = next
         setView((current) => ({
           ...current,
           rows: mergeWindowRows(current.rows, page.rows, "older"),
-          nextBefore: page.next_before,
+          nextBefore: next,
           loadingOlder: false,
           olderResult: page.rows.some((row) => !current.rows.some((existing) => existing.source_sequence === row.source_sequence && existing.source_position === row.source_position)) ? "loaded" : "empty",
-          reloadSuggested: current.reloadSuggested || page.coverage.may_require_reload,
+          reloadSuggested: current.reloadSuggested || page.consistency === "reload_required",
         }))
       } catch (error) {
-        if (!request.signal.aborted) setView((current) => ({ ...current, loadingOlder: false, olderResult: undefined, olderError: asError(error) }))
+        if (!request.signal.aborted && error instanceof ApiError && error.status === 409) invalidate()
+        else if (!request.signal.aborted) setView((current) => ({ ...current, loadingOlder: false, olderResult: undefined, olderError: asError(error) }))
       } finally {
         if (olderRequest === request) olderRequest = undefined
       }
@@ -162,33 +173,50 @@ export function useTimelineWindow(threadId: string, store: ThreadStore) {
 
     actions.current = {
       tail: queueTail,
+      invalidate,
+      sourceChanged: () => {
+        tailRequest?.abort()
+        olderRequest?.abort()
+        if (refreshCursor && availability !== "waiting") invalidate()
+        else queueTail(true)
+      },
       older: (before) => {
-        if (before !== currentBefore || olderRequest || resetQueued || resetRunning) return false
+        if (blocked || before !== currentBefore || olderRequest || resetQueued || resetRunning) return false
         void readOlder(before)
         return true
       },
     }
-    const unsubscribe = store.subscribe((next, previous) => {
-      if (refreshSignal(next, previous)) queueTail()
-    })
     // 先发初始请求；首帧或请求期间到达的已提交信号最多再合并成一次 tail 读取。
     void readTail()
 
     return () => {
       actions.current = null
-      unsubscribe()
       scope.abort()
+      tailRequest?.abort()
       olderRequest?.abort()
       window.clearTimeout(timer)
     }
-  }, [threadId, store, queryClient, windowId])
+  }, [path, queryClient, windowId])
 
-  const loadEarlier = useCallback(() => view.nextBefore !== null
-    && (actions.current?.older(view.nextBefore) ?? false), [view.nextBefore])
+  useEffect(() => subscribe?.(() => actions.current?.tail()), [subscribe])
+
+  const previousVersion = useRef(sourceVersion)
+  useLayoutEffect(() => {
+    if (previousVersion.current !== sourceVersion) {
+      previousVersion.current = sourceVersion
+      actions.current?.sourceChanged()
+    }
+  }, [sourceVersion])
+
+  const sourceInvalidated = useCallback(() => actions.current?.invalidate(), [])
+
+  const loadEarlier = useCallback(() => !view.reloadSuggested && view.nextBefore !== null
+    && (actions.current?.older(view.nextBefore) ?? false), [view.nextBefore, view.reloadSuggested])
 
   return {
     ...view,
     loadEarlier,
+    sourceInvalidated,
     retryTail: () => actions.current?.tail(),
     resync: () => actions.current?.tail(true),
   }

@@ -18,8 +18,8 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
 
-import { buildReviewActivity } from "./review-activity"
-import { ReviewActivityList } from "./review-activity-list"
+import { ReviewConclusion } from "./review-conclusion"
+import { ReviewTimeline } from "./review-timeline"
 import { formatReviewDate, formatReviewDuration, pullRequestUrl, shortSha } from "./review-formatters"
 import { latestReviewAttempt, projectReviewUsage, reviewJobIsActive, reviewSkipReasonLabel } from "./review-job-model"
 import { EnvironmentWarningBadge, ReviewOutcome } from "./review-presentation"
@@ -194,7 +194,7 @@ function ReviewAttemptActivity({ projectId, attempt }: { projectId: string; atte
   const inputId = detail.data?.input_id ?? attempt?.input_id
   const storedTurnId = detail.data?.turn_id ?? attempt?.turn_id
   // 旧归档可能把 input_id 保存在 turn_id；仅有该旧值时让计费端点按 run 解析。
-  const resolvedTurnId = detail.data?.history?.turn.id ?? (inputId ? storedTurnId : undefined)
+  const resolvedTurnId = inputId ? storedTurnId : undefined
   const billingEnabled = Boolean(reviewerId && (inputId || storedTurnId || resolvedTurnId))
   const billing = useInfiniteQuery(projectReviewRunBillingQuery(projectId, {
     runId: attempt?.id,
@@ -204,9 +204,18 @@ function ReviewAttemptActivity({ projectId, attempt }: { projectId: string; atte
   if (!attempt) return null
   if (detail.isLoading) return <LoadingState rows={3} />
   if (detail.error) return <ErrorState error={detail.error} retry={() => void detail.refetch()} />
-  const activity = detail.data ? buildReviewActivity(detail.data) : null
   const billingRecords = billing.data?.pages.flatMap((page) => page.records.filter((record) => !resolvedTurnId || record.turnId === resolvedTurnId)) ?? []
-  return <section aria-label="Attempt activity" className="flex flex-col gap-4 border-t pt-4"><div className="flex flex-col gap-1"><h4 className="text-sm font-medium">Attempt activity</h4>{activity && <ReviewActivityList activity={activity} />}</div>{billingEnabled && <ReviewBillingDetails billing={billingRecords} loading={billing.isLoading} error={billing.error} hasNext={Boolean(billing.hasNextPage)} loadNext={() => void billing.fetchNextPage()} loadingNext={billing.isFetchingNextPage} />}</section>
+  return <section aria-label="Attempt activity" className="flex flex-col gap-4 border-t pt-4">
+    <h4 className="text-sm font-medium">Attempt activity</h4>
+    {detail.data && <>
+      {detail.data.history_status === "not_started"
+        ? <p className="text-sm text-muted-foreground">该输入已受理，但尚未启动对应 Turn 就已结束；没有生成执行历史。</p>
+        : <ReviewTimeline projectId={projectId} run={detail.data} />}
+      <ReviewConclusion run={detail.data} />
+    </>}
+    {billingEnabled && <ReviewBillingDetails billing={billingRecords} loading={billing.isLoading} error={billing.error}
+      hasNext={Boolean(billing.hasNextPage)} loadNext={() => void billing.fetchNextPage()} loadingNext={billing.isFetchingNextPage} />}
+  </section>
 }
 
 function ReviewBillingDetails({ billing, loading, error, hasNext, loadNext, loadingNext }: { billing: ReviewInferenceBilling[]; loading: boolean; error: Error | null; hasNext: boolean; loadNext(): void; loadingNext: boolean }) {

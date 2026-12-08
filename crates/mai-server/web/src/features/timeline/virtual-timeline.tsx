@@ -1,15 +1,21 @@
 import { ArrowDown } from "lucide-react"
 import { useRef, useState, type ReactNode } from "react"
-import { Virtuoso, type VirtuosoHandle } from "react-virtuoso"
+import { Virtuoso, type ContextProp, type VirtuosoHandle } from "react-virtuoso"
 
 import { Button } from "@/components/ui/button"
 
-import { THREAD_READING_AXIS } from "../thread-reading-axis"
+import { THREAD_READING_AXIS } from "../thread/thread-reading-axis"
 
 const FIRST_INDEX = 1_000_000_000
 const INITIAL_POSITION = { index: "LAST", align: "end" } as const
 
 const entryKey = (_index: number, entry: { key: string }) => entry.key
+
+function EmptyTimeline({ context }: ContextProp<ReactNode>) {
+  return <div className={THREAD_READING_AXIS}>{context}</div>
+}
+
+const listComponents = { EmptyPlaceholder: EmptyTimeline }
 
 /** Thread 工作区有自己的滚动区域；嵌在 Sheet/Drawer 里的时间线继续使用父级滚动。 */
 export function VirtualTimeline<Entry extends { key: string }>({ entries, renderEntry, empty, scrollerRef, onMeasured }: {
@@ -33,31 +39,28 @@ export function VirtualTimeline<Entry extends { key: string }>({ entries, render
     setHead({ key: firstKey, index: firstItemIndex })
   }
 
-  if (!entries.length) return (
-    <div ref={scrollerRef} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-      <div className={THREAD_READING_AXIS}>{empty}</div>
-    </div>
-  )
-
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <Virtuoso
+        key={entries.length ? "entries" : "empty"}
         ref={list}
         scrollerRef={scrollerRef}
         totalListHeightChanged={onMeasured}
         tabIndex={0}
-        className="min-h-0 flex-1 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="min-h-0 min-w-0 flex-1 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        components={listComponents}
+        context={empty}
         data={entries}
         firstItemIndex={firstItemIndex}
-        initialTopMostItemIndex={INITIAL_POSITION}
+        initialTopMostItemIndex={entries.length ? INITIAL_POSITION : 0}
         computeItemKey={entryKey}
         followOutput
         atBottomStateChange={setAtBottom}
         increaseViewportBy={160}
-        itemContent={(_index, entry) => <div className={`${THREAD_READING_AXIS} flex flex-col py-2`}>{renderEntry(entry)}</div>}
+        itemContent={(_index, entry) => <div className={`${THREAD_READING_AXIS} flex flex-col gap-1 py-2.5`}>{renderEntry(entry)}</div>}
       />
       <div className={`${THREAD_READING_AXIS} pointer-events-none relative h-0 shrink-0`}>
-        {(!atBottom || jumpFocused) && (
+        {entries.length > 0 && (!atBottom || jumpFocused) && (
           <Button type="button" variant="outline" size="sm" aria-disabled={atBottom}
             className="pointer-events-auto absolute end-3 bottom-3 z-10 rounded-full bg-background shadow-sm sm:end-6"
             onFocus={() => setJumpFocused(true)} onBlur={() => setJumpFocused(false)}

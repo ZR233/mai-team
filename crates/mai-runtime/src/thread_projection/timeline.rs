@@ -230,6 +230,13 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
 }
 
 impl Fragment<'_> {
+    pub(crate) fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::Text { turn, .. } | Self::Tool { turn, .. } => *turn,
+            Self::ContextChanged => None,
+        }
+    }
+
     pub(crate) fn row(
         &self,
         thread: AgentId,

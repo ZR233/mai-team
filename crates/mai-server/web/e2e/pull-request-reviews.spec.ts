@@ -1,5 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test"
 
+import type { TimelinePage, TimelineRow } from "../src/features/timeline/window-api"
+
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     class QuietEventSource extends EventTarget {
@@ -12,12 +14,22 @@ test.beforeEach(async ({ page }) => {
       onopen: ((event: Event) => void) | null = null
       onmessage: ((event: MessageEvent) => void) | null = null
       onerror: ((event: Event) => void) | null = null
+      private relay = (signal: Event) => {
+        const { url, name, data } = (signal as CustomEvent<{ url: string; name: string; data?: unknown }>).detail
+        if (this.readyState === QuietEventSource.OPEN && this.url === url) {
+          this.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data ?? {}) }))
+        }
+      }
       constructor(url: string | URL) {
         super()
         this.url = String(url)
+        window.addEventListener("fixture-review-sse", this.relay)
         window.setTimeout(() => this.onopen?.(new Event("open")), 0)
       }
-      close() { this.readyState = QuietEventSource.CLOSED }
+      close() {
+        this.readyState = QuietEventSource.CLOSED
+        window.removeEventListener("fixture-review-sse", this.relay)
+      }
     }
     Object.defineProperty(window, "EventSource", { configurable: true, value: QuietEventSource })
   })
@@ -39,7 +51,7 @@ test("PR 聚合列表分页并在详情切换执行和未执行历史", async ({
   await expect(page.getByText("Attempt 1")).toBeVisible()
   await expect(page.getByText("Review completed").first()).toBeVisible()
   await expect(page.getByRole("feed", { name: "Conversation timeline" })).toBeVisible()
-  const response = page.getByRole("article", { name: "Mai Team response" })
+  const response = page.getByRole("article", { name: "Mai Team response" }).filter({ hasText: "Review response from shared Timeline" })
   await expect(response).toContainText("Review response from shared Timeline")
 
   await page.keyboard.press("Escape")
@@ -73,6 +85,116 @@ test("Merged 覆盖主列表结果并保留原始 review 历史", async ({ page 
   await expect(page.getByText("Approved", { exact: true })).toBeVisible()
   await expect(page.getByRole("button", { name: "Re-review" })).toHaveCount(0)
 })
+
+test("Review 归档使用共享旧页、虚拟滚动和分段详情，可截图", async ({ page }, info) => {
+  // Timeline 挂载后可能自动加载旧页，必须在导航前注册监听。
+  const older = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    return url.pathname === `${reviewRunPath}/timeline` && url.searchParams.get("before") === "fixture-review-older"
+  })
+  await openExecutedReview(page)
+  const feed = page.getByRole("feed", { name: "Conversation timeline" })
+  await expect(feed.getByText("Review response from shared Timeline")).toBeVisible()
+  await page.screenshot({ path: info.outputPath("review-timeline.png") })
+  const scroller = feed.locator('[data-virtuoso-scroller]')
+  await scroller.focus()
+  await scroller.press("Home")
+  await older
+  await expect(page.getByText(/earlier history loaded/i)).toBeVisible()
+  // 前插保留锚点；再次滚到起点后才查找刚挂载的早期条目。
+  await scroller.press("End")
+  await scroller.press("Home")
+  await expect(feed.getByText("Review pull request #42.")).toBeVisible()
+  await feed.getByRole("button", { name: "Load detail", exact: true }).click()
+  await expect(feed.getByText("Scoped review evidence")).toBeVisible()
+  await feed.getByRole("button", { name: "Load more detail" }).click()
+  await expect(feed.getByText(/UTF-8: 完成/)).toBeVisible()
+  await page.screenshot({ path: info.outputPath("review-timeline-expanded.png") })
+  await feed.getByRole("button", { name: "Jump to latest" }).click()
+  await expect(feed.getByText("Review response from shared Timeline")).toBeVisible()
+})
+
+test("Review 等待绑定、按提交信号刷新、显式重载归档并隔离 attempt", async ({ page }) => {
+  let phase: "waiting" | "live" | "archived" = "waiting"
+  let committed = false
+  const liveRun = { ...reviewRun, id: "run-2", attempt_index: 2, status: "running", finished_at: null }
+  await page.route("**/review-jobs/executed-job", (route) => json(route, {
+    ...reviewJob("executed-job", 42, "succeeded", 2), attempts: [reviewRun, liveRun],
+  }))
+  await page.route("**/review-runs/run-2", (route) => json(route, {
+    ...liveRun, status: phase === "archived" ? "succeeded" : "running",
+    input_id: phase === "waiting" ? null : "input-2",
+    timeline: phase === "live" ? { kind: "live", signal_thread_id: "reviewer-1" } : { kind: phase },
+  }))
+  await page.route("**/review-runs/run-2/timeline?*", (route) => {
+    const after = new URL(route.request().url()).searchParams.get("after")
+    if (phase === "waiting") return json(route, { ...timelineReply([], "fixture-waiting", 0), availability: "waiting" })
+    if (phase === "archived") return json(route, {
+      ...timelineReply(after ? [] : [reviewText(1, "Archived second attempt")], "fixture-archived", 1),
+      consistency: after ? "reload_required" : "mergeable",
+    })
+    return json(route, timelineReply([reviewText(1, "Live second attempt"),
+      ...(committed ? [reviewText(2, "A new committed message")] : [])], committed ? "fixture-live-2" : "fixture-live-1", committed ? 2 : 1))
+  })
+  await page.addInitScript(() => {
+    const request = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const url = new URL(String(input), window.location.origin)
+      if (url.pathname.endsWith("/run-2/timeline") && url.searchParams.get("after") === "fixture-archived") {
+        init?.signal?.addEventListener("abort", () => { document.documentElement.dataset.reviewRefreshAborted = "true" }, { once: true })
+      }
+      return request(input, init)
+    }
+  })
+  await openExecutedReview(page)
+  const feed = page.getByRole("feed", { name: "Conversation timeline" })
+  await page.getByRole("button", { name: /Attempt 2/ }).click()
+  await expect(feed.getByText("Waiting for review input…")).toBeVisible()
+  phase = "live"
+  await reviewFixtureEvent(page, "/events/product", "project_review_queued", { type: "project_review_queued", project_id: "project-1" })
+  await expect(feed.getByText("Live second attempt")).toBeVisible()
+  const refresh = page.waitForRequest((request) => new URL(request.url()).searchParams.get("after") === "fixture-live-1")
+  committed = true
+  await reviewFixtureEvent(page, "/threads/reviewer-1/events", "historyAdvanced", { type: "historyAdvanced", threadId: "reviewer-1", durableThrough: 2 })
+  await refresh
+  await expect(feed.getByText("A new committed message")).toBeVisible()
+  phase = "archived"
+  await reviewFixtureEvent(page, "/events/product", "project_review_queued", { type: "project_review_queued", project_id: "project-1" })
+  await expect(page.getByRole("button", { name: /Reload latest/ })).toBeVisible()
+  await expect(feed.getByText("Archived second attempt")).toHaveCount(0)
+  await page.getByRole("button", { name: /Reload latest/ }).click()
+  await expect(feed.getByText("Archived second attempt")).toBeVisible()
+  await expect(feed.getByText("Live second attempt")).toHaveCount(0)
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => { release = resolve })
+  const refreshRunTwo = (url: URL) => url.pathname.endsWith("/run-2/timeline") && url.searchParams.get("after") === "fixture-archived"
+  await page.route(refreshRunTwo, async (route) => {
+    await pending
+    await route.abort()
+  })
+  try {
+    const started = page.waitForRequest((request) => refreshRunTwo(new URL(request.url())))
+    await page.getByRole("button", { name: "Refresh latest" }).click()
+    await started
+    await page.getByRole("button", { name: /Attempt 1/ }).click()
+    await expect(page.locator("html")).toHaveAttribute("data-review-refresh-aborted", "true")
+    await expect(feed.getByText("Review response from shared Timeline")).toBeVisible()
+  } finally {
+    release()
+  }
+  await expect(feed.getByText("Archived second attempt")).toHaveCount(0)
+})
+
+async function openExecutedReview(page: Page) {
+  await page.goto("/projects/project-1?view=review")
+  await pullRequestEntry(page, 42).click()
+  await page.getByRole("combobox", { name: "Review history" }).click()
+  await page.getByRole("option", { name: /succeeded/i }).click()
+}
+
+function reviewFixtureEvent(page: Page, url: string, name: string, data: unknown) {
+  return page.evaluate((detail) => window.dispatchEvent(new CustomEvent("fixture-review-sse", { detail })), { url, name, data })
+}
 
 function pullRequestEntry(page: Page, pr: number) {
   return (page.viewportSize()?.width ?? 0) < 1024
@@ -140,7 +262,12 @@ async function installReviewFixture(page: Page) {
       ...reviewJob("executed-job", 42, "succeeded", 1),
       attempts: [reviewRun],
     })
-    if (path === "/projects/project-1/review-runs/run-1") return json(route, { ...reviewRun, history: reviewHistory })
+    if (path === reviewRunPath) return json(route, { ...reviewRun, timeline: { kind: "archived" } })
+    if (path === `${reviewRunPath}/timeline`) return json(route, reviewArchivePage(url.searchParams.has("before")))
+    if (path === `${reviewRunPath}/timeline/details/fixture.review`) return json(route, {
+      rows: [], result: url.searchParams.has("offset") ? " · UTF-8: 完成" : "Scoped review evidence",
+      next_offset: url.searchParams.has("offset") ? null : 22,
+    })
     return route.continue()
   })
 }
@@ -202,21 +329,32 @@ const reviewRun = {
   history_status: "available",
 }
 
-const reviewHistory = {
-  turn: {
-    id: "turn-1",
-    threadId: "thread-1",
-    revision: 1,
-    state: { kind: "completed", data: { startedAt: 1, completedAt: 8, completion: "normal" } },
-    updatedAt: 8,
-  },
-  contextDisposition: "active",
-  items: [
-    { id: "review-user", threadId: "thread-1", turnId: "turn-1", ordinal: 0, revision: 1, createdAt: 1, updatedAt: 1, state: { kind: "text", data: { channel: "user", text: "Review pull request #42.", lifecycle: { kind: "completed", data: { completedAt: 1 } } } } },
-    { id: "review-reasoning", threadId: "thread-1", turnId: "turn-1", ordinal: 1, revision: 1, createdAt: 2, updatedAt: 4, state: { kind: "thinking", data: { summary: ["Checking correctness and tests"], content: ["Inspecting the affected runtime paths."], lifecycle: { kind: "completed", data: { completedAt: 4 } } } } },
-    { id: "review-skill", threadId: "thread-1", turnId: "turn-1", ordinal: 2, revision: 1, createdAt: 5, updatedAt: 5, state: { kind: "skill", data: { activation: { name: "project-review", source: "project", providerId: "fixture", resourceBase: { kind: "directory", path: "/skills/project-review" }, turnId: "turn-1", cause: { kind: "tool", toolCallId: "skill-view" }, activatedAt: 5 } } } },
-    { id: "review-final", threadId: "thread-1", turnId: "turn-1", ordinal: 3, revision: 1, createdAt: 6, updatedAt: 8, state: { kind: "text", data: { channel: "final", text: "## Review response from shared Timeline\n\nThe change is correct overall; add one focused regression before merge.", lifecycle: { kind: "completed", data: { completedAt: 8 } } } } },
-  ],
+const reviewRunPath = "/projects/project-1/review-runs/run-1"
+
+function reviewText(sequence: number, text: string, detail: string | null = null): TimelineRow {
+  return {
+    key: `${sequence}.1`, source_sequence: sequence, source_position: 1, turn_id: "turn-1",
+    item_id: `review-message-${sequence}`, committed_at: sequence, identity_scope: null, detail,
+    kind: "text", channel: sequence === 1 ? "user" : "final", text, truncated: detail !== null,
+  }
+}
+
+function timelineReply(rows: TimelineRow[], refresh_cursor: string, durable_through: number): TimelinePage {
+  return {
+    rows, durable_through, refresh_cursor, availability: "ready", consistency: "mergeable", continuation: { kind: "end" },
+    coverage: { metadata_rows: rows.length, selected_bytes: 0, response_bytes: 0, scanned_through: null, scanned_from: null },
+  }
+}
+
+function reviewArchivePage(older: boolean): TimelinePage {
+  if (older) return timelineReply([reviewText(1, "Review pull request #42.", `${reviewRunPath}/timeline/details/fixture.review`)], "fixture-review-refresh", 18)
+  return {
+    ...timelineReply([
+      ...Array.from({ length: 16 }, (_, index) => reviewText(index + 2, `Review analysis note ${index + 1}`)),
+      reviewText(18, "## Review response from shared Timeline\n\nThe change is correct overall; add one focused regression before merge."),
+    ], "fixture-review-refresh", 18),
+    continuation: { kind: "earlier", before: "fixture-review-older" },
+  }
 }
 
 const projectSummary = {

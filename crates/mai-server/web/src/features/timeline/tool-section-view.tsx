@@ -8,6 +8,7 @@
 import { FileSearch } from "lucide-react"
 import { useState } from "react"
 
+import { CodeOutput } from "@/components/code-output"
 import { Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -22,7 +23,7 @@ export function ToolSectionView({ section }: { section: ToolSection }) {
       return <FactList title={section.title} items={section.items} />
     case "list":
       return (
-        <section className="flex flex-col gap-1.5">
+        <section className="flex min-w-0 flex-col gap-1.5">
           <h5 className="text-xs font-medium text-muted-foreground">{section.title}</h5>
           <ul className="flex flex-col gap-1 rounded-md border bg-muted/30 p-2.5 font-mono text-xs break-all">
             {section.items.map((item, index) => <li key={index}>{item}</li>)}
@@ -31,7 +32,7 @@ export function ToolSectionView({ section }: { section: ToolSection }) {
       )
     case "matches":
       return (
-        <section className="flex flex-col gap-1.5">
+        <section className="flex min-w-0 flex-col gap-1.5">
           <h5 className="text-xs font-medium text-muted-foreground">{section.title}</h5>
           <div className="divide-y rounded-md border">
             {section.items.map((match, index) => (
@@ -49,9 +50,9 @@ export function ToolSectionView({ section }: { section: ToolSection }) {
     case "markdown":
       return <ExpandableContent title={section.title} text={section.text} render={(value) => <Markdown variant="auxiliary">{value}</Markdown>} />
     case "diff":
-      return <ExpandableContent title={section.title} text={section.text} render={(value) => <pre className="font-mono text-xs">{value.split("\\n").map((line, index) => <span key={index} className={cn("block", line.startsWith("+") && "bg-emerald-50 text-emerald-900", line.startsWith("-") && "bg-red-50 text-red-900")}>{line || " "}</span>)}</pre>} />
+      return <ExpandableContent title={section.title} text={section.text} render={(value) => <CodeOutput code={value} language="diff" />} />
     case "code":
-      return <ExpandableContent title={section.title} text={section.text} render={(value) => <pre className="min-w-max font-mono text-xs whitespace-pre">{value}</pre>} />
+      return <ExpandableContent title={section.title} text={section.text} render={(value) => <CodeOutput code={value} />} />
     case "text":
       return <ExpandableContent title={section.title} text={section.text} render={(value) => <p className="text-xs">{value}</p>} />
   }
@@ -63,13 +64,13 @@ function matchLocation(match: { path?: string; line?: number; column?: number })
 
 function FactList({ title, items }: { title: string; items: { label: string; value: string }[] }) {
   return (
-    <section className="flex flex-col gap-1.5">
+    <section className="flex min-w-0 flex-col gap-1.5">
       <h5 className="text-xs font-medium text-muted-foreground">{title}</h5>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-md border bg-muted/45 p-2.5 text-xs">
         {items.map((item, index) => (
           <div key={index} className="col-span-2 grid grid-cols-subgrid">
             <dt className="text-muted-foreground">{item.label}</dt>
-            <dd className="font-mono break-all">{item.value}</dd>
+            <dd className="min-w-0 font-mono break-all">{item.value}</dd>
           </div>
         ))}
       </dl>
@@ -83,7 +84,7 @@ function ExpandableContent({ title, text, render }: { title: string; text: strin
   const value = expanded ? text : preview
 
   return (
-    <section className="flex flex-col gap-1.5">
+    <section className="flex min-w-0 flex-col gap-1.5">
       <h5 className="text-xs font-medium text-muted-foreground">{title}</h5>
       <div tabIndex={0} aria-label={title} className={cn("max-w-full overflow-auto rounded-md border bg-background", expanded ? "max-h-[32rem]" : "max-h-64")}>
         <div className="p-2.5">{render(value)}</div>

@@ -487,26 +487,9 @@ impl AgentRuntime {
         let Some(turn) = snapshot.active_turn else {
             return Ok(None);
         };
-        self.read_active_turn_history(agent_id, turn).await.map(Some)
-    }
-
-    /// Review Run 只展示归属本次 input 的活动 Turn；冷 reviewer 无需为读取 Run 启动容器。
-    pub(crate) async fn active_review_turn_history(
-        self: &Arc<Self>,
-        agent_id: AgentId,
-        input_id: &str,
-    ) -> Result<Option<ThreadTurnHistory>> {
-        if self.resident_thread(agent_id).is_none() {
-            return Ok(None);
-        }
-        let snapshot = self.thread_snapshot(agent_id.to_string()).await?;
-        let Some(turn) = snapshot
-            .active_turn
-            .filter(|turn| turn.input_id.as_deref() == Some(input_id))
-        else {
-            return Ok(None);
-        };
-        self.read_active_turn_history(agent_id, turn).await.map(Some)
+        self.read_active_turn_history(agent_id, turn)
+            .await
+            .map(Some)
     }
 
     async fn read_active_turn_history(

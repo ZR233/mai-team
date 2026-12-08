@@ -1,5 +1,6 @@
 import { Braces, Download, FileOutput, FileSearch, FileText, GitPullRequest, NotebookPen, SquareTerminal, Wrench } from "lucide-react"
 
+import { CodeOutput } from "@/components/code-output"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 
 import { CompactWorkRow, WorkDetails } from "./work-row"
@@ -28,7 +29,7 @@ function ArtifactList({ artifacts }: { artifacts: { id?: string; label: string }
       <h5 className="text-xs font-medium text-muted-foreground">Artifacts</h5>
       <ul className="flex flex-col gap-1">
         {artifacts.map((artifact, index) => (
-          <li key={index}>
+          <li key={index} className="min-w-0 wrap-anywhere">
             {artifact.id
               ? <a className="flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs hover:bg-muted/45" href={`/artifacts/${encodeURIComponent(artifact.id)}/download`} download>
                   <FileOutput className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -66,9 +67,7 @@ function RawDataBlock({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex flex-col gap-1">
       <p className="text-xs text-muted-foreground">{label}</p>
-      <div className="max-h-48 overflow-auto rounded-md border bg-background">
-        <pre className="p-2.5 font-mono text-xs whitespace-pre">{value}</pre>
-      </div>
+      <CodeOutput code={value} />
     </div>
   )
 }

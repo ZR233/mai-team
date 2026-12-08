@@ -169,27 +169,12 @@ impl AgentRuntime {
     }
 
     pub async fn get_project_review_run(
-        self: &Arc<Self>,
+        &self,
         project_id: ProjectId,
         run_id: Uuid,
     ) -> Result<ProjectReviewRunDetail> {
         self.project(project_id).await?;
-        let mut detail =
-            projects::review::runs::get_project_review_run(&self.deps.store, project_id, run_id)
-                .await?;
-        if matches!(
-            detail.summary.status,
-            ProjectReviewRunStatus::Running | ProjectReviewRunStatus::Syncing
-        ) && let (Some(agent_id), Some(input_id)) = (
-            detail.summary.reviewer_agent_id,
-            detail.summary.accepted_input_id(),
-        ) {
-            detail.history = self.active_review_turn_history(agent_id, input_id).await?;
-            if let Some(history) = &detail.history {
-                detail.summary.turn_id = Some(history.turn.id.clone());
-            }
-        }
-        Ok(detail)
+        projects::review::runs::get_project_review_run(&self.deps.store, project_id, run_id).await
     }
 
     pub async fn list_project_review_run_billing(

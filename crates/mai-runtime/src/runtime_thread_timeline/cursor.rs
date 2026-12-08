@@ -1,6 +1,5 @@
 //! 不透明、带作用域的逆向锚点。并非权限凭据，由调用方重新检查 Thread 读取权限。
 
-use mai_protocol::AgentId;
 use mai_sessions::TimelineWindow;
 
 use super::invalid;
@@ -20,14 +19,14 @@ pub(super) struct Before {
 }
 
 impl Anchor {
-    pub fn parse_detail(id: AgentId, token: &str) -> Result<Self> {
+    pub fn parse_detail(id: &str, token: &str) -> Result<Self> {
         let [sequence, position] = split(id, token)?;
         parse_anchor(sequence, position)
     }
 }
 
 impl Before {
-    pub fn parse(id: AgentId, token: &str) -> Result<Self> {
+    pub fn parse(id: &str, token: &str) -> Result<Self> {
         let [cut, sequence, position] = split(id, token)?;
         let cut = cut
             .parse::<u64>()
@@ -42,7 +41,7 @@ impl Before {
         Ok(Self { cut, anchor })
     }
 
-    pub fn encode(self, id: AgentId) -> String {
+    pub fn encode(self, id: &str) -> String {
         format!(
             "v1.{id}.{}.{}.{}",
             self.cut, self.anchor.sequence, self.anchor.position
@@ -57,13 +56,13 @@ impl Before {
     }
 }
 
-fn split<const N: usize>(id: AgentId, token: &str) -> Result<[&str; N]> {
-    if token.len() > 128 {
+fn split<'a, const N: usize>(id: &str, token: &'a str) -> Result<[&'a str; N]> {
+    if token.len() > 256 {
         return Err(invalid("无效的时间线游标"));
     }
     let mut parts = token.split('.');
     let error = || invalid("无效的时间线游标或 Thread 归属");
-    if parts.next() != Some("v1") || parts.next() != Some(id.to_string().as_str()) {
+    if parts.next() != Some("v1") || parts.next() != Some(id) {
         return Err(error());
     }
     let mut fields = [""; N];
@@ -84,4 +83,34 @@ fn parse_anchor(sequence: &str, position: &str) -> Result<Anchor> {
         return Err(error());
     }
     Ok(Anchor { sequence, position })
+}
+
+/// 刷新游标保留来源代；与订阅重连游标无关。
+pub(super) struct Refresh;
+
+impl Refresh {
+    pub fn encode(scope: &str, generation: &str, frontier: u64) -> String {
+        format!("v2.{scope}.{generation}.{frontier}")
+    }
+
+    pub fn parse<'a>(scope: &str, token: &'a str) -> Result<(&'a str, u64)> {
+        let error = || invalid("无效的时间线刷新游标或来源归属");
+        let mut parts = token.split('.');
+        if token.len() > 256 || parts.next() != Some("v2") || parts.next() != Some(scope) {
+            return Err(error());
+        }
+        let generation = parts
+            .next()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(error)?;
+        let frontier = parts
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or_else(error)?;
+        if parts.next().is_some() {
+            return Err(error());
+        }
+        Ok((generation, frontier))
+    }
 }
