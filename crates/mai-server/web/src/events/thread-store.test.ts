@@ -101,6 +101,6 @@ function envelope(
     baseRevision: overrides.baseRevision ?? 0,
     revision,
     emittedAt: revision,
-    notification,
+    changes: [notification],
   }
 }

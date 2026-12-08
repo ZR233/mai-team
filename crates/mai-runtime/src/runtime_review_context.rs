@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn snapshot_command_creates_exact_detached_base_worktree() {
-        let command = create_review_snapshot_command(&view());
+        let command = create_review_snapshot_command(&view(), ReviewSnapshotPolicy::CreateIfAbsent);
 
         assert!(command.contains("worktree add --detach"));
         assert!(command.contains("review-contexts/00000000-0000-0000-0000-000000000000/repo"));

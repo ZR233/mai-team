@@ -164,7 +164,7 @@ describe("ThreadEventController", () => {
     expect(store.getState().connectionMessage).toBe("Thread stream unavailable after repeated reconnect attempts")
   })
 
-  it("Lagged 不进入 reducer，而是使 generation 失效", () => {
+  it("非法批次不进入 reducer，而是使 generation 失效", () => {
     vi.useFakeTimers()
     const store = new ThreadStoreRegistry().get("thread-a")
     const controller = new ThreadEventController(store)
@@ -173,13 +173,15 @@ describe("ThreadEventController", () => {
     const source = FakeEventSource.instances[0]
     source.emit("snapshot", { type: "snapshot", snapshot: snapshot("thread-a") })
     const generation = store.getState().generation
+    // 来源换代（epoch 不同）必须先整帧重基，不能把新代增量拼到旧基线上。
     source.emit("notification", {
       type: "notification",
-      notification: envelope("thread-a", { type: "lagged", dropped: 7 }, { baseRevision: 0, revision: 1 }),
+      notification: envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") },
+        { epoch: "6f1b0c2d-3a4e-4b5c-8d9e-0f1a2b3c4d5e", baseRevision: 0, revision: 1 }),
     })
     expect(store.getState().generation).toBe(generation + 1)
     expect(store.getState().snapshot).toBeNull()
-    expect(store.getState().connectionMessage).toContain("lagged by 7")
+    expect(store.getState().connectionMessage).toContain("epoch changed")
   })
 
   it("dispose 会取消已经排队的重新订阅", () => {
@@ -246,6 +248,6 @@ function envelope(
     baseRevision: overrides.baseRevision ?? 0,
     revision,
     emittedAt: revision,
-    notification,
+    changes: [notification],
   }
 }

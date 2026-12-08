@@ -265,13 +265,17 @@ export type ThreadModeId = string;
 
 export type ThreadModelRouteSnapshot = { providerId: string, model: string, effort?: string, revision: number, available: boolean, unavailableReason?: string, };
 
-export type ThreadNotification = { "type": "threadStatusChanged", status: ThreadStatus, } | { "type": "turnStarted", turn: Turn, } | { "type": "turnUpdated", turn: Turn, } | { "type": "turnCompleted", turn: Turn, } | { "type": "interactionChanged", interaction: InteractionRequest, } | { "type": "threadRuntimeUpdated", runtime: ThreadRuntimeSnapshot, } | { "type": "activityChanged", activity: ThreadActivity | null, } | { "type": "storageChanged", storage: ThreadStorageState | null, } | { "type": "lagged", dropped: number, };
+export type ThreadNotification = { "type": "threadStatusChanged", status: ThreadStatus, } | { "type": "turnStarted", turn: Turn, } | { "type": "turnUpdated", turn: Turn, } | { "type": "turnCompleted", turn: Turn, } | { "type": "interactionChanged", interaction: InteractionRequest, } | { "type": "threadRuntimeUpdated", runtime: ThreadRuntimeSnapshot, } | { "type": "activityChanged", activity: ThreadActivity | null, } | { "type": "storageChanged", storage: ThreadStorageState | null, };
 
 export type ThreadNotificationEnvelope = { threadId: string,
 /**
  * 生产端 SDK 运行代（`RuntimeEpoch` 的 UUID 字符串），与读取观察的 epoch 同源。
  */
-epoch: string, baseRevision: number, revision: number, emittedAt: number, notification: ThreadNotification, };
+epoch: string, baseRevision: number, revision: number, emittedAt: number,
+/**
+ * 一笔真实提交导出的全部 typed 变化；空数组是合法的空提交批次。
+ */
+changes: Array<ThreadNotification>, };
 
 export type ThreadObservation = { "kind": "live", epoch: string, durableThrough: number, } | { "kind": "durable", epoch: string, durableThrough: number, } | { "kind": "checkpoint", epoch: string, durableThrough: number, } | { "kind": "uninitialized" };
 

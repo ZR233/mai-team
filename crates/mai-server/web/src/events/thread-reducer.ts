@@ -54,7 +54,7 @@ export function validateThreadSnapshot(threadId: string, snapshot: ThreadSnapsho
  * `envelope.baseRevision` 必须等于当前水位、`envelope.revision` 必须恰好 +1；任何缺口都
  * 说明视图有洞，直接失败让调用方重同步。
  */
-export function applyThreadNotification(
+export function applyThreadNotificationBatch(
   current: ThreadSnapshot,
   envelope: ThreadNotificationEnvelope,
 ): ThreadSnapshot {
@@ -62,10 +62,8 @@ export function applyThreadNotification(
   if (envelope.threadId !== threadId) {
     throw new ThreadProjectionError(`Thread notification mismatch: expected ${threadId}, got ${envelope.threadId}`)
   }
-
-  const notification = envelope.notification
-  if (notification.type === "lagged") {
-    throw new ThreadProjectionError(`Thread subscription lagged by ${notification.dropped} notifications`)
+  if (!Array.isArray(envelope.changes)) {
+    throw new ThreadProjectionError("Thread notification batch must carry a changes array")
   }
 
   // 通知只描述“同一个观察来源”段内的增量。来源键是完整的 observation kind 与 SDK epoch：
@@ -78,51 +76,87 @@ export function applyThreadNotification(
     )
   }
   // 冷回放只推进真实历史：非 live 段不允许写成当前状态变更，也不允许把活动轮或 MCP 连接
-  // 伪造成已知。非法帧是协议错误，不静默忽略、也不降级成默认值。
-  if (baseline.kind === "durable") assertDurableNotification(notification)
+  // 伪造成已知。非法批次是协议错误，不静默忽略、也不降级成默认值。
+  if (baseline.kind === "durable") {
+    for (const change of envelope.changes) assertDurableNotification(change)
+  }
+  // revision 是真实 SDK 提交切点：同一连续增量段内严格连续，不是逐 change 自增。
   if (envelope.baseRevision !== current.revision) {
     throw new ThreadProjectionError(`Thread revision gap: expected base ${current.revision}, got ${envelope.baseRevision}`)
   }
   const expected = current.revision + 1
   if (envelope.revision !== expected) {
-    throw new ThreadProjectionError(`Thread revision must advance by one: expected ${expected}, got ${envelope.revision}`)
+    throw new ThreadProjectionError(`Thread revision must advance by one commit: expected ${expected}, got ${envelope.revision}`)
   }
+  // 先整批校验，再一次性应用：任一 change 非法都不能让半批生效。
+  for (const change of envelope.changes) validateChange(threadId, change)
 
   // durable 段的通知 revision 就是该条真实 archive cursor，因此它同时是已投影的持久水位；
-  // live 段的 revision 只是广播水位，不能反推持久进度，仍由真实持久通知/切面推进。
-  const next: ThreadSnapshot = baseline.kind === "durable"
+  // live 段的 revision 只是提交切点，不能反推持久进度，仍由真实持久通知/切面推进。
+  let next: ThreadSnapshot = baseline.kind === "durable"
     ? {
       ...current,
       revision: envelope.revision,
       observation: advanceDurableWatermark(current.observation, envelope.revision),
     }
     : { ...current, revision: envelope.revision }
-  switch (notification.type) {
+  // 空 `changes` 是合法真实提交：只推进切点/水位，不伪造任何视图变化。
+  for (const change of envelope.changes) next = applyChange(next, change, baseline.kind)
+  return next
+}
+
+/** 单个 change 的身份与取值校验；不修改状态。 */
+function validateChange(threadId: string, change: ThreadNotification) {
+  switch (change.type) {
     case "threadStatusChanged":
-      if (!Object.hasOwn(threadStatuses, notification.status)) throw new ThreadProjectionError("Invalid Thread status")
-      return { ...next, thread: { ...next.thread, status: notification.status } }
+      if (!Object.hasOwn(threadStatuses, change.status)) throw new ThreadProjectionError("Invalid Thread status")
+      return
     case "turnStarted":
     case "turnUpdated":
-      validateTurnOwner(threadId, notification.turn.threadId)
-      return { ...next, activeTurn: notification.turn }
     case "turnCompleted":
-      validateTurnOwner(threadId, notification.turn.threadId)
-      return next.activeTurn?.id === notification.turn.id ? { ...next, activeTurn: undefined } : next
+      validateTurnOwner(threadId, change.turn.threadId)
+      return
     case "interactionChanged":
-      validateInteractionOwner(threadId, notification.interaction)
-      return { ...next, interactions: upsertInteraction(next.interactions, notification.interaction) }
+      validateInteractionOwner(threadId, change.interaction)
+      return
     case "threadRuntimeUpdated":
-      if (notification.runtime.threadId !== threadId) {
-        throw new ThreadProjectionError(`Runtime snapshot belongs to Thread ${notification.runtime.threadId}, expected ${threadId}`)
+      if (change.runtime.threadId !== threadId) {
+        throw new ThreadProjectionError(`Runtime snapshot belongs to Thread ${change.runtime.threadId}, expected ${threadId}`)
       }
-      return { ...next, runtime: notification.runtime }
+      return
     case "activityChanged":
-      if (notification.activity) validateActivityOwner(threadId, notification.activity.threadId)
-      return { ...next, activity: notification.activity ?? undefined }
+      if (change.activity) validateActivityOwner(threadId, change.activity.threadId)
+      return
     case "storageChanged":
-      return { ...next, storage: notification.storage ?? undefined }
+      return
   }
-  throw new ThreadProjectionError("Unknown Thread notification")
+}
+
+/** 把已校验的单个 change 应用到快照；`live` 段才允许改动当前执行视图。 */
+function applyChange(
+  current: ThreadSnapshot,
+  change: ThreadNotification,
+  baseline: "live" | "durable",
+): ThreadSnapshot {
+  switch (change.type) {
+    case "threadStatusChanged":
+      return { ...current, thread: { ...current.thread, status: change.status } }
+    case "turnStarted":
+    case "turnUpdated":
+      return { ...current, activeTurn: change.turn }
+    case "turnCompleted":
+      // 历史终态只结束对应的历史轮；非实时来源下不动“当前活动轮”这一未知字段。
+      if (baseline !== "live") return current
+      return current.activeTurn?.id === change.turn.id ? { ...current, activeTurn: undefined } : current
+    case "interactionChanged":
+      return { ...current, interactions: upsertInteraction(current.interactions, change.interaction) }
+    case "threadRuntimeUpdated":
+      return { ...current, runtime: change.runtime }
+    case "activityChanged":
+      return { ...current, activity: change.activity ?? undefined }
+    case "storageChanged":
+      return { ...current, storage: change.storage ?? undefined }
+  }
 }
 
 function upsertInteraction(interactions: InteractionRequest[], incoming: InteractionRequest): InteractionRequest[] {

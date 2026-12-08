@@ -9,30 +9,30 @@ import {
   type ThreadStorageState,
   type Turn,
 } from "@/events/thread-events.generated"
-import { applyThreadNotification, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
+import { applyThreadNotificationBatch, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
 
 /** 夹具用的 SDK 运行代 UUID；协议要求 epoch 是原生 UUID 字符串。 */
 const LIVE_EPOCH = "0b7c6d4e-2f1a-4c3b-9d8e-5a1f2b3c4d5e"
 
 describe("Thread reducer 权威首帧与 typed 通知", () => {
   it("拒绝跨 Thread 通知、水位缺口与非逐帧 +1", () => {
-    expect(() => applyThreadNotification(snapshot("thread-a"), envelope("thread-b", { type: "turnStarted", turn: turn("thread-b") }))).toThrow(ThreadProjectionError)
-    expect(() => applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { baseRevision: 3, revision: 4 }))).toThrow(/revision gap/)
-    expect(() => applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { revision: 2 }))).toThrow(/advance by one/)
+    expect(() => applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-b", { type: "turnStarted", turn: turn("thread-b") }))).toThrow(ThreadProjectionError)
+    expect(() => applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { baseRevision: 3, revision: 4 }))).toThrow(/revision gap/)
+    expect(() => applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }, { revision: 2 }))).toThrow(/advance by one/)
   })
 
   it("只用 active Turn 生命周期维护当前 Turn，不伪造历史", () => {
-    const started = applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))
+    const started = applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))
     expect(started.activeTurn?.id).toBe("thread-a:turn")
     expect("items" in started).toBe(false)
 
-    const advanced = applyThreadNotification(started, envelope("thread-a", {
+    const advanced = applyThreadNotificationBatch(started, envelope("thread-a", {
       type: "turnUpdated",
       turn: { ...turn("thread-a"), revision: 1, state: { kind: "running", data: { startedAt: 2, phase: "thinking" } }, updatedAt: 2 },
     }, { baseRevision: 1, revision: 2 }))
     expect(advanced.activeTurn?.state).toEqual({ kind: "running", data: { startedAt: 2, phase: "thinking" } })
 
-    const completed = applyThreadNotification(advanced, envelope("thread-a", {
+    const completed = applyThreadNotificationBatch(advanced, envelope("thread-a", {
       type: "turnCompleted",
       turn: { ...turn("thread-a"), state: { kind: "completed", data: { startedAt: 2, completedAt: 3, completion: "normal" } } },
     }, { baseRevision: 2, revision: 3 }))
@@ -40,8 +40,8 @@ describe("Thread reducer 权威首帧与 typed 通知", () => {
   })
 
   it("终态 Turn 与当前 active Turn 不一致时保留当前 Turn", () => {
-    const started = applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))
-    const other = applyThreadNotification(started, envelope("thread-a", {
+    const started = applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") }))
+    const other = applyThreadNotificationBatch(started, envelope("thread-a", {
       type: "turnCompleted",
       turn: { ...turn("thread-a"), id: "thread-a:other" },
     }, { baseRevision: 1, revision: 2 }))
@@ -49,22 +49,22 @@ describe("Thread reducer 权威首帧与 typed 通知", () => {
   })
 
   it("拒绝跨 Thread 的 Turn 载荷", () => {
-    expect(() => applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-b") }))).toThrow(/Turn belongs to Thread/)
+    expect(() => applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "turnStarted", turn: turn("thread-b") }))).toThrow(/Turn belongs to Thread/)
   })
 
   it("interaction 按身份 upsert 并拒绝 revision 回退", () => {
     const pending = interaction("thread-a", "interaction-1", 0)
-    const added = applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "interactionChanged", interaction: pending }))
+    const added = applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", { type: "interactionChanged", interaction: pending }))
     expect(added.interactions.map((entry) => entry.interactionId)).toEqual(["interaction-1"])
 
-    const resolved = applyThreadNotification(added, envelope("thread-a", {
+    const resolved = applyThreadNotificationBatch(added, envelope("thread-a", {
       type: "interactionChanged",
       interaction: interaction("thread-a", "interaction-1", 1),
     }, { baseRevision: 1, revision: 2 }))
     expect(resolved.interactions).toHaveLength(1)
     expect(resolved.interactions[0]?.revision).toBe(1)
 
-    expect(() => applyThreadNotification(resolved, envelope("thread-a", {
+    expect(() => applyThreadNotificationBatch(resolved, envelope("thread-a", {
       type: "interactionChanged",
       interaction: interaction("thread-a", "interaction-1", 0),
     }, { baseRevision: 2, revision: 3 }))).toThrow(/revision regressed/)
@@ -72,41 +72,46 @@ describe("Thread reducer 权威首帧与 typed 通知", () => {
 
   it("在连续 revision 中应用权威 Thread 状态，保留其余快照", () => {
     const before = snapshot("thread-a")
-    const after = applyThreadNotification(before, envelope("thread-a", { type: "threadStatusChanged", status: "waitingInteraction" }))
+    const after = applyThreadNotificationBatch(before, envelope("thread-a", { type: "threadStatusChanged", status: "waitingInteraction" }))
     expect(after).toEqual({ ...before, revision: 1, thread: { ...before.thread, status: "waitingInteraction" } })
-    expect(() => applyThreadNotification(after, envelope("thread-a", {
+    expect(() => applyThreadNotificationBatch(after, envelope("thread-a", {
       type: "activityChanged", activity: activity("thread-b"),
     }, { baseRevision: 1, revision: 2 }))).toThrow(/Activity belongs to Thread/)
   })
 
   it("runtime、activity 与 storage 都是 typed 状态帧", () => {
-    const withRuntime = applyThreadNotification(snapshot("thread-a"), envelope("thread-a", {
+    const withRuntime = applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a", {
       type: "threadRuntimeUpdated",
       runtime: runtime("thread-a"),
     }))
     expect(withRuntime.runtime?.usage.model).toBe("test-model")
 
-    const withActivity = applyThreadNotification(withRuntime, envelope("thread-a", {
+    const withActivity = applyThreadNotificationBatch(withRuntime, envelope("thread-a", {
       type: "activityChanged",
       activity: activity("thread-a"),
     }, { baseRevision: 1, revision: 2 }))
     expect(withActivity.activity?.kind).toBe("runningTool")
 
-    const clearedActivity = applyThreadNotification(withActivity, envelope("thread-a", {
+    const clearedActivity = applyThreadNotificationBatch(withActivity, envelope("thread-a", {
       type: "activityChanged",
       activity: null,
     }, { baseRevision: 2, revision: 3 }))
     expect(clearedActivity.activity).toBeUndefined()
 
-    const withStorage = applyThreadNotification(clearedActivity, envelope("thread-a", {
+    const withStorage = applyThreadNotificationBatch(clearedActivity, envelope("thread-a", {
       type: "storageChanged",
       storage: storageState(),
     }, { baseRevision: 3, revision: 4 }))
     expect(withStorage.storage?.fault).toBe("writeFailed")
   })
 
-  it("Lagged 使投影失效，首帧必须属于目标 Thread", () => {
-    expect(() => applyThreadNotification(snapshot("thread-a"), envelope("thread-a", { type: "lagged", dropped: 4 }))).toThrow(/lagged by 4/)
+  it("空批次推进真实提交切点，非法批次不部分生效且首帧必须属于目标 Thread", () => {
+    const empty = applyThreadNotificationBatch(snapshot("thread-a"), envelope("thread-a"))
+    expect(empty.revision).toBe(1)
+    expect(empty.thread.status).toBe("idle")
+    expect(empty.activeTurn).toBeUndefined()
+    expect(() => applyThreadNotificationBatch(snapshot("thread-a"),
+      envelope("thread-a", { type: "turnStarted", turn: turn("thread-b") }))).toThrow(/Turn belongs to Thread/)
     expect(validateThreadSnapshot("thread-a", snapshot("thread-a")).thread.id).toBe("thread-a")
     expect(() => validateThreadSnapshot("thread-a", snapshot("thread-b"))).toThrow(/snapshot mismatch/)
   })
@@ -213,7 +218,7 @@ function storageState(): ThreadStorageState {
 
 function envelope(
   threadId: string,
-  notification: ThreadNotificationEnvelope["notification"],
+  notification?: ThreadNotificationEnvelope["changes"][number],
   overrides: { epoch?: string; baseRevision?: number; revision?: number } = {},
 ): ThreadNotificationEnvelope {
   const revision = overrides.revision ?? 1
@@ -223,6 +228,6 @@ function envelope(
     baseRevision: overrides.baseRevision ?? 0,
     revision,
     emittedAt: revision,
-    notification,
+    changes: notification === undefined ? [] : [notification],
   }
 }

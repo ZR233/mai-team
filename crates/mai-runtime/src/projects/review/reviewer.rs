@@ -573,6 +573,16 @@ mod tests {
             Ok(())
         }
 
+        async fn rebuild_project_review_context(
+            &self,
+            _job_id: Uuid,
+            _reviewer_id: mai_protocol::AgentId,
+            _request: ProjectReviewRequest,
+        ) -> Result<Arc<ProjectReviewContext>> {
+            self.operations.lock().await.push("rebuild_context");
+            Ok(Arc::clone(&self.context))
+        }
+
         async fn attached_project_review_context(
             &self,
             _agent_id: mai_protocol::AgentId,

@@ -1,7 +1,7 @@
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { ThreadNotificationEnvelope, ThreadSnapshot } from "@/events/thread-events.generated"
-import { applyThreadNotification, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
+import { applyThreadNotificationBatch, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
 
 export type ThreadConnectionState = "idle" | "connecting" | "live" | "resyncing" | "error" | "closed"
 
@@ -84,12 +84,12 @@ function createThreadStore(threadId: string): ThreadStore {
         durableCursor: durableCursor ?? get().durableCursor,
       })
     },
-    apply(generation, notification, durableCursor) {
+    apply(generation, batch, durableCursor) {
       if (generation !== get().generation) return
       const snapshot = get().snapshot
       if (!snapshot) throw new ThreadProjectionError("Thread notification arrived before authoritative snapshot")
       set({
-        snapshot: applyThreadNotification(snapshot, notification),
+        snapshot: applyThreadNotificationBatch(snapshot, batch),
         durableCursor: durableCursor ?? get().durableCursor,
       })
     },
