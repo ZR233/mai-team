@@ -447,11 +447,10 @@ impl AgentRuntime {
                 () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
                 next = snapshots.next() => next.ok_or_else(|| RuntimeError::ThreadNotFound(agent_id.to_string()))?,
             };
-            let turn = snapshot
-                .turns
-                .iter()
-                .rev()
-                .find(|turn| turn.input_id.as_ref() == Some(input_id));
+            // 续跑产生的 turn 没有新的输入身份，因此也按 turn 身份匹配。
+            let turn = snapshot.turns.iter().rev().find(|turn| {
+                turn.input_id.as_ref() == Some(input_id) || turn.turn_id == *input_id
+            });
             let input = snapshot
                 .inputs
                 .iter()

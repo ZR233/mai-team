@@ -54,6 +54,19 @@ fn completion_for_persisted_submission(
 
 /// 为持久化 review job 执行一次 continuation turn 所需的边界。
 pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
+    /// 读取审查会话装配前的保存态恢复点；装配会刷新 SDK 的恢复点身份与运行代。
+    fn saved_project_reviewer_recovery(
+        &self,
+        reviewer_id: AgentId,
+    ) -> impl Future<Output = Result<Option<mai_sessions::SavedRecovery>>> + Send;
+
+    /// 由持 Job 租约的 worker 接管恢复，返回 SDK 实际新建的续跑 turn 身份。
+    fn resume_project_reviewer_turn(
+        &self,
+        reviewer_id: AgentId,
+        recovery: mai_sessions::SavedRecovery,
+    ) -> impl Future<Output = Result<Option<mai_protocol::TurnId>>> + Send;
+
     /// 读取 Job 的最新持久化状态，用于让提交回执覆盖随后到达的取消或关闭结果。
     fn load_project_review_job(
         &self,
@@ -137,6 +150,16 @@ pub(crate) async fn run_project_review_job_attempt(
     }
 
     let continuing = job.reviewer_agent_id.is_some();
+    // 恢复点必须在装配前读取：SDK 激活会把 Current 的恢复点刷新成新身份与新运行代。
+    // 只有 SDK 明确记录的停服中断才进入接管路径；用户停止、步数上限与失败一律不复活。
+    let saved_recovery = match job.reviewer_agent_id {
+        Some(reviewer_id) => ops
+            .saved_project_reviewer_recovery(reviewer_id)
+            .await
+            .unwrap_or(None)
+            .filter(crate::session_continuation::resumable),
+        None => None,
+    };
     let prepare = async {
         match job.reviewer_agent_id {
             Some(reviewer_id) => ops.resume_project_reviewer(job.clone(), reviewer_id).await,
@@ -277,6 +300,7 @@ pub(crate) async fn run_project_review_job_attempt(
         reviewer_id,
         prepared,
         continuing,
+        saved_recovery,
         &cancellation_token,
     )
     .await;
@@ -341,15 +365,14 @@ pub(crate) async fn run_project_review_job_attempt(
     result
 }
 
-async fn execute_turn(
+/// 无恢复点时按既有规则起一轮：首次尝试发完整审查 prompt，后续尝试只发续接语。
+async fn start_reviewer_turn_with_message(
     ops: &impl ProjectReviewJobAttemptOps,
     job: &ProjectReviewJobSummary,
-    run_id: Uuid,
     reviewer_id: AgentId,
-    prepared: PreparedProjectReviewer,
+    prepared: &PreparedProjectReviewer,
     continuing: bool,
-    cancellation_token: &CancellationToken,
-) -> Result<ProjectReviewCycleResult> {
+) -> Result<mai_protocol::TurnId> {
     let message = if continuing {
         REVIEW_CONTINUATION_PROMPT.to_string()
     } else {
@@ -361,7 +384,33 @@ async fn execute_turn(
         )
         .await?
     };
-    let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
+    ops.start_reviewer_turn(reviewer_id, message).await
+}
+
+async fn execute_turn(
+    ops: &impl ProjectReviewJobAttemptOps,
+    job: &ProjectReviewJobSummary,
+    run_id: Uuid,
+    reviewer_id: AgentId,
+    prepared: PreparedProjectReviewer,
+    continuing: bool,
+    saved_recovery: Option<mai_sessions::SavedRecovery>,
+    cancellation_token: &CancellationToken,
+) -> Result<ProjectReviewCycleResult> {
+    let turn_id = match saved_recovery {
+        Some(recovery) => match ops.resume_project_reviewer_turn(reviewer_id, recovery).await? {
+            Some(turn_id) => {
+                tracing::info!(
+                    reviewer_id = %reviewer_id,
+                    turn_id = %turn_id,
+                    "审查 attempt 由 SDK 恢复点接管，未重发审查 prompt"
+                );
+                turn_id
+            }
+            None => start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+        },
+        None => start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+    };
     ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, turn_id.clone())
         .await?;
     let wait_outcome = ops

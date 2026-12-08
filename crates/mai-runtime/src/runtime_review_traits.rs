@@ -663,6 +663,36 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
 }
 
 impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRuntime> {
+    async fn saved_project_reviewer_recovery(
+        &self,
+        reviewer_id: AgentId,
+    ) -> Result<Option<mai_sessions::SavedRecovery>> {
+        let reader = self
+            .session_history
+            .read(reviewer_id)
+            .await
+            .map_err(RuntimeError::from)?;
+        let state = reader
+            .load_state()
+            .await
+            .map_err(RuntimeError::from)?;
+        Ok(state
+            .as_ref()
+            .and_then(mai_sessions::SavedRecovery::from_state))
+    }
+
+    async fn resume_project_reviewer_turn(
+        &self,
+        reviewer_id: AgentId,
+        recovery: mai_sessions::SavedRecovery,
+    ) -> Result<Option<mai_protocol::TurnId>> {
+        let resident = self.ensure_thread(reviewer_id).await?;
+        Ok(self
+            .resume_saved_execution(reviewer_id, &resident, &recovery)
+            .await?
+            .map(|operation| operation.turn_id))
+    }
+
     async fn load_project_review_job(
         &self,
         project_id: ProjectId,
