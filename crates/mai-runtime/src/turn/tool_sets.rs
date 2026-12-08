@@ -25,18 +25,10 @@ pub(crate) fn control_registrations(summary: &AgentSummary) -> Result<Vec<Regist
             )),
             task_control::register()?
                 .with_presentation_contract(ToolPresentationContract::new("builtin.task@1")),
-            direct_control(
-                wait::WaitControl::prepare()?,
-                wait::WaitControl,
-                wait::TOOL_WAIT,
-                "builtin.wait@1",
-            )?,
-            direct_control(
-                end_turn::EndTurnControl::prepare()?,
-                end_turn::EndTurnControl,
-                end_turn::TOOL_END_TURN,
-                "builtin.end_turn@1",
-            )?,
+            wait::register()?
+                .with_presentation_contract(ToolPresentationContract::new("builtin.wait@1")),
+            end_turn::register()?
+                .with_presentation_contract(ToolPresentationContract::new("builtin.end_turn@1")),
         ];
         if summary.review_run_id.is_some() {
             for kind in SessionNoteToolKind::all() {
@@ -69,26 +61,6 @@ pub(crate) fn control_registrations(summary: &AgentSummary) -> Result<Vec<Regist
         Ok::<_, any_agent::binding::BindingError>(tools)
     };
     registrations().map_err(|error| RuntimeError::InvalidInput(format!("工具注册失败：{error}")))
-}
-
-/// 顶层 Native 控制：直接调用、非 Program 暴露。
-///
-/// 定义与执行体都来自 SDK 的控制实现，这里只负责把它装配成顶层注册，
-/// 不复制 schema、不另写占位实现。
-fn direct_control<T>(
-    prepared: any_agent::binding::PreparedNativeTool<T>,
-    tool: T,
-    tool_id: &str,
-    contract: &str,
-) -> std::result::Result<Registration, any_agent::binding::BindingError>
-where
-    T: TypedTool<Output = ToolOutput, Error = ToolError, Context = CallContext>,
-{
-    let registration =
-        prepare_registration(tool_id, prepared.definition(), ToolCallPolicy::DirectOnly)?;
-    Ok(registration
-        .attach(RuntimeTool::new(prepared.attach(tool)))
-        .with_presentation_contract(ToolPresentationContract::new(contract)))
 }
 
 fn program(tool: Registration, contract: &str) -> Registration {

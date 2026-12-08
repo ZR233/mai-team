@@ -719,7 +719,6 @@ exit 1
         r#"set -eu
 snapshot={snapshot}
 base_sha={base_sha}
-absent_tail={absent_tail}
 test "$(git --git-dir=/workspace/repo.git rev-parse --is-bare-repository)" = true
 if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
     test -d "$snapshot" && test ! -L "$snapshot" && test -f "$snapshot/.git" || exit 1
@@ -736,9 +735,8 @@ if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
     printf 'existing %s\n' "$original_sha"
     exit 0
 fi
-eval "$absent_tail"
-"#,
-        absent_tail = absent
+{absent}"#,
+        absent = absent
     )
 }
 
