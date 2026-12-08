@@ -56,6 +56,7 @@ pub use runtime_thread_timeline::{
 };
 mod runtime_tool_settings;
 mod runtime_workspace;
+mod session_continuation;
 mod session_history;
 mod skills;
 mod state;

@@ -73,6 +73,10 @@ impl AgentRuntime {
             .await
             .map_err(RuntimeError::from)?;
         let saved = storage.load_state().await.map_err(RuntimeError::from)?;
+        // 恢复依据必须在把快照交给 SDK 之前取：激活会刷新 Current 里的恢复点身份。
+        let recovery = saved
+            .as_ref()
+            .and_then(mai_sessions::SavedRecovery::from_state);
         let restoring = saved.is_some();
         let config = self.mai_config.read().await.clone();
         let route = match thread_host::resolve_agent_route(&config.models, &summary) {
@@ -216,6 +220,8 @@ impl AgentRuntime {
                 cleanup: cleanup.map(Box::new),
             });
         }
+    // 写端已接回、工具已注册、owner 已发布，此时才按恢复点决定是否继续执行。
+    self.continue_saved_session(id, &resident, recovery).await;
         Ok(resident)
     }
 }

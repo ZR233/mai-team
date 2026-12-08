@@ -15,6 +15,7 @@ mod layout;
 mod lease;
 pub mod maintenance;
 mod read;
+mod recovery;
 mod sink;
 mod usage;
 
@@ -27,6 +28,7 @@ pub use billing::{BillingBefore, BillingEntry, BillingQuery};
 pub use directory::SessionStores;
 pub use lease::{CurrentReceipt, SessionLease};
 pub use read::SessionReadLease;
+pub use recovery::SavedRecovery;
 
 /// 与宿主集成的存储协议版本。SDK 的 Current schema 版本由 SDK 自行验证。
 pub const SESSION_API_VERSION: u32 = 1;
