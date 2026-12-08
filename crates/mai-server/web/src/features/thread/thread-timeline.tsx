@@ -2,6 +2,7 @@ import { useCallback } from "react"
 import { useStore } from "zustand"
 
 import type { ThreadStore, ThreadStoreState } from "@/events/thread-store"
+import { isLiveThreadStatus } from "@/events/thread-observation"
 import { ThreadActivityRow } from "@/features/timeline/thread-activity-row"
 import { TimelineWindow } from "@/features/timeline/timeline-window"
 
@@ -29,8 +30,10 @@ export function WorkspaceTimeline({ threadId, store }: { threadId: string; store
   const activeTurn = turn?.state.kind === "queued" || turn?.state.kind === "running" ? turn : undefined
   const activity = activeTurn && snapshot?.activity?.turnId === activeTurn.id ? snapshot.activity : undefined
   const status = snapshot?.thread.status
-  const live = Boolean(activeTurn || (status && !["idle", "closed", "faulted"].includes(status)))
+  // 排除法会把新的 `unobserved` 当成活动轮：这里用显式实时状态集合，冷态不显示活动行。
+  const live = Boolean(activeTurn || (status && isLiveThreadStatus(status)))
   return <TimelineWindow key={threadId} source={{ kind: "thread", threadId }} subscribe={subscribe} activeTurnId={activeTurn?.id}
+    observation={snapshot?.observation}
     activity={live ? (rows) => {
       const visibleCallIds = new Set(rows.flatMap((row) =>
         row.kind === "tool" && row.turn_id === activeTurn?.id && row.status === "running" ? [row.call_id] : []))

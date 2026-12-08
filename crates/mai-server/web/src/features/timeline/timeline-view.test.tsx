@@ -2,9 +2,19 @@ import { render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it } from "vitest"
 
-import type { Thread, ThreadItem, ThreadItemState, ThreadSnapshot, ThreadToolState } from "@/events/thread-events.generated"
+import {
+  THREAD_SCHEMA_VERSION,
+  type Thread,
+  type ThreadItem,
+  type ThreadItemState,
+  type ThreadSnapshot,
+  type ThreadToolState,
+} from "@/events/thread-events.generated"
 
 import { ThreadTimeline, TimelineEntriesView } from "./timeline-view"
+
+/** 夹具用的 SDK 运行代 UUID；协议要求 epoch 是原生 UUID 字符串。 */
+const LIVE_EPOCH = "0b7c6d4e-2f1a-4c3b-9d8e-5a1f2b3c4d5e"
 
 let sequence = 0
 
@@ -39,7 +49,13 @@ function completed(at = 18) {
 }
 
 function snapshot(): ThreadSnapshot {
-  return { schemaVersion: 14, revision: 1, thread: thread(), interactions: [] }
+  return {
+    schemaVersion: THREAD_SCHEMA_VERSION,
+    revision: 1,
+    observation: { kind: "live", epoch: LIVE_EPOCH, durableThrough: 0 },
+    thread: thread(),
+    interactions: [],
+  }
 }
 
 function thread(): Thread {

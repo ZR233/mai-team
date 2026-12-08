@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ThreadEventController } from "@/events/thread-event-controller"
-import type { ThreadNotification, ThreadNotificationEnvelope, ThreadSubscriptionUpdate } from "@/events/thread-events.generated"
+import {
+  THREAD_SCHEMA_VERSION,
+  type ThreadNotification,
+  type ThreadNotificationEnvelope,
+  type ThreadSubscriptionUpdate,
+} from "@/events/thread-events.generated"
 import { ThreadStoreRegistry } from "@/events/thread-store"
+
+/** 夹具用的 SDK 运行代 UUID；协议要求 epoch 是原生 UUID 字符串。 */
+const LIVE_EPOCH = "0b7c6d4e-2f1a-4c3b-9d8e-5a1f2b3c4d5e"
 
 type EventListenerCallback = (event: MessageEvent<string>) => void
 
@@ -194,8 +202,9 @@ describe("ThreadEventController", () => {
 
 function snapshot(threadId: string) {
   return {
-    schemaVersion: 14,
+    schemaVersion: THREAD_SCHEMA_VERSION,
     revision: 0,
+    observation: { kind: "live" as const, epoch: LIVE_EPOCH, durableThrough: 0 },
     thread: {
       id: threadId,
       projectId: "",
@@ -228,12 +237,12 @@ function turn(threadId: string) {
 function envelope(
   threadId: string,
   notification: ThreadNotification,
-  overrides: { epoch?: number; baseRevision?: number; revision?: number } = {},
+  overrides: { epoch?: string; baseRevision?: number; revision?: number } = {},
 ): ThreadNotificationEnvelope {
   const revision = overrides.revision ?? 1
   return {
     threadId,
-    epoch: overrides.epoch ?? 1,
+    epoch: overrides.epoch ?? LIVE_EPOCH,
     baseRevision: overrides.baseRevision ?? 0,
     revision,
     emittedAt: revision,

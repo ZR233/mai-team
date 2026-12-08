@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest"
 
 import type { AgentSummary } from "@/api/product-types"
-import type { ThreadStatus } from "@/events/thread-events.generated"
+import { THREAD_SCHEMA_VERSION, type ThreadStatus } from "@/events/thread-events.generated"
 import { agentCanRunThread, agentPresentationStatus } from "@/features/agents/agent-lifecycle"
+
+/** 夹具用的 SDK 运行代 UUID；协议要求 epoch 是原生 UUID 字符串。 */
+const LIVE_EPOCH = "0b7c6d4e-2f1a-4c3b-9d8e-5a1f2b3c4d5e"
 
 describe("PL Thread 与 Agent 产品资源状态", () => {
   it("只允许可继续执行的 Thread 状态接收新消息", () => {
-    const accepting: ThreadStatus[] = ["idle", "queued", "running", "waitingTool", "waitingInteraction"]
+    // `unobserved` 表示读不到实时 SDK 状态，不等于不可运行：冷态仍要允许发起新一轮，
+    // 由服务端按租约与生命周期决定能否真正开始。
+    const accepting: ThreadStatus[] = ["idle", "queued", "running", "waitingTool", "waitingInteraction", "unobserved"]
     const rejecting: ThreadStatus[] = ["cancelling", "closing", "closed", "faulted"]
 
     expect(accepting.map((status) => agentCanRunThread(agent(status)))).toEqual(
@@ -47,8 +52,9 @@ function agent(
     name: "Agent",
     resource: { state: resourceState, error: null },
     runtime: {
-      schemaVersion: 1,
+      schemaVersion: THREAD_SCHEMA_VERSION,
       revision: 1,
+      observation: { kind: "live" as const, epoch: LIVE_EPOCH, durableThrough: 0 },
       thread: {
         id: "agent-1",
         projectId: "project-1",

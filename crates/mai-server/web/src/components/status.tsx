@@ -4,7 +4,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 
-const statusLabels: Record<string, string> = { waitingInteraction: "Waiting for input", awaitingApproval: "Waiting for tool approval", waitingTool: "Waiting for tool", retry_waiting: "Retry waiting", submission_pending: "Submission pending" }
+const statusLabels: Record<string, string> = { waitingInteraction: "Waiting for input", awaitingApproval: "Waiting for tool approval", waitingTool: "Waiting for tool", retry_waiting: "Retry waiting", submission_pending: "Submission pending", unobserved: "Not observed" }
 const statusLabel = (value: string) => Object.hasOwn(statusLabels, value) ? statusLabels[value] : value.replaceAll("_", " ")
 
 const healthy = new Set(["ready", "active", "completed", "succeeded", "idle", "live"])

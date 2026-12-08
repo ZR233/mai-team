@@ -15,6 +15,11 @@ pub(crate) fn generate() -> String {
 
     let mut output =
         String::from("// 由 `cargo xtask generate thread-types` 从 mai-protocol 生成。\n");
+    output.push_str("\n// 协议 schema 版本：严格校验必须引用本常量，不得另写版本值。\n");
+    output.push_str(&format!(
+        "export const THREAD_SCHEMA_VERSION: number = {};\n",
+        mai_protocol::THREAD_SCHEMA_VERSION
+    ));
     for declaration in declarations.types.values() {
         output.push_str("\nexport ");
         for line in declaration.lines() {
