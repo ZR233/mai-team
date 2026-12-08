@@ -151,7 +151,10 @@ fn inspect(connection: &Connection, path: &Path) -> Result<ProductMigrationRepor
         params![crate::schema::SETTING_SCHEMA_VERSION],
         |row| row.get(0),
     )?;
-    if !matches!(schema.as_str(), "37" | "38" | "39") {
+    if !matches!(
+        schema.as_str(),
+        "37" | "38" | crate::schema::UPGRADABLE_SCHEMA_VERSION | crate::schema::SCHEMA_VERSION
+    ) {
         return Err(StoreError::InvalidConfig(format!("不支持 schema {schema}")));
     }
     let count = |table: &str| -> Result<u64> {

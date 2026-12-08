@@ -1,5 +1,5 @@
 use crate::schema::{
-    SCHEMA_VERSION, SETTING_SCHEMA_VERSION, build_db, database_schema_version, has_sqlite_header,
+    SCHEMA_VERSION, SETTING_SCHEMA_VERSION, build_db, has_sqlite_header, prepare_existing_schema,
 };
 use crate::settings::set_setting_on;
 use crate::*;
@@ -60,22 +60,7 @@ impl MaiStore {
         }
 
         if !was_empty {
-            let version = database_schema_version(&path).map_err(|error| {
-                StoreError::InvalidConfig(format!(
-                    "无法读取数据库 `{}` 的 schema 版本: {error}",
-                    path.display()
-                ))
-            })?;
-            if version.as_deref() != Some(SCHEMA_VERSION) {
-                return Err(StoreError::InvalidConfig(format!(
-                    "数据库 schema 为 {}，mai-server 仅支持 {SCHEMA_VERSION}；请停服后使用 mai-migrate-any-agent migrate 创建新数据目录，保留原数据目录",
-                    version.as_deref().unwrap_or("未标记")
-                )));
-            }
-        }
-
-        if !was_empty {
-            crate::schema::ensure_review_run_input_column(&path)?;
+            prepare_existing_schema(&path)?;
         }
         let mut db = build_db(&path).await?;
         if was_empty {
