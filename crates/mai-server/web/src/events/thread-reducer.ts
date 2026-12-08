@@ -1,12 +1,12 @@
 import {
   THREAD_SCHEMA_VERSION,
   type InteractionRequest,
+  type ThreadNotification,
   type ThreadNotificationEnvelope,
   type ThreadObservation,
   type ThreadSnapshot,
   type ThreadStatus,
 } from "@/events/thread-events.generated"
-import { isLiveObservation } from "@/events/thread-observation"
 
 /**
  * Thread 投影错误：权威首帧或 typed 通知无法拼成连续视图。
@@ -68,20 +68,18 @@ export function applyThreadNotification(
     throw new ThreadProjectionError(`Thread subscription lagged by ${notification.dropped} notifications`)
   }
 
-  // 通知只描述“同一个实时观察来源”的增量。来源或 epoch 变化必须整帧重基：即使 revision
-  // 与本地水位相同，也不能把新来源的增量拼到旧来源的帧上，否则会把两代 owner 的事实混成
-  // 一段并未真实发生的连续历史。
-  const observation = current.observation
-  if (!isLiveObservation(observation)) {
+  // 通知只描述“同一个观察来源”段内的增量。来源键是完整的 observation kind 与 SDK epoch：
+  // 任何一种来源或 epoch 变化都必须整帧重基，即使 revision 与本地水位相同，也不能把新来源
+  // 的增量拼到旧来源的帧上，否则会把两代 owner 的事实混成一段并未真实发生的连续历史。
+  const baseline = notificationBaseline(current.observation)
+  if (baseline.epoch !== envelope.epoch) {
     throw new ThreadProjectionError(
-      `Thread notification requires a live observation source, got ${observation.kind}`,
+      `Thread observation epoch changed from ${baseline.epoch} to ${envelope.epoch}; full rebase required`,
     )
   }
-  if (observation.epoch !== envelope.epoch) {
-    throw new ThreadProjectionError(
-      `Thread observation epoch changed from ${observation.epoch} to ${envelope.epoch}; full rebase required`,
-    )
-  }
+  // 冷回放只推进真实历史：非 live 段不允许写成当前状态变更，也不允许把活动轮或 MCP 连接
+  // 伪造成已知。非法帧是协议错误，不静默忽略、也不降级成默认值。
+  if (baseline.kind === "durable") assertDurableNotification(notification)
   if (envelope.baseRevision !== current.revision) {
     throw new ThreadProjectionError(`Thread revision gap: expected base ${current.revision}, got ${envelope.baseRevision}`)
   }
@@ -90,7 +88,15 @@ export function applyThreadNotification(
     throw new ThreadProjectionError(`Thread revision must advance by one: expected ${expected}, got ${envelope.revision}`)
   }
 
-  const next: ThreadSnapshot = { ...current, revision: envelope.revision }
+  // durable 段的通知 revision 就是该条真实 archive cursor，因此它同时是已投影的持久水位；
+  // live 段的 revision 只是广播水位，不能反推持久进度，仍由真实持久通知/切面推进。
+  const next: ThreadSnapshot = baseline.kind === "durable"
+    ? {
+      ...current,
+      revision: envelope.revision,
+      observation: advanceDurableWatermark(current.observation, envelope.revision),
+    }
+    : { ...current, revision: envelope.revision }
   switch (notification.type) {
     case "threadStatusChanged":
       if (!Object.hasOwn(threadStatuses, notification.status)) throw new ThreadProjectionError("Invalid Thread status")
@@ -168,6 +174,65 @@ function validateThreadObservation(observation: ThreadObservation) {
   if (!Number.isSafeInteger(observation.durableThrough) || observation.durableThrough < 0) {
     throw new ThreadProjectionError("Thread observation durable watermark must be a non-negative safe integer")
   }
+  // checkpoint 只用于水位为 0 且确有 Current 的暂停投影：水位大于零仍找不到已提交切面是
+  // 错误，不能降级成 checkpoint 或 uninitialized。
+  if (observation.kind === "checkpoint" && observation.durableThrough !== 0) {
+    throw new ThreadProjectionError("Checkpoint observation must not claim a committed archive watermark")
+  }
+  // durable 是已提交的历史切面，必然对应真实 cursor；水位为 0 的 durable 不是在描述历史。
+  if (observation.kind === "durable" && observation.durableThrough === 0) {
+    throw new ThreadProjectionError("Durable observation must carry a committed archive watermark")
+  }
+}
+
+/**
+ * 通知只能接在实时或持久历史基线上。
+ *
+ * `checkpoint` 与 `uninitialized` 都不是可直接接入提交增量的来源：首次持久提交必须由服务端
+ * 先发完整 Snapshot，把基线重基到 `durable` 或 `live`，之后才有连续增量可言。
+ */
+function notificationBaseline(observation: ThreadObservation): { kind: "live" | "durable"; epoch: string } {
+  switch (observation.kind) {
+    case "live":
+    case "durable":
+      return { kind: observation.kind, epoch: observation.epoch }
+    case "checkpoint":
+    case "uninitialized":
+      throw new ThreadProjectionError(
+        `Thread notification cannot extend a ${observation.kind} source; a full snapshot rebase to a live or durable baseline is required`,
+      )
+  }
+}
+
+/**
+ * durable 段只承载真实历史事实。
+ *
+ * 服务端的来源感知投影在非 live 段把当前 status/activity/storage/active_turn 恒置为未知，
+ * 所以这些当前状态变更不可能合法出现；收到即协议错误，不静默忽略也不降级成默认值。
+ */
+function assertDurableNotification(notification: ThreadNotification) {
+  if (!Object.hasOwn(durableNotificationTypes, notification.type)) {
+    throw new ThreadProjectionError(
+      `Durable history segment cannot carry a current-state change: ${notification.type}`,
+    )
+  }
+}
+
+/**
+ * durable 段的通知 revision 就是该条真实 archive cursor，可作为已投影持久水位推进。
+ *
+ * 它不允许回退；`live` 段的 revision 是广播水位，不参与这里，避免用实时序号冒充已持久进度。
+ */
+function advanceDurableWatermark(observation: ThreadObservation, revision: number): ThreadObservation {
+  if (observation.kind !== "durable") {
+    throw new ThreadProjectionError("Durable watermark can only advance on a durable observation source")
+  }
+  if (revision < observation.durableThrough) {
+    throw new ThreadProjectionError(
+      `Durable watermark cannot regress from ${observation.durableThrough} to ${revision}`,
+    )
+  }
+  return { ...observation, durableThrough: revision }
 }
 
 // JSON 来自运行时，生成类型不能替代对状态判别值的校验。
@@ -180,3 +245,8 @@ const threadStatuses = {
 const observationKinds = {
   live: true, durable: true, checkpoint: true, uninitialized: true,
 } satisfies Record<ThreadObservation["kind"], true>
+
+// durable 段允许的 typed 增量：真实历史终态、持久 interaction、持久 usage/skills 切面。
+const durableNotificationTypes = {
+  turnCompleted: true, interactionChanged: true, threadRuntimeUpdated: true,
+} satisfies Record<"turnCompleted" | "interactionChanged" | "threadRuntimeUpdated", true>
