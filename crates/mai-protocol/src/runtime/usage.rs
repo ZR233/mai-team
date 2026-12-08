@@ -25,8 +25,10 @@ pub struct ThreadRuntimeSnapshot {
     pub todo: Option<TodoListSnapshot>,
     #[serde(default)]
     pub active_skills: Vec<String>,
-    #[serde(default)]
-    pub active_mcp_servers: Vec<String>,
+    /// live 来源下空数组表示已确认没有活动连接；非 live 来源缺失表示未知。
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub active_lsp_servers: Vec<String>,
     #[cfg_attr(feature = "typescript", ts(optional))]

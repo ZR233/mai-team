@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const THREAD_SCHEMA_VERSION: u32 = 14;
+pub const THREAD_SCHEMA_VERSION: u32 = 15;
 
 /// 会话的工作目录是当前项目根目录还是独立 Git worktree。
 ///
@@ -69,6 +69,64 @@ pub enum ThreadStatus {
     Closing,
     Closed,
     Faulted,
+    /// 非 live 观察来源：当前没有实时 SDK owner，不推断为 Idle 或已归档。
+    Unobserved,
+}
+
+/// 一次读取观察的真实来源。
+///
+/// 来源由生命周期事实决定，不是异常兜底：`live` 只在完整发布且仍可观察的同代 owner 存在时
+/// 成立；`durable` 是 archive 同事务切面；`checkpoint` 只用于水位为 0 且确有 Current 的
+/// 暂停投影；`uninitialized` 表示只有产品实体元数据、尚无任何 SDK 观察事实。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum ThreadObservation {
+    /// 完整发布且仍可观察的同代 SDK owner；水位取 archive 的真实值。
+    Live { epoch: String, durable_through: u64 },
+    /// archive 已提交切面：持久事实，不是当前实时状态。
+    Durable { epoch: String, durable_through: u64 },
+    /// 水位为 0 且存在 Current 的暂停投影：不是已提交历史切面。
+    Checkpoint { epoch: String, durable_through: u64 },
+    /// 只有产品实体元数据，尚无 SDK 观察事实。
+    Uninitialized,
+}
+
+impl ThreadObservation {
+    /// SDK 运行代的 UUID 字符串；`uninitialized` 没有可观察代。
+    pub fn epoch(&self) -> Option<&str> {
+        match self {
+            Self::Live { epoch, .. }
+            | Self::Durable { epoch, .. }
+            | Self::Checkpoint { epoch, .. } => Some(epoch),
+            Self::Uninitialized => None,
+        }
+    }
+
+    /// 宿主 archive 的单调持久游标；`uninitialized` 恒为 0。
+    pub fn durable_through(&self) -> u64 {
+        match self {
+            Self::Live {
+                durable_through, ..
+            }
+            | Self::Durable {
+                durable_through, ..
+            }
+            | Self::Checkpoint {
+                durable_through, ..
+            } => *durable_through,
+            Self::Uninitialized => 0,
+        }
+    }
+
+    /// 是否来自完整发布的实时 owner。
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live { .. })
+    }
 }
 
 /// Timeline 记录是否仍属于后续模型的有效上下文。
@@ -88,6 +146,8 @@ pub struct ThreadSnapshot {
     pub schema_version: u32,
     pub revision: u64,
     pub thread: Thread,
+    /// 本次观察的真实来源与持久水位；消费方不得据缺失值推断执行状态。
+    pub observation: ThreadObservation,
     #[cfg_attr(feature = "typescript", ts(optional))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<Turn>,
@@ -112,6 +172,7 @@ impl ThreadSnapshot {
         Self {
             schema_version: THREAD_SCHEMA_VERSION,
             revision: 0,
+            observation: ThreadObservation::Uninitialized,
             thread: Thread {
                 project_id: String::new(),
                 title: String::new(),
@@ -188,7 +249,8 @@ pub enum ThreadNotification {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadNotificationEnvelope {
     pub thread_id: String,
-    pub epoch: u64,
+    /// 生产端 SDK 运行代（`RuntimeEpoch` 的 UUID 字符串），与读取观察的 epoch 同源。
+    pub epoch: String,
     pub base_revision: u64,
     pub revision: u64,
     pub emitted_at: i64,
@@ -199,7 +261,7 @@ impl ThreadNotificationEnvelope {
     /// 用生产端水位构造通知；`emitted_at` 由调用方的时钟提供。
     pub fn new(
         thread_id: impl Into<String>,
-        epoch: u64,
+        epoch: impl Into<String>,
         base_revision: u64,
         revision: u64,
         emitted_at: i64,
@@ -207,7 +269,7 @@ impl ThreadNotificationEnvelope {
     ) -> Self {
         Self {
             thread_id: thread_id.into(),
-            epoch,
+            epoch: epoch.into(),
             base_revision,
             revision,
             emitted_at,
@@ -236,6 +298,20 @@ pub enum ThreadSubscriptionUpdate {
         #[cfg_attr(feature = "typescript", ts(type = "number"))]
         durable_through: u64,
     },
+}
+
+/// 一次 active-turn 读取的真实观察结果。
+///
+/// `turn` 只在 `live` 来源下作为当前活跃轮提供；非 live 来源一律为 `None`，
+/// 调用方不得据此推断 execution 已结束。
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadActiveTurnObservation {
+    pub observation: ThreadObservation,
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

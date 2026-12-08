@@ -42,9 +42,9 @@ pub use item::{
 };
 pub use mode::{InvalidThreadModeId, ThreadModeId};
 pub use thread::{
-    THREAD_SCHEMA_VERSION, Thread, ThreadContextDisposition, ThreadNotification,
-    ThreadNotificationEnvelope, ThreadSnapshot, ThreadStatus, ThreadSubscriptionUpdate,
-    ThreadTurnHistory, ThreadTurnPage, ThreadWorkspaceMode,
+    THREAD_SCHEMA_VERSION, Thread, ThreadActiveTurnObservation, ThreadContextDisposition,
+    ThreadNotification, ThreadNotificationEnvelope, ThreadObservation, ThreadSnapshot,
+    ThreadStatus, ThreadSubscriptionUpdate, ThreadTurnHistory, ThreadTurnPage, ThreadWorkspaceMode,
 };
 pub use tool::{
     ApprovedThreadTool, AwaitingApprovalThreadTool, CancelledThreadTool, CancellingThreadTool,

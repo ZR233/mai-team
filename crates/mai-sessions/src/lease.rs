@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     Result, SessionStoreError, archive,
     current::CurrentWriter,
-    directory::Slot,
+    directory::{PublishedWatermark, Slot},
     layout::Paths,
     sink::{Budget, Drain, HistoryWriter, Sink, cold_error},
 };
@@ -148,6 +148,7 @@ impl Drop for SessionLease {
 pub(super) struct Writer {
     paths: Paths,
     base: u64,
+    published: Arc<PublishedWatermark>,
     lock: SyncMutex<Option<File>>,
     budget: Arc<Budget>,
     binding: Mutex<Option<Binding>>,
@@ -167,15 +168,21 @@ struct Binding {
 }
 
 impl Writer {
-    pub async fn open(paths: Paths, budget: Arc<Budget>) -> Result<Self> {
+    pub async fn open(
+        paths: Paths,
+        budget: Arc<Budget>,
+        published: Arc<PublishedWatermark>,
+    ) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let lock = paths.writer()?;
             let base = archive::initialize(&paths)?;
+            published.advance(base);
             Ok(Self {
                 paths,
                 base,
                 lock: SyncMutex::new(Some(lock)),
                 budget,
+                published,
                 binding: Mutex::default(),
             })
         })
@@ -203,6 +210,7 @@ impl Writer {
                     self.base,
                     host.runtime_epoch(),
                     Arc::clone(&self.budget),
+                    Arc::clone(&self.published),
                 );
                 *binding = Some(Binding {
                     host: Arc::new(host.clone()),

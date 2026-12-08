@@ -14,12 +14,13 @@ use any_agent::{
     model::InferenceBillingRecord,
     thread::{ToolDelivery, TurnRecord, cold::DurableToolTask},
 };
+use tokio::sync::watch;
 use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock};
 use uuid::Uuid as AgentId;
 
 use crate::{
     BillingEntry, BillingQuery, HistoryPage, HistoryQuery, Result, SessionReadLease,
-    SessionStoreError, billing,
+    SessionStoreError, archive, billing,
     layout::{LAYOUT, Paths},
     lease::{SessionLease, Writer},
     read::ReadGuard,
@@ -40,6 +41,44 @@ pub struct SessionStores {
 pub(super) struct Slot {
     pub access: Arc<RwLock<()>>,
     pub writer: AsyncMutex<Option<Arc<Writer>>>,
+    /// 该会话 archive 的 monotonic durable 水位通知；writer 与 read lease 共用同一份。
+    pub published: Arc<PublishedWatermark>,
+}
+
+/// 会话 archive 的 durable 水位通知。
+///
+/// 归属在 [`Slot`]，不是 writer 私有：writer 成功 append 后推进，read lease 在 writer 出现
+/// 之前即可订阅同一水位。它只表示“数据可能前进”，真实基线永远取 archive 的同事务切点；
+/// 初值从真实 archive 水位单调合并，不回退、不新建持久结构。
+#[derive(Debug)]
+pub(super) struct PublishedWatermark {
+    sender: watch::Sender<u64>,
+}
+
+impl Default for PublishedWatermark {
+    fn default() -> Self {
+        Self {
+            sender: watch::channel(0).0,
+        }
+    }
+}
+
+impl PublishedWatermark {
+    /// 单调合并一个真实 archive 水位；更旧的值不会让通知回退。
+    pub(super) fn advance(&self, watermark: u64) {
+        self.sender.send_if_modified(|current| {
+            if watermark > *current {
+                *current = watermark;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.sender.subscribe()
+    }
 }
 
 impl SessionStores {
@@ -60,6 +99,7 @@ impl SessionStores {
         let slot = self.slot(id);
         let paths = self.paths(id);
         let budget = Arc::clone(&self.budget);
+        let published = Arc::clone(&slot.published);
         tokio::spawn(async move {
             let _admitted = admitted;
             let _access = slot.access.read().await;
@@ -67,7 +107,7 @@ impl SessionStores {
             if active.is_some() {
                 return Err(SessionStoreError::Busy(id));
             }
-            let writer = Arc::new(Writer::open(paths, budget).await?);
+            let writer = Arc::new(Writer::open(paths, budget, published).await?);
             *active = Some(Arc::clone(&writer));
             Ok(SessionLease::new(Arc::clone(&slot), writer))
         })
@@ -90,12 +130,20 @@ impl SessionStores {
     /// 准入一次短期冷读。没有历史的 Agent 可返回空页，也无需启动执行 owner。
     pub async fn read(&self, id: AgentId) -> Result<SessionReadLease> {
         let service = self.admit().await?;
-        let agent = Arc::clone(&self.slot(id).access).read_owned().await;
+        let slot = self.slot(id);
+        let published = Arc::clone(&slot.published);
+        let agent = Arc::clone(&slot.access).read_owned().await;
         let paths = self.paths(id);
         tokio::task::spawn_blocking(move || {
             let file = paths.reader()?;
+            // 读端在 writer 出现前也能拿到真实水位：存在会话时用同一次冷读播种，
+            // 不存在时不产生任何目录、数据库或锁文件之外的状态。
+            if file.is_some() {
+                published.advance(archive::durable_through(&paths)?);
+            }
             Ok(SessionReadLease {
                 paths,
+                published,
                 guard: Arc::new(ReadGuard {
                     _service: service,
                     _agent: agent,

@@ -17,7 +17,9 @@ use any_agent::thread::{
 use tokio::sync::{Notify, RwLock, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Result, SessionStoreError, archive, layout::Paths, usage};
+use crate::{
+    Result, SessionStoreError, archive, directory::PublishedWatermark, layout::Paths, usage,
+};
 
 const THREAD_BUDGET: u64 = 96 * 1024 * 1024;
 const STORE_BUDGET: u64 = 384 * 1024 * 1024;
@@ -73,13 +75,19 @@ pub(super) struct HistoryWriter {
     progress: Mutex<Progress>,
     serial: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
-    published: watch::Sender<u64>,
+    published: Arc<PublishedWatermark>,
     pub reads: Arc<RwLock<()>>,
     pub stopped: CancellationToken,
 }
 
 impl HistoryWriter {
-    pub fn new(paths: Paths, base: u64, epoch: RuntimeEpoch, budget: Arc<Budget>) -> Arc<Self> {
+    pub fn new(
+        paths: Paths,
+        base: u64,
+        epoch: RuntimeEpoch,
+        budget: Arc<Budget>,
+        published: Arc<PublishedWatermark>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             paths,
             base,
@@ -88,7 +96,7 @@ impl HistoryWriter {
             progress: Mutex::default(),
             serial: tokio::sync::Mutex::default(),
             changed: Arc::new(Notify::new()),
-            published: watch::channel(base).0,
+            published,
             reads: Arc::default(),
             stopped: CancellationToken::new(),
         })
@@ -158,7 +166,8 @@ impl HistoryWriter {
                     *self.budget.bytes.lock().expect("共享输出额度") -= entry.bytes;
                     progress.durable = sequence;
                     // archive::append 已校验加法并提交 SQLite；不依赖 SDK 是否再发布快照。
-                    self.published.send_replace(base + sequence);
+                    // durable 水位归属 Session Slot：写入成功后才推进，读端共享同一通知。
+                    self.published.advance(base + sequence);
                     if progress.fault.is_some() && progress.queue.is_empty() {
                         progress.fault = None;
                         progress.recovered = Some(progress.generation);

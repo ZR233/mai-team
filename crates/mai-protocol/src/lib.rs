@@ -452,6 +452,8 @@ pub struct AgentDetail {
     #[serde(flatten)]
     pub summary: AgentSummary,
     pub thread: Thread,
+    /// 与 `thread` 同源的观察来源：`thread` 只承载产品元数据，SDK 观察事实由它表达。
+    pub observation: ThreadObservation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
