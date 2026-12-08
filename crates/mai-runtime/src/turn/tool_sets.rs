@@ -92,6 +92,9 @@ pub(crate) fn fixture_controls() -> Vec<Registration> {
     vec![
         discover_tools::register().unwrap(),
         task_control::register().unwrap(),
+        // 与生产注册保持同一批 Native 顶层控制，测试夹具不能少注册。
+        wait::register().unwrap(),
+        end_turn::register().unwrap(),
         pl_tool::lua::LuaTool::new().registration().unwrap(),
     ]
 }
