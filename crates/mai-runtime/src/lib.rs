@@ -51,8 +51,8 @@ mod runtime_task_traits;
 mod runtime_thread_events;
 mod runtime_thread_timeline;
 pub use runtime_thread_timeline::{
-    TimelineConsistency, TimelineContinuation, TimelineCoverage, TimelineDetail, TimelinePage,
-    TimelineRow,
+    ReviewTimelineBinding, TimelineConsistency, TimelineContinuation, TimelineCoverage,
+    TimelineDetail, TimelinePage, TimelineRow,
 };
 mod runtime_tool_settings;
 mod runtime_workspace;
@@ -129,6 +129,8 @@ impl From<ProjectReviewPoolEnqueueSummary> for ProjectReviewQueueSummary {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("时间线来源已变化，请重新加载")]
+    TimelineSourceChanged,
     #[error("参考环境错误：{0}")]
     Reference(#[from] mai_references::ReferenceError),
     #[error("agent not found: {0}")]

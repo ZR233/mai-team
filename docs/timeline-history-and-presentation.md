@@ -17,7 +17,9 @@ SSE 继续提供提交和连接控制信号，HTTP 负责读取持久历史。�
 
 页面以判别联合表达 continuation：`{ "kind": "earlier", "before": "…" }` 表示还有更早页，`{ "kind": "end" }` 表示结束；不同时保留旧 `next_before` 作为另一份事实。`coverage` 中扫描计数、字节数和区间仅用于诊断，不再由 Web 用来推导业务恢复决策。
 
-最新窗口刷新可携带客户端上次已观察的 `durable_through`（`after`）。服务端在有界读取结果上给出 `consistency: "mergeable" | "reload_required"`：可安全合并，或需要重新加载。后者包括持久前沿回退、尾页预算未覆盖新增范围、相邻 sequence 只消费了部分 position，以及增量中的上下文变更。已观察的旧上下文标记不应令后续刷新永久失败。`after` 允许零，拒绝超出 SQLite 序号空间，并与旧页 `before` 互斥；`limit` 仍严格接受 `1..=80`，非法参数保持明确错误，不以截断或默认值掩盖。
+最新窗口刷新携带服务端上次返回的 opaque `refresh_cursor`（请求参数 `after`），而不是由客户端拼装 `durable_through`。该游标同时绑定来源 scope、来源代和已观察前沿，支持 Review 从运行中会话切换为保留归档。`durable_through` 保留为当前来源坐标内的诊断水位，不可跨来源代比较。
+
+服务端在有界读取结果上给出 `consistency: "mergeable" | "reload_required"`：可安全合并，或需要重新加载。后者包括来源代变化、持久前沿回退、尾页预算未覆盖新增范围、相邻 sequence 只消费了部分 position，以及增量中的上下文变更。已观察的旧上下文标记不应令后续刷新永久失败。`after` 与旧页 `before` 互斥；`limit` 仍严格接受 `1..=80`，非法参数保持明确错误，不以截断或默认值掩盖。内部调用方和测试一次更新，不保留旧数字 `after` 的解析分支。
 
 不能由可见消息行号证明扫描连续性：被过滤的存储行、空页、单个 sequence 内的多个 position 都必须按原有扫描语义判定。服务端裁决须覆盖无变化、空历史、相邻前沿、缺口与回退边界。详情接口继续保留来源绑定、UTF-8 分片和有界读取。
 
@@ -54,3 +56,7 @@ Markdown 使用 Streamdown `2.8.1` 及官方 `@streamdown/code 2.0.1` 插件（A
 实际启动界面，用隔离数据验证消息、工具、代码、长内容及错误状态；采集桌面、展开详情与窄屏截图。截图必须注明数据来源，不能用静态设计图或夹具画面证明真实后端持久行为。
 
 提交 PR 时记录基线、最终 head、实际验证结果、未覆盖项与截图。主题分支只普通推送，不合并、不部署，不提交无关用户改动。
+
+## Review 统一要求
+
+Review 与 Thread 必须共用窗口、详情、投影和 Virtuoso 容器，不止共用条目样式。Review 的领域身份、归档生命周期与移除旧路径的约束见 [Review Timeline 统一设计](review-timeline-unification.md)。

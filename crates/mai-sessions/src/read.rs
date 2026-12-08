@@ -61,6 +61,13 @@ impl SessionReadLease {
             .await
     }
 
+    /// 读取持久化的输入与轮次归属，包括尚未终结的轮次。
+    pub async fn turn_for_input(&self, input_id: &str) -> Result<Option<String>> {
+        let input_id = input_id.to_owned();
+        self.run(move |paths| crate::billing::turn_for_input(paths, &input_id))
+            .await
+    }
+
     /// 按宿主序号定位单个原始 effect，使用独立详情预算。
     pub async fn timeline_detail(&self, cursor: u64) -> Result<TimelineDetailEffect> {
         self.run(move |paths| archive::timeline_detail(paths, cursor))

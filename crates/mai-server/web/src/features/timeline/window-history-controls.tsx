@@ -4,7 +4,7 @@ import { Alert } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 
-import { THREAD_READING_AXIS } from "../thread-reading-axis"
+import { THREAD_READING_AXIS } from "../thread/thread-reading-axis"
 import { EarlierCursorError, type useTimelineWindow } from "./use-timeline-window"
 import { getTimelineHistoryCopy } from "./history-copy"
 
@@ -28,11 +28,11 @@ export function WindowHistoryControls({ window, unavailable, autoLimited }: {
         <Button variant="outline" size="sm" onClick={window.retryTail}>{text.retryLatest}</Button>
       </Alert>}
       {loaded && <div className="flex flex-wrap items-center gap-x-2 py-1">
-        {!unavailable && window.nextBefore !== null && <Button variant="ghost" size="sm" aria-disabled={window.loadingOlder} onClick={window.loadEarlier}>
+        {!unavailable && !window.reloadSuggested && window.nextBefore !== null && <Button variant="ghost" size="sm" aria-disabled={window.loadingOlder} onClick={window.loadEarlier}>
           <History data-icon="inline-start" aria-hidden="true" />
           {(window.loadingOlder ? text.loadingEarlier : window.olderError ? text.retryEarlier : autoLimited ? text.continueEarlier : text.loadEarlier)}
         </Button>}
-        {!window.tailError && <Button variant="ghost" size="icon-sm" className="ms-auto text-muted-foreground"
+        {!window.tailError && !window.reloadSuggested && <Button variant="ghost" size="icon-sm" className="ms-auto text-muted-foreground"
           aria-label={text.refreshLatest} title={text.refreshLatest} onClick={window.retryTail}>
           <RefreshCw aria-hidden="true" />
         </Button>}

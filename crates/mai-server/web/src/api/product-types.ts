@@ -1,6 +1,6 @@
 export type Id = string
 
-import type { Thread, ThreadSnapshot, ThreadTurnHistory, Turn } from "@/events/thread-events.generated"
+import type { Thread, ThreadSnapshot, Turn } from "@/events/thread-events.generated"
 
 export interface TokenUsage {
   promptTokens: number
@@ -229,7 +229,11 @@ export interface PullRequestReviewHistoryPage {
 }
 
 export interface ReviewRunDetail extends ReviewRunSummary {
-  history?: ThreadTurnHistory | null
+  timeline:
+    | { kind: "waiting" }
+    | { kind: "live"; signal_thread_id: string }
+    | { kind: "archived" }
+    | { kind: "unavailable" }
 }
 
 export interface ReviewInferenceBilling {

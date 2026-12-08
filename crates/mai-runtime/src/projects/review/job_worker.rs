@@ -544,6 +544,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
         RuntimeError::AgentNotFound(_)
         | RuntimeError::TaskNotFound(_)
         | RuntimeError::ProjectNotFound(_)
+        | RuntimeError::TimelineSourceChanged
         | RuntimeError::ProjectReviewRunNotFound(_)
         | RuntimeError::ProjectReviewJobNotFound(_)
         | RuntimeError::PullRequestNotOpen { .. }

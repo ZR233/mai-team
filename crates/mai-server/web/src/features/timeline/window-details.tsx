@@ -1,4 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query"
+import { createContext, useContext, useEffect } from "react"
+
+import { ApiError } from "@/api/client"
 
 import { CodeOutput } from "@/components/code-output"
 import { Markdown } from "@/components/markdown"
@@ -9,16 +12,28 @@ import { Spinner } from "@/components/ui/spinner"
 
 import { getTimelineDetails } from "./window-api"
 
-export function WindowDetails({ threadId, path, format }: { threadId: string; path: string; format: "markdown" | "plain" }) {
+export const TimelineDetailInvalidated = createContext<(() => void) | null>(null)
+
+type DetailFormat = "markdown" | "plain"
+
+export function WindowDetails({ timelinePath, path, format }: { timelinePath: string | null; path: string; format: DetailFormat }) {
+  if (!timelinePath) return null
+  return <SourceDetails timelinePath={timelinePath} path={path} format={format} />
+}
+
+function SourceDetails({ timelinePath, path, format }: { timelinePath: string; path: string; format: DetailFormat }) {
   const details = useInfiniteQuery({
-    queryKey: ["thread-timeline-details", threadId, path],
-    queryFn: ({ pageParam, signal }) => getTimelineDetails(threadId, path, pageParam, signal),
+    queryKey: ["timeline-details", timelinePath, path],
+    queryFn: ({ pageParam, signal }) => getTimelineDetails(timelinePath, path, pageParam, signal),
     initialPageParam: null as number | null,
     getNextPageParam: (lastPage, _pages, lastOffset) => lastPage.next_offset === lastOffset ? null : lastPage.next_offset,
     refetchOnMount: false,
     refetchOnReconnect: false,
     retry: false,
   })
+  const onInvalidated = useContext(TimelineDetailInvalidated)
+  const stale = details.error instanceof ApiError && details.error.status === 409
+  useEffect(() => { if (stale) onInvalidated?.() }, [stale, onInvalidated])
   const result = details.data?.pages.map((page) => page.result ?? "").join("")
   return (
     <div className="min-w-0 space-y-2 border-s ps-3 py-2 wrap-anywhere">
@@ -29,6 +44,7 @@ export function WindowDetails({ threadId, path, format }: { threadId: string; pa
             : <p key={row.key} className="break-words">{row.kind === "tool" ? `${row.name ?? row.call_id} · ${row.status}` : "Some detail is unavailable."}</p>)}
         </div>
       ))}
+      {details.data && !result && details.data.pages.every((page) => page.rows.length === 0) && <p className="text-sm text-muted-foreground">Detail is unavailable.</p>}
       {result && (format === "markdown" ? <Markdown>{result}</Markdown> : <CodeOutput code={result} />)}
       {details.isError && <Alert variant="destructive" className="wrap-anywhere">Could not load detail. {details.error.message}</Alert>}
       {details.isError && !details.isFetchNextPageError && <Button variant="outline" size="sm" disabled={details.isFetching} onClick={() => void details.refetch()}>Retry detail</Button>}

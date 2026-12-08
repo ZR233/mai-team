@@ -3,13 +3,13 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use mai_protocol::{
     CreateProjectRequest, CreateProjectResponse, ProjectId, ProjectPullRequestReviewHistoryPage,
     ProjectPullRequestReviewPage, ProjectPullRequestStateRefreshSummary,
     ProjectReviewDiscoverySnapshot, ProjectReviewJobDetail, ProjectReviewQueueResponse,
-    ProjectReviewRunDetail, ProjectReviewRunsResponse, ReviewInferenceBillingPage,
+    ProjectReviewRunSummary, ProjectReviewRunsResponse, ReviewInferenceBillingPage,
     SendMessageRequest, SendMessageResponse, SkillsListResponse, UpdateProjectRequest,
     UpdateProjectResponse,
 };
@@ -104,16 +104,54 @@ pub(crate) async fn get_project_review_discovery(
     Ok(Json(state.runtime.project_review_discovery(id).await?))
 }
 
+#[derive(Serialize)]
+pub(crate) struct ReviewRunResponse {
+    #[serde(flatten)]
+    summary: ProjectReviewRunSummary,
+    timeline: mai_runtime::ReviewTimelineBinding,
+}
+
 pub(crate) async fn get_project_review_run(
     State(state): State<Arc<AppState>>,
-    Path((id, run_id)): Path<(ProjectId, String)>,
-) -> std::result::Result<Json<ProjectReviewRunDetail>, ApiError> {
-    let run_id = run_id.parse().map_err(|err| ApiError {
-        status: StatusCode::BAD_REQUEST,
-        message: format!("invalid review run id: {err}"),
-    })?;
+    Path((id, run_id)): Path<(ProjectId, uuid::Uuid)>,
+) -> Result<Json<ReviewRunResponse>, ApiError> {
+    let detail = state.runtime.get_project_review_run(id, run_id).await?;
+    let timeline = mai_runtime::ReviewTimelineBinding::for_run(&detail);
+    Ok(Json(ReviewRunResponse {
+        summary: detail.summary,
+        timeline,
+    }))
+}
+
+pub(crate) async fn list_review_timeline(
+    State(state): State<Arc<AppState>>,
+    Path((id, run_id)): Path<(ProjectId, uuid::Uuid)>,
+    Query(query): Query<super::threads::TimelineQuery>,
+) -> Result<Json<mai_runtime::TimelinePage>, ApiError> {
     Ok(Json(
-        state.runtime.get_project_review_run(id, run_id).await?,
+        state
+            .runtime
+            .review_timeline(
+                id,
+                run_id,
+                query.before.as_deref(),
+                query.after.as_deref(),
+                query.limit.unwrap_or(40),
+            )
+            .await?,
+    ))
+}
+
+pub(crate) async fn get_review_timeline_detail(
+    State(state): State<Arc<AppState>>,
+    Path((id, run_id, source)): Path<(ProjectId, uuid::Uuid, String)>,
+    Query(query): Query<super::threads::TimelineDetailQuery>,
+) -> Result<Json<mai_runtime::TimelineDetail>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .review_timeline_detail(id, run_id, &source, query.offset.unwrap_or(0))
+            .await?,
     ))
 }
 

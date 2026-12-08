@@ -14,8 +14,8 @@ type ToolNode = ToolGroup["tools"][number]
 const INITIAL_STEPS = 120
 const MORE_STEPS = 100
 
-export function WindowEntryView({ threadId, entry, activeTurnId }: { threadId: string; entry: WindowEntry; activeTurnId?: string }) {
-  if (entry.kind === "tools") return <WindowToolGroup threadId={threadId} entry={entry} active={entry.turnId === activeTurnId} />
+export function WindowEntryView({ timelinePath, entry, activeTurnId }: { timelinePath: string | null; entry: WindowEntry; activeTurnId?: string }) {
+  if (entry.kind === "tools") return <WindowToolGroup timelinePath={timelinePath} entry={entry} active={entry.turnId === activeTurnId} />
   const { row } = entry
   return (
     <>
@@ -27,14 +27,14 @@ export function WindowEntryView({ threadId, entry, activeTurnId }: { threadId: s
       {(row.detail || (entry.kind === "text" && entry.row.truncated)) && (
         <div className={entry.kind === "text" && entry.row.channel === "user" ? "w-full min-w-0 self-end text-end" : undefined}>
           {entry.kind === "text" && entry.row.truncated && <p className="text-xs text-muted-foreground">Preview truncated</p>}
-          {row.detail && <DetailToggle threadId={threadId} path={row.detail} rowKey={row.key} format={entry.kind === "text" ? "markdown" : "plain"} />}
+          {timelinePath && row.detail && <DetailToggle timelinePath={timelinePath} path={row.detail} rowKey={row.key} format={entry.kind === "text" ? "markdown" : "plain"} />}
         </div>
       )}
     </>
   )
 }
 
-function WindowToolGroup({ threadId, entry, active }: { threadId: string; entry: ToolGroup; active: boolean }) {
+function WindowToolGroup({ timelinePath, entry, active }: { timelinePath: string | null; entry: ToolGroup; active: boolean }) {
   const [expanded = false, setExpanded] = useTimelineRowState<boolean>(`window-work:${entry.key}`, false)
   const [failuresOnly = false, setFailuresOnly] = useTimelineRowState<boolean>(`window-failures:${entry.key}`, false)
   const [visible = INITIAL_STEPS, setLimit] = useTimelineRowState<number>(`window-limit:${entry.key}`, INITIAL_STEPS)
@@ -56,7 +56,7 @@ function WindowToolGroup({ threadId, entry, active }: { threadId: string; entry:
           {tools.length > visible && <Button variant="ghost" size="sm" onClick={() => setLimit(visible + MORE_STEPS)}>
             {`Show earlier ${tools.length - visible} steps`}
           </Button>}
-          {tools.slice(-visible).map((node) => <WindowTool key={node.key} threadId={threadId} node={node} />)}
+          {tools.slice(-visible).map((node) => <WindowTool key={node.key} timelinePath={timelinePath} node={node} />)}
         </>}
       </ToolContent>
     </Tool>
@@ -71,7 +71,7 @@ const toolStatuses = {
   interrupted: ["failed", "Interrupted"],
 } as const
 
-function WindowTool({ threadId, node }: { threadId: string; node: ToolNode }) {
+function WindowTool({ timelinePath, node }: { timelinePath: string | null; node: ToolNode }) {
   const { row, children, key } = node
   const [expanded = false, setExpanded] = useTimelineRowState<boolean>(`window-tool:${key}`, false)
   const [state, status] = toolStatuses[row.status]
@@ -86,15 +86,15 @@ function WindowTool({ threadId, node }: { threadId: string; node: ToolNode }) {
       <ToolHeader>{label}</ToolHeader>
       <ToolContent className="ms-3 space-y-1 border-s ps-2">
         {expanded && <>
-          {row.detail && <DetailToggle threadId={threadId} path={row.detail} rowKey={key} format="plain" />}
-          {children.map((child) => <WindowTool key={child.key} threadId={threadId} node={child} />)}
+          {timelinePath && row.detail && <DetailToggle timelinePath={timelinePath} path={row.detail} rowKey={key} format="plain" />}
+          {children.map((child) => <WindowTool key={child.key} timelinePath={timelinePath} node={child} />)}
         </>}
       </ToolContent>
     </Tool>
   )
 }
 
-function DetailToggle({ threadId, path, rowKey, format }: { threadId: string; path: string; rowKey: string; format: "markdown" | "plain" }) {
+function DetailToggle({ timelinePath, path, rowKey, format }: { timelinePath: string | null; path: string; rowKey: string; format: "markdown" | "plain" }) {
   const [open = false, setOpen] = useTimelineRowState<boolean>(`window-detail:${rowKey}`, false)
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="min-w-0">
@@ -102,7 +102,7 @@ function DetailToggle({ threadId, path, rowKey, format }: { threadId: string; pa
         <Button variant="ghost" size="sm">{open ? "Hide detail" : "Load detail"}</Button>
       </CollapsibleTrigger>
       <CollapsibleContent className="min-w-0 text-start">
-        {open && <WindowDetails threadId={threadId} path={path} format={format} />}
+        {open && <WindowDetails timelinePath={timelinePath} path={path} format={format} />}
       </CollapsibleContent>
     </Collapsible>
   )

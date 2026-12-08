@@ -1,7 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test"
 
 import type { ThreadItem } from "../src/events/thread-events.generated"
-import type { TimelinePage, TimelineRow } from "../src/features/thread/timeline/window-api"
+import type { TimelinePage, TimelineRow } from "../src/features/timeline/window-api"
 
 test.beforeEach(async ({ page }) => {
   const updates = { "thread-a": snapshotUpdate("thread-a"), "thread-b": snapshotUpdate("thread-b"), "thread-c": activeSnapshotUpdate("thread-c") }
@@ -148,14 +148,14 @@ test("尾页使用 after，并按服务端一致性结果保留或替换当前�
     const rows = base.rows.map((row): TimelineRow => row.kind === "text" && row.channel === "final"
       ? { ...row, text: "Recovered timeline" } : row)
     return json(route, {
-      ...base, rows, durable_through: 21,
+      ...base, rows, durable_through: 21, refresh_cursor: "fixture-refresh-21",
       consistency: params.has("after") ? "reload_required" : "mergeable",
     })
   })
   await page.goto("/chat/env-a")
   await expect(page.getByText("Alpha message")).toBeVisible()
   reloading = true
-  const incremental = page.waitForRequest((request) => new URL(request.url()).searchParams.get("after") === "20")
+  const incremental = page.waitForRequest((request) => new URL(request.url()).searchParams.get("after") === "fixture-refresh-20")
   await page.getByRole("button", { name: "Refresh latest" }).click()
   await incremental
   const reload = page.getByRole("button", { name: /Reload latest/ })
@@ -297,7 +297,7 @@ function timelinePage(threadId: string, before: string | null): TimelinePage {
       text: item.state.data.text, truncated: false })
     if (item.state.kind === "tool") rows.push({ ...source, kind: "tool",
       detail: threadId === "thread-a" && item.state.data.invocation.name === "read_file" ? "/threads/thread-a/timeline/details/fixture.read" : null,
-      call_id: item.state.data.invocation.callId, name: item.state.data.invocation.name,
+      call_id: item.state.data.invocation.callId ?? item.state.data.invocation.toolCallId, name: item.state.data.invocation.name,
       parent_call_id: null, parent_known: true,
       status: item.state.data.state.kind === "failed" ? "failed" : "succeeded" })
   }
@@ -308,7 +308,7 @@ function timelinePage(threadId: string, before: string | null): TimelinePage {
   }
   return { rows, continuation: !before && threadId === "thread-a" ? { kind: "earlier", before: "older-thread-a" } : { kind: "end" },
     consistency: "mergeable",
-    durable_through: 20, coverage: { metadata_rows: items.length, selected_bytes: 1024, response_bytes: 2048,
+    durable_through: 20, refresh_cursor: "fixture-refresh-20", availability: "ready", coverage: { metadata_rows: items.length, selected_bytes: 1024, response_bytes: 2048,
       scanned_from: 1, scanned_through: 20 } }
 }
 

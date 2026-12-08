@@ -245,8 +245,8 @@ fn timeline_wire_bound_resumes_intra_effect_after_escaping_and_flags_context_rep
         let TimelineContinuation::Earlier { before: token } = next else {
             break;
         };
-        let before = Before::parse(id, &token).unwrap();
-        assert!(Before::parse(AgentId::new_v4(), &token).is_err());
+        let before = Before::parse(&id.to_string(), &token).unwrap();
+        assert!(Before::parse(&AgentId::new_v4().to_string(), &token).is_err());
         let older = build_page(
             id,
             Some(before),
@@ -295,7 +295,7 @@ fn timeline_empty_visible_window_still_advances() {
     let TimelineContinuation::Earlier { before } = page.continuation else {
         panic!("稀疏页必须能继续读取");
     };
-    let before = Before::parse(id, &before).unwrap();
+    let before = Before::parse(&id.to_string(), &before).unwrap();
     assert_eq!(
         (
             page.rows.len(),
@@ -363,8 +363,8 @@ fn timeline_detail_recovers_only_safe_display_text_and_pages_full_utf8_tool_resu
     );
     let tool = expanded.rows[1].detail.as_deref().unwrap();
     let source = tool.rsplit('/').next().unwrap();
-    assert!(Anchor::parse_detail(AgentId::new_v4(), source).is_err());
-    let anchor = Anchor::parse_detail(id, source).unwrap();
+    assert!(Anchor::parse_detail(&AgentId::new_v4().to_string(), source).is_err());
+    let anchor = Anchor::parse_detail(&id.to_string(), source).unwrap();
     assert!(build_detail(id, anchor, &event, 1).is_err());
     let mut offset = 0;
     let mut result = String::new();

@@ -40,7 +40,7 @@ impl From<mai_runtime::RuntimeError> for ApiError {
             AgentBusy(_) | TaskBusy(_) | ProjectReviewerBusy(_) => StatusCode::CONFLICT,
             InvalidInput(_) => StatusCode::BAD_REQUEST,
             MissingContainer(_) => StatusCode::CONFLICT,
-            TurnCancelled => StatusCode::CONFLICT,
+            TurnCancelled | TimelineSourceChanged => StatusCode::CONFLICT,
             GithubUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Docker(_)
             | Model(_)

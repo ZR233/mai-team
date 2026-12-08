@@ -149,6 +149,7 @@ impl ReferenceApiError {
                 Vec::new(),
             ),
             TurnCancelled => Self::busy(request_id, "当前 turn 已被取消，请重新发起应用"),
+            TimelineSourceChanged => Self::invalid_request(request_id, error.to_string()),
             InvalidInput(message) => {
                 Self::invalid_request(request_id, format!("请求不合法：{message}"))
             }

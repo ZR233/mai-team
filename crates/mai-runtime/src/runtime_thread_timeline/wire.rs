@@ -8,7 +8,17 @@ pub struct TimelinePage {
     pub continuation: TimelineContinuation,
     pub consistency: TimelineConsistency,
     pub durable_through: u64,
+    pub refresh_cursor: String,
+    pub availability: TimelineAvailability,
     pub coverage: TimelineCoverage,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineAvailability {
+    Ready,
+    Waiting,
+    Unavailable,
 }
 
 /// 继续沿本页冻结切面向前读，或已到达归档起点。

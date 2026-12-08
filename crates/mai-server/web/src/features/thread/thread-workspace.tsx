@@ -11,7 +11,7 @@ import { AgentModelDialog } from "@/features/agents/agent-model-dialog"
 import { ActiveSkillsStatus } from "@/features/thread/active-skills-status"
 
 import { ThreadComposer } from "./thread-composer"
-import { WorkspaceTimeline } from "./timeline/workspace-timeline"
+import { WorkspaceTimeline } from "./thread-timeline"
 
 const NO_ACTIVE_SKILLS: readonly string[] = []
 

@@ -201,3 +201,20 @@ fn decode_entries(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<BillingEntry>> {
     }
     Ok(entries)
 }
+
+pub(super) fn turn_for_input(paths: &Paths, input_id: &str) -> Result<Option<String>> {
+    let Some(db) = FORMAT.read(&paths.ledger())? else {
+        return Ok(None);
+    };
+    let mut stmt = db
+        .prepare("SELECT turn_id FROM turn_inputs WHERE agent_id = ?1 AND input_id = ?2 LIMIT 2")?;
+    let mut rows = stmt.query(params![paths.id.to_string(), input_id])?;
+    let turn = rows
+        .next()?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()?;
+    if rows.next()?.is_some() {
+        return Err(SessionStoreError::Invalid("同一输入关联了多个轮次".into()));
+    }
+    Ok(turn)
+}

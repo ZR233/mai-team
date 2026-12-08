@@ -228,7 +228,8 @@ describe("pull request review history", () => {
       const path = String(input)
       if (path.includes("/pull-request-reviews/42/history")) return jsonResponse({ items: [{ job: executedJob }], page: 1, page_size: 20, total_items: 1, total_pages: 1 })
       if (path.endsWith("/review-jobs/executed-job")) return jsonResponse({ ...executedJob, attempts: [attempt] })
-      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ ...attempt, history: null })
+      if (path.includes("/review-runs/run-1/timeline?")) return attemptTimelinePage("unavailable")
+      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ ...attempt, timeline: { kind: "unavailable" } })
       return jsonResponse({ error: `unexpected request ${path}` }, 404)
     }))
     renderWithQuery(<ReviewJobDetails projectId="project-1" repository="owner/repo" review={review(42, executedJob)} onClose={() => undefined} onRereview={() => undefined} pending={false} />)
@@ -251,7 +252,8 @@ describe("pull request review history", () => {
       requested.push(path)
       if (path.includes("/pull-request-reviews/42/history")) return jsonResponse({ items: [{ job: executedJob }], page: 1, page_size: 20, total_items: 1, total_pages: 1 })
       if (path.endsWith("/review-jobs/executed-job")) return jsonResponse({ ...executedJob, attempts: [attempt] })
-      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ ...attempt, history: null })
+      if (path.includes("/review-runs/run-1/timeline?")) return attemptTimelinePage("unavailable")
+      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ ...attempt, timeline: { kind: "unavailable" } })
       if (path.includes("/review-runs/run-1/billing") && path.includes("before_sequence=1")) return jsonResponse(billingPage(null, 2))
       if (path.includes("/review-runs/run-1/billing")) return jsonResponse(billingPage(1, 1))
       return jsonResponse({ error: `unexpected request ${path}` }, 404)
@@ -277,11 +279,8 @@ describe("pull request review history", () => {
       usage: { promptTokens: 0, cachedPromptTokens: 0, cacheMissTokens: 0, cacheWriteTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0, hasIncompleteUsage: false },
     }
     const detail: ReviewRunDetail = {
-      ...attempt, turn_id: turnId,
-      history: { items: [], contextDisposition: "active", turn: {
-        id: turnId, inputId, threadId: reviewerId, revision: 1, updatedAt: 1,
-        state: { kind: "running", data: { startedAt: 1, phase: "thinking" } },
-      } },
+      ...attempt, input_id: inputId, turn_id: turnId,
+      timeline: { kind: "live", signal_thread_id: reviewerId },
     }
     const record: ReviewInferenceBilling = {
       effectSequence: 2, committedAt: 1, turnId, attemptId: "model-attempt", status: "committed",
@@ -298,6 +297,7 @@ describe("pull request review history", () => {
       requested.push(path)
       if (path.includes("/pull-request-reviews/42/history")) return jsonResponse({ items: [{ job: reviewJob }], page: 1, page_size: 20, total_items: 1, total_pages: 1 })
       if (path.endsWith("/review-jobs/running-job")) return jsonResponse({ ...reviewJob, attempts: [attempt] })
+      if (path.startsWith(`${runPath}/timeline?`)) return attemptTimelinePage("ready")
       if (path === runPath) return pendingDetail
       if (path === billingPath) return jsonResponse({ records: [
         record,
@@ -339,7 +339,8 @@ describe("pull request review history", () => {
         ...job("executed-job", 42, "succeeded", 1),
         attempts: [{ id: "run-1", job_id: "executed-job", attempt_index: 1, status: "completed", started_at: "2026-08-11T10:00:00Z", finished_at: "2026-08-11T10:01:00Z", summary: "Review completed" }],
       })
-      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ id: "run-1", job_id: "executed-job", attempt_index: 1, status: "completed", started_at: "2026-08-11T10:00:00Z", finished_at: "2026-08-11T10:01:00Z", summary: "Review completed", history: null })
+      if (path.includes("/review-runs/run-1/timeline?")) return attemptTimelinePage("unavailable")
+      if (path.endsWith("/review-runs/run-1")) return jsonResponse({ id: "run-1", job_id: "executed-job", attempt_index: 1, status: "completed", started_at: "2026-08-11T10:00:00Z", finished_at: "2026-08-11T10:01:00Z", summary: "Review completed", timeline: { kind: "unavailable" } })
       return jsonResponse({ error: `unexpected request ${path}` }, 404)
     }))
     renderWithQuery(<ReviewJobDetails projectId="project-1" repository="owner/repo" review={review(42, job("skipped-job", 42, "skipped"), 2)} onClose={() => undefined} onRereview={() => undefined} pending={false} />)
@@ -469,4 +470,12 @@ function renderWithQuery(children: React.ReactNode) {
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
+}
+
+function attemptTimelinePage(availability: "ready" | "unavailable") {
+  return jsonResponse({
+    availability, rows: [], durable_through: 0, refresh_cursor: "fixture-attempt-refresh",
+    continuation: { kind: "end" }, consistency: "mergeable",
+    coverage: { metadata_rows: 0, selected_bytes: 0, response_bytes: 0, scanned_through: null, scanned_from: null },
+  })
 }

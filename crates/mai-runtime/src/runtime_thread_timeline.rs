@@ -2,17 +2,19 @@
 
 mod cursor;
 mod refresh;
+mod review;
 #[cfg(test)]
 mod tests;
 mod wire;
 
+pub use review::ReviewTimelineBinding;
 pub(crate) use wire::{Channel, Content, Gap, ToolStatus};
 pub use wire::{
-    TimelineConsistency, TimelineContinuation, TimelineCoverage, TimelineDetail, TimelinePage,
-    TimelineRow,
+    TimelineAvailability, TimelineConsistency, TimelineContinuation, TimelineCoverage,
+    TimelineDetail, TimelinePage, TimelineRow,
 };
 
-use cursor::{Anchor, Before};
+use cursor::{Anchor, Before, Refresh};
 use mai_protocol::AgentId;
 use mai_sessions::{
     HistoryEffect, TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow,
@@ -27,7 +29,7 @@ use crate::{
 
 const MAX_ROWS: usize = 80;
 const MAX_WIRE_BYTES: usize = 256 * 1024;
-// 固定字段、最多两个 UUID 宿主游标和小整数的保守空间；最终检查包括 JSON 转义。
+// 为固定字段、来源作用域与水位预留空间；最终检查包括 JSON 转义。
 const ENVELOPE_BYTES: usize = 1024;
 const ROW_BUDGET: usize = MAX_WIRE_BYTES - ENVELOPE_BYTES;
 
@@ -37,27 +39,34 @@ impl AgentRuntime {
         &self,
         thread_id: &str,
         before: Option<&str>,
-        after: Option<u64>,
+        after: Option<&str>,
         limit: usize,
     ) -> Result<TimelinePage> {
-        if before.is_some() && after.is_some() {
-            return Err(invalid("时间线 before 与 after 互斥"));
-        }
-        if after.is_some_and(|frontier| frontier > i64::MAX as u64) {
-            return Err(invalid("时间线 after 超出持久序号范围"));
-        }
+        validate_request(before, after, limit)?;
         let id = parse_thread_agent_id(thread_id)?;
         let agent = self.agent(id).await?;
         ensure_readable_product_thread(&*agent.summary.read().await)?;
-        if !(1..=MAX_ROWS).contains(&limit) {
-            return Err(invalid("时间线 limit 必须在 1..=80 内"));
+        let scope = id.to_string();
+        let after = after
+            .map(|token| Refresh::parse(&scope, token))
+            .transpose()?;
+        if after.is_some_and(|(generation, _)| generation != "thread") {
+            return Err(invalid("无效的 Thread 时间线来源代"));
         }
-        let before = before.map(|token| Before::parse(id, token)).transpose()?;
+        let before = before
+            .map(|token| Before::parse(&scope, token))
+            .transpose()?;
         let reader = self.session_history.read(id).await?;
         let window = reader
             .timeline_window(before.map_or(TimelineWindow::Latest, Before::window))
             .await?;
-        build_page(id, before, window, limit, after)
+        build_page(
+            id,
+            before,
+            window,
+            limit,
+            after.map(|(_, frontier)| frontier),
+        )
     }
 
     /// 只展开匹配该 Thread 的单条来源。详情分段不会借道全量 Turn history。
@@ -70,7 +79,7 @@ impl AgentRuntime {
         let id = parse_thread_agent_id(thread_id)?;
         let agent = self.agent(id).await?;
         ensure_readable_product_thread(&*agent.summary.read().await)?;
-        let anchor = Anchor::parse_detail(id, source)?;
+        let anchor = Anchor::parse_detail(&id.to_string(), source)?;
         let reader = self.session_history.read(id).await?;
         let event = match reader.timeline_detail(anchor.sequence).await? {
             TimelineDetailEffect::Selected(event) => event,
@@ -89,25 +98,24 @@ fn build_detail(
     event: &HistoryEffect,
     offset: usize,
 ) -> Result<TimelineDetail> {
+    effect_detail(&Source::thread(id), anchor, event, offset, &Selection::All)
+}
+
+fn effect_detail(
+    source: &Source,
+    anchor: Anchor,
+    event: &HistoryEffect,
+    offset: usize,
+    selection: &Selection<'_>,
+) -> Result<TimelineDetail> {
     let parts = fragments(&event.effect);
     if anchor.position != 0 {
-        let part = parts
+        let text = parts
             .get(anchor.position - 1)
-            .ok_or_else(|| invalid("无效的时间线详情身份"))?;
-        // 交付从已验证的来源获取；仅根据 call_id 点查会在不同运行代重用 ID 时拿到另一条交付。
-        let text = part
-            .detail_text()
-            .ok_or_else(|| invalid("该展示片段没有独立详情"))?;
-        if offset > text.len() || !text.is_char_boundary(offset) {
-            return Err(invalid("无效的详情字节偏移"));
-        }
-        // 最坏每字节可转义为六个 JSON 字节。
-        let end = text.floor_char_boundary(offset.saturating_add(32 * 1024).min(text.len()));
-        return Ok(TimelineDetail {
-            rows: Vec::new(),
-            result: Some(text[offset..end].to_owned()),
-            next_offset: (end < text.len()).then_some(end),
-        });
+            .filter(|part| selection.includes(part.turn_id()))
+            .and_then(|part| part.detail_text())
+            .ok_or_else(|| invalid("该展示片段没有可用详情"))?;
+        return text_detail(&text, offset);
     }
     if offset > parts.len() {
         return Err(invalid("无效的详情片段偏移"));
@@ -115,7 +123,10 @@ fn build_detail(
     let mut rows = Vec::new();
     let mut wire_bytes = 0;
     for (index, part) in parts.iter().enumerate().skip(offset).take(MAX_ROWS) {
-        let row = bounded_row(id, part.row(id, event, index + 1))?;
+        if !selection.includes(part.turn_id()) {
+            return Err(invalid("该展示片段没有可用详情"));
+        }
+        let row = bounded_row(source, part.row(source.id, event, index + 1))?;
         let size = json_len(&row)? + 1;
         if wire_bytes + size > ROW_BUDGET {
             break;
@@ -138,7 +149,105 @@ fn build_page(
     limit: usize,
     after: Option<u64>,
 ) -> Result<TimelinePage> {
-    let cut = window.durable_through;
+    let source = Source::thread(id);
+    effect_page(&source, before, window, limit, after, Selection::All)
+}
+
+struct Source {
+    id: AgentId,
+    scope: String,
+    generation: String,
+    anchor_scope: String,
+    path: String,
+}
+
+impl Source {
+    fn thread(id: AgentId) -> Self {
+        Self {
+            id,
+            scope: id.to_string(),
+            generation: "thread".into(),
+            anchor_scope: id.to_string(),
+            path: format!("/threads/{id}/timeline"),
+        }
+    }
+
+    fn detail(&self, sequence: u64, position: usize) -> String {
+        format!(
+            "{}/details/v1.{}.{sequence}.{position}",
+            self.path, self.anchor_scope
+        )
+    }
+}
+
+enum Selection<'a> {
+    All,
+    Turn(Option<&'a str>),
+}
+
+impl Selection<'_> {
+    fn includes(&self, turn: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Turn(target) => target.is_some() && *target == turn,
+        }
+    }
+}
+
+fn effect_page(
+    source: &Source,
+    before: Option<Before>,
+    window: TimelineEffects,
+    limit: usize,
+    after: Option<u64>,
+    selection: Selection<'_>,
+) -> Result<TimelinePage> {
+    let events = window.events.into_iter().map(|entry| match entry {
+        TimelineEffect::Selected(event) => (
+            event.cursor,
+            fragments(&event.effect)
+                .iter()
+                .enumerate()
+                .map(|(index, part)| {
+                    selection
+                        .includes(part.turn_id())
+                        .then(|| part.row(source.id, &event, index + 1))
+                })
+                .collect(),
+        ),
+        TimelineEffect::Deferred { cursor } => (
+            cursor,
+            if matches!(selection, Selection::All) {
+                vec![Some(deferred(source, cursor, 0))]
+            } else {
+                Vec::new()
+            },
+        ),
+    });
+    assemble_page(
+        source,
+        before,
+        window.durable_through,
+        TimelineCoverage {
+            metadata_rows: window.metadata_rows,
+            selected_bytes: window.selected_bytes,
+            ..Default::default()
+        },
+        limit,
+        after,
+        events,
+    )
+}
+
+fn assemble_page(
+    source: &Source,
+    before: Option<Before>,
+    cut: u64,
+    coverage: TimelineCoverage,
+    limit: usize,
+    after: Option<u64>,
+    events: impl Iterator<Item = (u64, Vec<Option<TimelineRow>>)>,
+) -> Result<TimelinePage> {
     if before.is_some_and(|before| before.cut != cut) {
         return Err(invalid("时间线游标切面不再可读"));
     }
@@ -147,75 +256,51 @@ fn build_page(
         continuation: TimelineContinuation::End,
         consistency: TimelineConsistency::Mergeable,
         durable_through: cut,
-        coverage: TimelineCoverage {
-            metadata_rows: window.metadata_rows,
-            selected_bytes: window.selected_bytes,
-            ..Default::default()
-        },
+        refresh_cursor: Refresh::encode(&source.scope, &source.generation, cut),
+        coverage,
+        availability: TimelineAvailability::Ready,
     };
     let mut anchor = before.map(|before| before.anchor);
     let mut wire_bytes = 0;
     let mut context_changed = false;
     let mut validate_position = before.is_some_and(|before| before.anchor.position != 0);
-    'effects: for entry in window.events {
+    'effects: for (sequence, mut parts) in events {
         if page.rows.len() == limit {
             break;
         }
-        let sequence = match &entry {
-            TimelineEffect::Selected(event) => event.cursor,
-            TimelineEffect::Deferred { cursor } => *cursor,
-        };
-        let upper_position = if validate_position {
+        if validate_position {
             let edge = anchor.expect("同 effect 游标");
-            if sequence != edge.sequence {
+            if sequence != edge.sequence
+                || edge.position > parts.len()
+                || parts[edge.position - 1].is_none()
+            {
                 return Err(invalid("时间线游标来源未找到"));
             }
             validate_position = false;
-            Some(edge.position)
-        } else {
-            None
-        };
-        match entry {
-            TimelineEffect::Selected(event) => {
-                let parts = fragments(&event.effect);
-                if upper_position.is_some_and(|pos| pos > parts.len()) {
-                    return Err(invalid("时间线游标片段不存在"));
-                }
-                let count = upper_position.map_or(parts.len(), |pos| pos - 1);
-                for (index, part) in parts[..count].iter().enumerate().rev() {
-                    let position = index + 1;
-                    let row = bounded_row(id, part.row(id, &event, position))?;
-                    let size = json_len(&row)? + 1;
-                    if page.rows.len() == limit || wire_bytes + size > ROW_BUDGET {
-                        break 'effects;
+            parts.truncate(edge.position - 1);
+        }
+        for (index, row) in parts.into_iter().enumerate().rev() {
+            let Some(row) = row else { continue };
+            let row = bounded_row(source, row)?;
+            let size = json_len(&row)? + 1;
+            if page.rows.len() == limit || wire_bytes + size > ROW_BUDGET {
+                break 'effects;
+            }
+            context_changed |= after.is_none_or(|frontier| sequence > frontier)
+                && matches!(
+                    row.content,
+                    Content::Gap {
+                        reason: Gap::ContextChanged
                     }
-                    // 已观察窗口中的历史标记不阻塞后续增量。
-                    context_changed |= after.is_none_or(|frontier| sequence > frontier)
-                        && matches!(
-                            row.content,
-                            Content::Gap {
-                                reason: Gap::ContextChanged
-                            }
-                        );
-                    page.rows.push(row);
-                    page.coverage.scanned_through.get_or_insert(sequence);
-                    page.coverage.scanned_from = Some(sequence);
-                    wire_bytes += size;
-                    anchor = Some(Anchor { sequence, position });
-                }
-            }
-            TimelineEffect::Deferred { .. } => {
-                if upper_position.is_some() {
-                    return Err(invalid("时间线游标不指向已投影片段"));
-                }
-                let row = deferred(id, sequence, 0);
-                let size = json_len(&row)? + 1;
-                if wire_bytes + size > ROW_BUDGET {
-                    break;
-                }
-                page.rows.push(row);
-                wire_bytes += size;
-            }
+                );
+            page.rows.push(row);
+            page.coverage.scanned_through.get_or_insert(sequence);
+            page.coverage.scanned_from = Some(sequence);
+            wire_bytes += size;
+            anchor = Some(Anchor {
+                sequence,
+                position: index + 1,
+            });
         }
         // 记录实际交付或消费的范围，而不是碰到预算而留到下一页的 effect。
         page.coverage.scanned_through.get_or_insert(sequence);
@@ -233,12 +318,27 @@ fn build_page(
     page.consistency = refresh::classify(after, cut, anchor, context_changed);
     if let Some(anchor) = anchor.filter(|anchor| anchor.sequence > 1 || anchor.position > 1) {
         page.continuation = TimelineContinuation::Earlier {
-            before: Before { cut, anchor }.encode(id),
+            before: Before { cut, anchor }.encode(&source.anchor_scope),
         };
     }
+    measure_page(&mut page)?;
+    Ok(page)
+}
+
+fn validate_request(before: Option<&str>, after: Option<&str>, limit: usize) -> Result<()> {
+    if before.is_some() && after.is_some() {
+        return Err(invalid("时间线 before 与 after 互斥"));
+    }
+    if !(1..=MAX_ROWS).contains(&limit) {
+        return Err(invalid("时间线 limit 必须在 1..=80 内"));
+    }
+    Ok(())
+}
+
+fn measure_page(page: &mut TimelinePage) -> Result<()> {
     // response_bytes 本身是响应的一部分，需要计入其十进制位数。
     loop {
-        let measured = json_len(&page)?;
+        let measured = json_len(page)?;
         if measured > MAX_WIRE_BYTES {
             return Err(invalid("时间线超出响应预算"));
         }
@@ -247,18 +347,33 @@ fn build_page(
         }
         page.coverage.response_bytes = measured;
     }
-    Ok(page)
+    Ok(())
 }
 
-fn bounded_row(id: AgentId, row: TimelineRow) -> Result<TimelineRow> {
+fn text_detail(text: &str, offset: usize) -> Result<TimelineDetail> {
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        return Err(invalid("无效的详情字节偏移"));
+    }
+    let end = text.floor_char_boundary(offset.saturating_add(32 * 1024).min(text.len()));
+    Ok(TimelineDetail {
+        rows: Vec::new(),
+        result: Some(text[offset..end].to_owned()),
+        next_offset: (end < text.len()).then_some(end),
+    })
+}
+
+fn bounded_row(source: &Source, mut row: TimelineRow) -> Result<TimelineRow> {
+    if row.detail.is_some() {
+        row.detail = Some(source.detail(row.source_sequence, row.source_position));
+    }
     if json_len(&row)? < ROW_BUDGET {
         Ok(row)
     } else {
-        Ok(deferred(id, row.source_sequence, row.source_position))
+        Ok(deferred(source, row.source_sequence, row.source_position))
     }
 }
 
-fn deferred(id: AgentId, sequence: u64, position: usize) -> TimelineRow {
+fn deferred(source: &Source, sequence: u64, position: usize) -> TimelineRow {
     TimelineRow {
         key: format!("{sequence}.{position}"),
         source_sequence: sequence,
@@ -267,7 +382,7 @@ fn deferred(id: AgentId, sequence: u64, position: usize) -> TimelineRow {
         identity_scope: None,
         turn_id: None,
         committed_at: None,
-        detail: Some(detail_path(id, sequence, position)),
+        detail: Some(source.detail(sequence, position)),
         content: Content::Gap {
             reason: Gap::DeferredEffect,
         },

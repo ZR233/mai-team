@@ -4,7 +4,7 @@ import { Virtuoso, type ContextProp, type VirtuosoHandle } from "react-virtuoso"
 
 import { Button } from "@/components/ui/button"
 
-import { THREAD_READING_AXIS } from "../thread-reading-axis"
+import { THREAD_READING_AXIS } from "../thread/thread-reading-axis"
 
 const FIRST_INDEX = 1_000_000_000
 const INITIAL_POSITION = { index: "LAST", align: "end" } as const
