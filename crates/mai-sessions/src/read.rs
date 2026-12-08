@@ -41,6 +41,11 @@ impl DurableSubscription {
     pub async fn changed(&mut self) -> bool {
         self.receiver.changed().await.is_ok()
     }
+
+    /// 最近一次真实提交的持久水位；只表示已经写入 archive 的事实。
+    pub fn current(&self) -> u64 {
+        *self.receiver.borrow()
+    }
 }
 
 #[derive(Debug)]

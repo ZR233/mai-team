@@ -233,17 +233,15 @@ pub enum ThreadNotification {
     StorageChanged {
         storage: Option<Box<ThreadStorageState>>,
     },
-    Lagged {
-        dropped: u64,
-    },
 }
 
-/// 一条实时增量通知的封套。
+/// 一笔真实 SDK 提交对应的增量批次封套。
 ///
-/// `epoch` 是生产端一次连续广播生命周期的标识：重订阅、owner 重建或数据库重同步后
-/// 递增，客户端据此丢弃旧生命周期的迟到帧。`base_revision` 是本通知之前的状态水位，
-/// `revision` 是应用本通知之后的状态水位；`base_revision != 上一条 revision`（或两帧间
-/// `revision` 出现跳变）即表示缺口，客户端必须重同步而不是继续拼接增量。
+/// `epoch` 是该笔提交的 SDK 运行代 UUID，客户端据此丢弃旧代的迟到帧。`base_revision` 是
+/// 上一笔已投影提交的切点，`revision` 是这笔真实提交的切点：同一连续增量段内按真实提交
+/// 严格 +1，不再按单个变化自增。`changes` 是这笔提交导出的全部产品视图变化，必须整批
+/// 原子应用；`changes` 为空表示该提交没有产品可见变化，批次本身仍推进逻辑切点。
+/// 缺口、基线不匹配或任一变化不合法都必须重同步，不能部分应用。
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -254,18 +252,19 @@ pub struct ThreadNotificationEnvelope {
     pub base_revision: u64,
     pub revision: u64,
     pub emitted_at: i64,
-    pub notification: ThreadNotification,
+    /// 一笔真实提交导出的全部 typed 变化；空数组是合法的空提交批次。
+    pub changes: Vec<ThreadNotification>,
 }
 
 impl ThreadNotificationEnvelope {
-    /// 用生产端水位构造通知；`emitted_at` 由调用方的时钟提供。
+    /// 用真实提交切点构造批次；`emitted_at` 由调用方的时钟提供。
     pub fn new(
         thread_id: impl Into<String>,
         epoch: impl Into<String>,
         base_revision: u64,
         revision: u64,
         emitted_at: i64,
-        notification: ThreadNotification,
+        changes: Vec<ThreadNotification>,
     ) -> Self {
         Self {
             thread_id: thread_id.into(),
@@ -273,7 +272,7 @@ impl ThreadNotificationEnvelope {
             base_revision,
             revision,
             emitted_at,
-            notification,
+            changes,
         }
     }
 }
@@ -292,7 +291,7 @@ pub enum ThreadSubscriptionUpdate {
     Notification {
         notification: Box<ThreadNotificationEnvelope>,
     },
-    /// 独立于快照 revision 的持久归档水位，不能用于代替 SSE 重连 ID。
+    /// 独立于快照 revision 的持久归档水位；SSE 断点只由真实持久游标产生。
     HistoryAdvanced {
         thread_id: String,
         #[cfg_attr(feature = "typescript", ts(type = "number"))]
