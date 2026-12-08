@@ -110,3 +110,6 @@ Review 会话不能由通用 `ensure_thread` 路径无条件启动恢复，否�
   不静默重发完整 prompt。
 - **启动清理**：旧 Run 仍如实记为 Interrupted，但对可接管冷 checkpoint 的 reviewer 不主动取消 SDK 执行
   （`reviewer_recovery_resumable` 判定）；取消装配失败向上传播，不伪装成已取消。
+
+> 顶层控制的注册方式、冻结快照策略展开与冷控制可表达边界，以补充文档
+> 《SDK 接入与冷控制边界补充》为准：`docs/session-continuation-sdk-boundaries.md`。
