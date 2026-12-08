@@ -98,10 +98,7 @@ Review 会话不能由通用 `ensure_thread` 路径无条件启动恢复，否�
 `MissingNativeControls` 不是旧工具快照被重放：SDK 使用当前 registry 的 frozen plan 并覆盖保存的
 工具声明；mai 只注册了三个顶层控制，缺 `wait`、`end_turn`，因此所有 Native 请求同样失败。
 
-- **顶层控制**：复用 SDK 的 `WaitControl::prepare()` / `EndTurnControl::prepare()` 与真实实现，
-  在 `turn/tool_sets.rs` 作为顶层 `DirectOnly` 注册，使 frozen plan 恰为
-  `run_code / discover_tools / task / wait / end_turn` 五项。不复制 schema、不写占位实现、
-  不改保存的 modelCall、请求 digest 或计费身份。
+- **顶层控制**：直接复用 SDK 的 `wait::register()` / `end_turn::register()` 成品注册，在 `turn/tool_sets.rs` 仅附加产品展示契约；由 SDK 同时提供顶层控制暴露、inline 执行以及计时/结束能力位。顶层控制为 `discover_tools`、`run_code`、`task`、`wait`、`end_turn` 五项，不再自拼装 `prepare + attach` 包装。
 - **恢复准备**：进程内 `ProjectReviewContext` 重启后为空，恢复分支不得据此对既有冻结卷执行
   `rm -rf /workspace/repo` 或重克隆；缺上下文时明确阻塞并保留现场，由持租约方按持久 Job/历史 Run、
   SDK source turn 与容器/工作区收据重建后再接管。新任务初始化保持独立边界。
