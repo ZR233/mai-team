@@ -6,7 +6,7 @@ use any_agent::thread::HistoryExport;
 use mai_protocol::ThreadObservation;
 use mai_sessions::{HistoryEvent, HistoryQuery};
 
-use super::frames::{same_source, terminal_identity, terminal_turn};
+use super::frames::{same_source, terminal_turn};
 use super::*;
 use crate::agent_registry::PublishedObservation;
 use crate::runtime_thread_events::{EFFECT_PAGE_LIMIT, cursor};
@@ -59,10 +59,6 @@ impl MaiThreadEventSubscription {
         let snapshot = self
             .project_state(&event.export.state, &observation, base)
             .await?;
-        // 客户端声明已有该切点，切点自身携带的终态已包含在内，不再补发完成通知。
-        if let Some(turn_id) = terminal_identity(&event.export) {
-            self.remember_terminal(turn_id);
-        }
         self.accept_epoch(&observation);
         self.send_snapshot(snapshot)?;
         self.delivered = after;
@@ -257,7 +253,7 @@ impl MaiThreadEventSubscription {
             durable_through: self.durable.current(),
         };
         let snapshot = self.project_state(&view, &observation, base).await?;
-        self.apply_or_rebase(snapshot, None)?;
+        self.send_view_snapshot(snapshot)?;
         self.advance_delivered();
         self.announce_projected();
         Ok(())
@@ -281,7 +277,7 @@ impl MaiThreadEventSubscription {
             durable_through: self.durable.current(),
         };
         let snapshot = self.project_state(&view, &observation, base).await?;
-        self.apply_or_rebase(snapshot, None)?;
+        self.send_view_snapshot(snapshot)?;
         self.advance_delivered();
         self.announce_projected();
         Ok(())
@@ -361,9 +357,8 @@ impl MaiThreadEventSubscription {
                 .await?
                 .events
         };
-        let mut framed = false;
         for event in events {
-            framed |= self.apply_durable_event(event).await?;
+            self.apply_durable_event(event).await?;
         }
         if self.delivered < target {
             // 水位已经前进但 archive 没有对应提交：这是真实游标缺口，显式失败而不是空转。
@@ -372,15 +367,15 @@ impl MaiThreadEventSubscription {
             }
             return Ok(false);
         }
-        if !framed && self.delivered > self.announced {
+        if self.delivered > self.announced {
             self.announced = self.delivered;
             self.push_history_advanced(self.delivered);
         }
         Ok(true)
     }
 
-    /// 投影一条已持久提交；epoch 变化时用完整 Snapshot 重建基线。
-    async fn apply_durable_event(&mut self, event: HistoryEvent) -> Result<bool> {
+    /// 投影一条已持久提交；来源换代时用完整 Snapshot 重建基线，否则投递原子批次。
+    async fn apply_durable_event(&mut self, event: HistoryEvent) -> Result<()> {
         let base = event
             .cursor
             .checked_sub(event.export.effect.sequence)
@@ -393,8 +388,8 @@ impl MaiThreadEventSubscription {
             .project_state(&event.export.state, &observation, base)
             .await?;
         let terminal = terminal_turn(&self.thread_id, &event.export, event.cursor)?;
-        let framed = self.apply_or_rebase(snapshot, terminal)?;
+        self.apply_or_rebase(snapshot, terminal)?;
         self.delivered = self.delivered.max(event.cursor);
-        Ok(framed)
+        Ok(())
     }
 }

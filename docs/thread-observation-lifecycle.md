@@ -42,11 +42,13 @@ archive 水位大于零却找不到对应切面、格式/锁/校验错误等仍�
 
 `ThreadSnapshot` 新增必需 `observation`。schemaVersion 递增一版，Rust 生产者、TS 生成物、严格校验器与 reducer 同步更新，不保留双版本解析或兼容兜底。
 
+**提交批次补充优先**：以同目录 `thread-commit-batch-contract.md` 为提交边界与完成重放的最终契约。一 SDK `ThreadEffectBatch` 对应一个含 `changes` 数组的增量 envelope，替换旧单数 notification；revision 为真实提交切点，不是逐变化帧计数。纯瞬态完整 Snapshot 不造提交；删除任意 16 条终态去重和裸 revision 断点，以真实提交身份幂等重放，不承诺 SDK 未提供的全程恰好一次。下文“通知”按该批次解释；如与旧完成去重措辞有冲突，以此补充为准。
+
 增量通知不等于实时通知：既有 typed Notification 同时承载 live 提交与 durable 历史重放。每段先有完整来源基线；只有 live 或 durable 基线可消费同 epoch、连续 revision 的 Notification，checkpoint/uninitialized 不得直接接入提交增量。首次持久提交必须先从 checkpoint/uninitialized 完整 rebase 到 durable，再发送后续持久增量。来源键为完整 observation kind 与 SDK epoch，不能把三种非 live 来源折成同一个布尔值；任一来源或 epoch 变化，即使 revision 相同也重新发完整基线并退役旧 feed。
 
 durable 增量只推进真实历史：允许真实终态的 TurnCompleted、持久 InteractionChanged、持久 usage/skills 的 ThreadRuntimeUpdated；不得写成当前 ThreadStatusChanged、ActivityChanged、StorageChanged、TurnStarted/TurnUpdated，不得把当前 MCP 或活动轮伪造成已知。服务端复用来源感知投影生成增量；Web 对合法历史增量保持严格身份、连续性与历史事件范围校验，不一律拒绝冷态，也不静默忽略不合法的当前状态变更。durable 段的通知 revision 必须等于该真实 archive cursor，其 durable 水位可按这一持久事实推进且不超过已投影范围；live revision 不能反推持久水位，仍由真实持久通知/切面推进。
 
-完成事件必须来自 SDK 真实终态事实，不能以 previous.active_turn 为空推导完成。每条重放/跟随序列内，同一逻辑终态不得因相邻切面重复携带、live→durable 或重建基线而重复产生；优先使用 SDK 的实际终态事件与原 turn 身份，必要状态须有界，不新造持久旁表。从较旧 after 重连后重新交付未确认的持久事实是合法重放，不应被全局去重吞掉。
+完成变更只来自 SDK effect 携带的真实非 Running turn 记录，不能以 previous.active_turn 为空推导。每笔真实提交只构造一个批次、批内同一终态事实只映射一次；合法回填/rebase/重连可重新交付同一 SDK 提交，消费方以真实提交身份幂等归约，不触发任何业务执行。一个 turn id 后续还可合法产生新终态，删除按 id 或任意容量滑窗的去重，不承诺 SDK 未提供的全程恰好一次，也不新增持久去重旁表；细节以提交批次补充为准。
 
 正常发布竞争和显式 lag 通过真实来源通知、原子基线与持久回填收敛；一次重选未得到新事实就回到相应通知等待，不在同一事实切面自旋。不采用任意 MAX_RECOVERIES 次数后关闭、要求客户端重连来替代正确状态机；真实格式、存储、游标缺口和校验错误仍显式失败，不吞错、不空快照回退。
 

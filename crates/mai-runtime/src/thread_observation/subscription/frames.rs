@@ -1,4 +1,4 @@
-//! 订阅帧投影：完整基线快照、相邻帧差异通知与持久水位推进。
+//! 订阅帧投影：完整基线快照、按真实 SDK 提交聚合的增量批次与持久水位推进。
 
 use any_agent::thread::{HistoryExport, TurnState};
 use mai_protocol::{
@@ -10,12 +10,6 @@ use super::*;
 use crate::runtime_agent_api::project_thread_snapshot;
 use crate::runtime_thread_events::translate_snapshot;
 use crate::thread_projection::{project_notifications, project_turn};
-
-/// 本次连接记住的逻辑终态条数。
-///
-/// 只覆盖相邻切面重复携带、live→durable 与重建基线之间的重放窗口；不从更旧 `after`
-/// 重连时，新的订阅不共享这份状态，未被客户端确认的历史事实仍会重新交付。
-const TERMINAL_MEMORY: usize = 16;
 
 /// 来源身份中的 observation 部分。
 ///
@@ -73,56 +67,35 @@ impl MaiThreadEventSubscription {
         translate_snapshot(snapshot, base)
     }
 
-    /// 同一来源内做增量投影；来源 kind、epoch 或基线种类变化时发完整 Snapshot。
+    /// 把一笔真实提交投影成批次；来源 kind、epoch 或基线种类变化时改发完整 Snapshot。
     ///
-    /// 只有 live 与 durable 基线能接续增量：checkpoint/uninitialized 之后的首个持久提交
-    /// 一定先重基，即使 epoch 相同。同源 `durableThrough` 前进不是换代，不重发基线。
-    /// `terminal` 只在该逻辑终态尚未投递给本连接时传入，重建基线也不会重复补发旧终态。
+    /// 只有 live 与 durable 基线能接续提交批次：checkpoint/uninitialized 之后的首个持久
+    /// 提交一定先重基，即使 epoch 相同。同源 `durableThrough` 前进不是换代，不重发基线。
+    /// `completion` 是该笔提交 `effect.turn` 携带的真实非 Running 终态，批内只映射一次；
+    /// 合法 rebase/重连再次交付同一提交是至少一次重放，由消费方幂等归约。
     pub(super) fn apply_or_rebase(
         &mut self,
         snapshot: ThreadSnapshot,
-        terminal: Option<Turn>,
-    ) -> Result<bool> {
-        let terminal = terminal.filter(|turn| self.mark_terminal(&turn.id));
+        completion: Option<Turn>,
+    ) -> Result<()> {
         let continues = self.previous.as_ref().is_some_and(|previous| {
             same_source(&previous.observation, &snapshot.observation)
                 && kind_of(&previous.observation).accepts_notifications()
         });
         if continues {
-            self.apply_diff(snapshot, terminal.as_ref())
+            self.apply_commit(snapshot, completion)
         } else {
             self.accept_epoch(&snapshot.observation);
-            self.send_snapshot(snapshot)?;
-            Ok(true)
+            self.send_snapshot(snapshot)
         }
     }
 
-    /// 记录一个逻辑终态，并报告它是否是本连接中的第一次。
-    ///
-    /// 有界窗口只用于抑制同一终态的重放，不承担历史去重：更旧的 `after` 重连属于新订阅，
-    /// 会按客户端真实游标重新交付未确认的持久事实。
-    fn mark_terminal(&mut self, turn_id: &str) -> bool {
-        if self.terminal_marks.iter().any(|known| known == turn_id) {
-            return false;
-        }
-        if self.terminal_marks.len() == TERMINAL_MEMORY {
-            self.terminal_marks.pop_front();
-        }
-        self.terminal_marks.push_back(turn_id.to_string());
-        true
-    }
-
-    /// 基线切点自身携带的终态已经被该切面覆盖，不再补发完成通知。
-    pub(super) fn remember_terminal(&mut self, turn_id: &str) {
-        self.mark_terminal(turn_id);
-    }
-
-    /// 相邻两帧的 typed 通知；重复或未变化的事实不产生帧。
-    fn apply_diff(
+    /// 一笔真实提交：所有 typed 变化装进同一个批次，空变化也推进真实切点。
+    fn apply_commit(
         &mut self,
         mut snapshot: ThreadSnapshot,
-        terminal: Option<&Turn>,
-    ) -> Result<bool> {
+        completion: Option<Turn>,
+    ) -> Result<()> {
         if let Some(next) = snapshot.activity.as_mut()
             && let Some(previous) = self
                 .previous
@@ -137,12 +110,11 @@ impl MaiThreadEventSubscription {
         }
         let previous = self.previous.replace(snapshot).expect("已经建立基线快照");
         let next = self.previous.as_ref().expect("刚安装快照");
-        let notifications = project_notifications(&previous, next, terminal);
-        let framed = !notifications.is_empty();
-        for notification in notifications {
-            self.push_notification(notification)?;
+        let mut changes = project_notifications(&previous, next);
+        if let Some(turn) = completion {
+            changes.insert(0, ThreadNotification::TurnCompleted { turn });
         }
-        Ok(framed)
+        self.send_batch(changes)
     }
 
     pub(super) fn send_snapshot(&mut self, snapshot: ThreadSnapshot) -> Result<()> {
@@ -156,19 +128,29 @@ impl MaiThreadEventSubscription {
         Ok(())
     }
 
-    fn push_notification(&mut self, notification: ThreadNotification) -> Result<()> {
+    /// 未产生新提交的瞬态观察变化用完整 Snapshot 表达，沿用原提交切点；没有变化则不发帧。
+    pub(super) fn send_view_snapshot(&mut self, snapshot: ThreadSnapshot) -> Result<()> {
+        if self.previous.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        self.send_snapshot(snapshot)
+    }
+
+    /// 投递一笔真实提交的原子批次；`base` 是上一已投影提交切点，`revision` 是这笔提交切点。
+    fn send_batch(&mut self, changes: Vec<ThreadNotification>) -> Result<()> {
         let epoch = self
             .epoch
             .clone()
-            .ok_or_else(|| RuntimeError::InvalidInput("通知缺少来源 epoch".into()))?;
-        let revision = self.revision.saturating_add(1);
+            .ok_or_else(|| RuntimeError::InvalidInput("提交批次缺少来源 epoch".into()))?;
+        let revision = self.previous.as_ref().expect("批次需要已安装快照").revision;
+        let base = self.revision;
         let envelope = ThreadNotificationEnvelope::new(
             self.thread_id.clone(),
             epoch,
-            self.revision,
+            base,
             revision,
             mai_protocol::now().timestamp(),
-            notification,
+            changes,
         );
         self.validator
             .validate_notification(&self.thread_id, &envelope)?;
@@ -245,14 +227,4 @@ pub(super) fn terminal_turn(
     )
     .map(Some)
     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
-}
-
-/// 该提交携带的 SDK 终态轮身份；`Running` 与缺失都不算完成。
-pub(super) fn terminal_identity(export: &HistoryExport) -> Option<&str> {
-    export
-        .effect
-        .turn
-        .as_ref()
-        .filter(|turn| turn.state != TurnState::Running)
-        .map(|turn| turn.turn_id.as_str())
 }

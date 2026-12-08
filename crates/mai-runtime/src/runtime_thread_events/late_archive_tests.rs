@@ -203,7 +203,10 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
         loop {
             if let ThreadSubscriptionUpdate::Notification { notification } =
                 stream.recv().await.unwrap()
-                && let ThreadNotification::TurnCompleted { turn } = notification.notification
+                && let Some(turn) = notification.changes.iter().find_map(|change| match change {
+                    ThreadNotification::TurnCompleted { turn } => Some(turn),
+                    _ => None,
+                })
             {
                 break turn.revision;
             }

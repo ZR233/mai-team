@@ -132,15 +132,58 @@ pub(crate) async fn events(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
     tracing::debug!(%thread_id, "Thread SSE connection opened");
-    let after = headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("history:"))
-        .and_then(|value| value.parse().ok())
-        .or(query.after);
+    let after = resume_cursor(&headers, query.after)?;
     let stream = ThreadEventStreamService::new(Arc::clone(&state.runtime))
         .stream(thread_id, after)
         .await?;
     let stream = stop_on_shutdown(stream, state.shutdown.clone());
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// 客户端断点只接受规范的 `history:<正数>`；完全缺省才是新订阅。
+///
+/// header 与 query 同时出现时必须一致；非法、裸 revision、0 与冲突都返回参数错误，不能
+/// 悄悄退化成全新订阅或 latest。
+fn resume_cursor(headers: &HeaderMap, query: Option<u64>) -> Result<Option<u64>, ApiError> {
+    let header = headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| invalid_resume("Last-Event-ID 不是合法 UTF-8 断点"))
+        })
+        .transpose()?
+        .map(parse_history_cursor)
+        .transpose()?;
+    if let Some(after) = query
+        && after == 0
+    {
+        return Err(invalid_resume("after 必须是正数持久断点"));
+    }
+    match (header, query) {
+        (Some(header), Some(query)) if header != query => Err(invalid_resume(format!(
+            "Last-Event-ID 与 after 冲突：{header} != {query}"
+        ))),
+        (header, query) => Ok(header.or(query)),
+    }
+}
+
+fn parse_history_cursor(value: &str) -> Result<u64, ApiError> {
+    let raw = value
+        .strip_prefix("history:")
+        .ok_or_else(|| invalid_resume(format!("断点必须是 history:<正数>，收到 {value}")))?;
+    let cursor: u64 = raw
+        .parse()
+        .map_err(|_| invalid_resume(format!("断点游标不是数字：{raw}")))?;
+    if cursor == 0 {
+        return Err(invalid_resume("断点游标必须为正数"));
+    }
+    Ok(cursor)
+}
+
+fn invalid_resume(message: impl Into<String>) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        message: message.into(),
+    }
 }

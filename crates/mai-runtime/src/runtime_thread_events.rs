@@ -308,9 +308,9 @@ mod tests {
         let first = notification(
             "thread-a",
             1,
-            ThreadNotification::TurnStarted {
+            vec![ThreadNotification::TurnStarted {
                 turn: turn("thread-a"),
-            },
+            }],
         );
         validator
             .validate_notification("thread-a", &first)
@@ -319,9 +319,9 @@ mod tests {
         let crossed_thread = notification(
             "thread-b",
             2,
-            ThreadNotification::TurnStarted {
+            vec![ThreadNotification::TurnStarted {
                 turn: turn("thread-b"),
-            },
+            }],
         );
         assert!(
             validator
@@ -331,9 +331,9 @@ mod tests {
         let crossed_turn = notification(
             "thread-a",
             2,
-            ThreadNotification::TurnStarted {
+            vec![ThreadNotification::TurnStarted {
                 turn: turn("thread-b"),
-            },
+            }],
         );
         assert!(
             validator
@@ -343,32 +343,37 @@ mod tests {
         let gap = notification(
             "thread-a",
             3,
-            ThreadNotification::TurnUpdated {
+            vec![ThreadNotification::TurnUpdated {
                 turn: turn("thread-a"),
-            },
+            }],
         );
         assert!(validator.validate_notification("thread-a", &gap).is_err());
 
         let next = notification(
             "thread-a",
             2,
-            ThreadNotification::TurnUpdated {
+            vec![ThreadNotification::TurnUpdated {
                 turn: turn("thread-a"),
-            },
+            }],
         );
         validator
             .validate_notification("thread-a", &next)
             .expect("continuous notification");
+        // 真实提交没有产品可见变化时仍是合法批次，并继续推进切点。
+        let empty = notification("thread-a", 3, Vec::new());
+        validator
+            .validate_notification("thread-a", &empty)
+            .expect("empty commit batch");
     }
 
     #[test]
-    fn notification_projection_reports_turn_and_terminal_facts() {
+    fn notification_projection_reports_only_state_facts() {
         let mut previous = ThreadSnapshot::empty("thread-a");
         let mut next = ThreadSnapshot::empty("thread-a");
         next.revision = 1;
         next.active_turn = Some(turn("thread-a"));
         assert_eq!(
-            project_notifications(&previous, &next, None),
+            project_notifications(&previous, &next),
             vec![ThreadNotification::TurnStarted {
                 turn: turn("thread-a"),
             }]
@@ -377,20 +382,14 @@ mod tests {
         previous = next.clone();
         next.revision = 2;
         next.active_turn = None;
-        assert_eq!(
-            project_notifications(&previous, &next, Some(&turn("thread-a"))),
-            vec![ThreadNotification::TurnCompleted {
-                turn: turn("thread-a"),
-            }]
-        );
-        // 没有 typed 终态事实时绝不伪造 TurnCompleted。
-        assert!(project_notifications(&previous, &next, None).is_empty());
+        // 完成只由该笔 SDK 提交的 effect.turn 补入批次，投影本身不凭空活动轮伪造。
+        assert!(project_notifications(&previous, &next).is_empty());
     }
 
     fn notification(
         thread_id: &str,
         revision: u64,
-        notification: ThreadNotification,
+        changes: Vec<ThreadNotification>,
     ) -> ThreadNotificationEnvelope {
         ThreadNotificationEnvelope::new(
             thread_id,
@@ -398,7 +397,7 @@ mod tests {
             revision.saturating_sub(1),
             revision,
             i64::try_from(revision).expect("revision timestamp"),
-            notification,
+            changes,
         )
     }
 

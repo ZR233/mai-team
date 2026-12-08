@@ -90,8 +90,6 @@ pub struct MaiThreadEventSubscription {
     epoch: Option<String>,
     /// 已经结束 feed 的 live 代；同一代不再重附，等待真实发布通知换代。
     ended_generation: Option<String>,
-    /// 本次连接已投递过的逻辑终态；有界，只抑制同一终态的重复帧。
-    terminal_marks: VecDeque<String>,
 }
 
 impl fmt::Debug for MaiThreadEventSubscription {
@@ -173,7 +171,6 @@ impl AgentRuntime {
             announced: 0,
             epoch: None,
             ended_generation: None,
-            terminal_marks: VecDeque::new(),
         };
         match after {
             Some(after) => subscription.start_after(after).await?,
