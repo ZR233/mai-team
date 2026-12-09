@@ -4,6 +4,9 @@ use rusqlite::Connection;
 
 const ROWS: &str = r#"
 UPDATE settings SET value='38' WHERE key='toasty_schema_version';
+ALTER TABLE projects DROP COLUMN max_concurrent_reviews;
+ALTER TABLE projects DROP COLUMN current_reviewer_agent_ids_json;
+ALTER TABLE projects ADD COLUMN current_reviewer_agent_id TEXT;
 INSERT INTO settings VALUES('fixture_account','{"token_ref":"fixture-only"}');
 INSERT INTO tasks(id,title,status,planner_agent_id,created_at,updated_at,plan_status,plan_version)
  VALUES('task','保留计划','executing','agent','2026-01-01','2026-01-01','approved',3);

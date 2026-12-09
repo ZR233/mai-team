@@ -16,6 +16,11 @@ use uuid::Uuid;
 /// Supplies side effects required by project update/delete lifecycle operations.
 pub(crate) trait ProjectLifecycleOps: Send + Sync {
     fn save_project(&self, project: &ProjectSummary) -> impl Future<Output = Result<()>> + Send;
+    fn patch_project_settings(
+        &self,
+        project: ProjectSummary,
+        request: UpdateProjectRequest,
+    ) -> impl Future<Output = Result<ProjectSummary>> + Send;
     fn delete_project_from_store(
         &self,
         project_id: ProjectId,
@@ -249,7 +254,8 @@ pub(crate) async fn create_project(
         } else {
             ProjectReviewStatus::Disabled
         },
-        current_reviewer_agent_id: None,
+        current_reviewer_agent_ids: Vec::new(),
+        max_concurrent_reviews: request.max_concurrent_reviews,
         last_review_started_at: None,
         last_review_finished_at: None,
         next_review_at: None,
@@ -345,46 +351,23 @@ pub(crate) async fn update_project(
     request: UpdateProjectRequest,
 ) -> Result<ProjectSummary> {
     let project = project(state, project_id).await?;
+    let _settings_guard = project.settings_lock.lock().await;
+    let disable_requested = request.auto_review_enabled == Some(false);
     let updated = {
         let mut summary = project.summary.write().await;
-        if let Some(name) = request.name {
-            let name = name.trim();
-            if !name.is_empty() {
-                summary.name = name.to_string();
-            }
-        }
-        if let Some(docker_image) = request.docker_image {
-            let docker_image = docker_image.trim();
-            if !docker_image.is_empty() {
-                summary.docker_image = docker_image.to_string();
-            }
-        }
-        if let Some(enabled) = request.auto_review_enabled {
-            summary.auto_review_enabled = enabled;
-            if enabled && summary.review_status == ProjectReviewStatus::Disabled {
-                summary.review_status = ProjectReviewStatus::Idle;
-            }
-            if !enabled {
-                summary.review_status = ProjectReviewStatus::Disabled;
-                summary.current_reviewer_agent_id = None;
-                summary.next_review_at = None;
-            }
-        }
-        if request.reviewer_extra_prompt.is_some() {
-            summary.reviewer_extra_prompt = normalize_optional_text(request.reviewer_extra_prompt);
-        }
-        summary.updated_at = now();
-        summary.clone()
+        let saved = ops.patch_project_settings(summary.clone(), request).await?;
+        *summary = saved.clone();
+        ops.publish_project_event(MaiProductEventKind::ProjectUpdated {
+            project: saved.clone(),
+        })
+        .await;
+        saved
     };
-    ops.save_project(&updated).await?;
-    ops.publish_project_event(MaiProductEventKind::ProjectUpdated {
-        project: updated.clone(),
-    })
-    .await;
-    if updated.auto_review_enabled {
-        ops.start_project_review_loop_if_ready(project_id).await?;
-    } else {
+    project.review_notify.notify_one();
+    if disable_requested {
         ops.stop_project_review_loop(project_id).await;
+    } else if updated.auto_review_enabled {
+        ops.start_project_review_loop_if_ready(project_id).await?;
     }
     Ok(updated)
 }
@@ -395,6 +378,30 @@ pub(crate) async fn delete_project(
     project_id: ProjectId,
 ) -> Result<()> {
     let project = project(state, project_id).await?;
+    let _settings_guard = project.settings_lock.lock().await;
+    {
+        let mut summary = project.summary.write().await;
+        if summary.status != ProjectStatus::Deleting {
+            *summary = ops
+                .patch_project_settings(
+                    summary.clone(),
+                    UpdateProjectRequest {
+                        auto_review_enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let mut next = summary.clone();
+            next.status = ProjectStatus::Deleting;
+            next.updated_at = now();
+            ops.save_project(&next).await?;
+            *summary = next;
+            ops.publish_project_event(MaiProductEventKind::ProjectUpdated {
+                project: summary.clone(),
+            })
+            .await;
+        }
+    }
     ops.stop_project_review_loop(project_id).await;
     let root_agents = project_agents(state, project_id)
         .await
@@ -402,16 +409,6 @@ pub(crate) async fn delete_project(
         .filter(|agent| agent.parent_id.is_none())
         .map(|agent| agent.id)
         .collect::<Vec<_>>();
-    {
-        let mut summary = project.summary.write().await;
-        summary.status = ProjectStatus::Deleting;
-        summary.updated_at = now();
-        ops.save_project(&summary).await?;
-        ops.publish_project_event(MaiProductEventKind::ProjectUpdated {
-            project: summary.clone(),
-        })
-        .await;
-    }
     // 明确授权的资源删除：只要还有 Agent、sidecar 或工作区没释放干净，就不能继续删除项目记录，
     // 否则仍然存在的容器与卷会失去唯一能找到它们的父记录。失败时项目保持 `Deleting`，调用方
     // 可以用同一个 id 重试；已经删除过的 Agent 视为幂等完成，不算失败。
@@ -480,6 +477,21 @@ pub(crate) async fn cancel_project(
     project_id: ProjectId,
 ) -> Result<()> {
     let project = project(state, project_id).await?;
+    let _settings_guard = project.settings_lock.lock().await;
+    {
+        let mut summary = project.summary.write().await;
+        if summary.status != ProjectStatus::Deleting {
+            *summary = ops
+                .patch_project_settings(
+                    summary.clone(),
+                    UpdateProjectRequest {
+                        auto_review_enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+    }
     ops.stop_project_review_loop(project_id).await;
     for agent in project_agents(state, project_id).await {
         let _ = ops.cancel_project_agent(agent.id).await;

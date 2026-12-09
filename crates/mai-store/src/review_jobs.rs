@@ -1,3 +1,5 @@
+mod claims;
+mod ownership;
 use mai_protocol::{
     ProjectReviewFailure, ProjectReviewJobStatus, ProjectReviewSubmissionIntent,
     ProjectReviewSubmissionReceipt,
@@ -95,6 +97,21 @@ impl MaiStore {
                         && failed.submission_receipt_json.is_none();
                     if !attempts_remaining || !submission_is_unambiguous {
                         admission.suppressed.push(candidate.pr);
+                        continue;
+                    }
+                    // 终态 consumer 仍可能归档、清理，不能清空其 owner 或复用旧终态 Reviewer。
+                    let still_cleaning: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM project_review_jobs job WHERE job.id=?1 AND (
+                            job.active_run_id IS NOT NULL
+                            OR (job.lease_owner IS NOT NULL AND julianday(job.lease_expires_at)>julianday(?2))
+                            OR EXISTS(SELECT 1 FROM agents WHERE agents.project_id=job.project_id
+                                      AND (agents.id=job.reviewer_agent_id OR agents.review_run_id=job.id))
+                         ))",
+                        params![failed.id, candidate.created_at.to_rfc3339()],
+                        |row| row.get(0),
+                    )?;
+                    if still_cleaning {
+                        admission.deduped.push(failed.into_summary()?);
                         continue;
                     }
                     let updated = transaction.execute(
@@ -458,10 +475,45 @@ impl MaiStore {
                 .ok_or_else(|| StoreError::InvalidConfig("review job not found".to_string()))?
                 .into_summary()?;
             if existing.lease_owner.as_deref() != Some(owner.as_str()) {
+                return Ok(false);
+            }
+            if existing.status.is_terminal() {
+                // 回执和终态仍不可由快照重写；只有原 owner 可在归档、清理后主动释放。
+                if existing.status != job.status
+                    || job.lease_owner.is_some()
+                    || existing.active_run_id.is_some()
+                {
+                    return Ok(false);
+                }
+                let changed = transaction.execute(
+                    "UPDATE project_review_jobs SET lease_owner=NULL, lease_expires_at=NULL
+                     WHERE id=?1 AND lease_owner=?2",
+                    params![job.id.to_string(), owner],
+                )?;
                 transaction.commit()?;
+                return Ok(changed == 1);
+            }
+            if existing
+                .lease_expires_at
+                .is_none_or(|expiry| expiry <= job.updated_at)
+                || job
+                    .lease_owner
+                    .as_deref()
+                    .is_some_and(|value| value != owner)
+            {
                 return Ok(false);
             }
             let mut job = job;
+            job.updated_at = job.updated_at.max(existing.updated_at);
+            job.delivery_id = existing.delivery_id;
+            // 终态仍可能在清理 Reviewer；只接受同一个 owner 显式释放。
+            if job.status.is_terminal()
+                && !existing.status.is_terminal()
+                && job.reviewer_agent_id.is_some()
+            {
+                job.lease_owner.clone_from(&existing.lease_owner);
+                job.lease_expires_at = existing.lease_expires_at;
+            }
             if job.lease_owner.as_deref() == Some(owner.as_str()) {
                 job.lease_expires_at = match (existing.lease_expires_at, job.lease_expires_at) {
                     (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
@@ -509,7 +561,7 @@ impl MaiStore {
             let changed = transaction.execute(
                 "UPDATE project_review_jobs SET status = 'skipped', failure_json = NULL, \
                  skip_reason = 'ci_pending', next_attempt_at = NULL, active_run_id = NULL, \
-                 lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1, finished_at = ?1 \
+                 updated_at = ?1, finished_at = ?1 \
                  WHERE id = ?2 AND lease_owner = ?3 AND status = 'preparing'",
                 params![updated_at.to_rfc3339(), job_id.to_string(), owner,],
             )?;
@@ -575,7 +627,7 @@ impl MaiStore {
     ) -> Result<Option<ProjectReviewJobSummary>> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            claim_due_job_on_path(&path, project_id, &owner, now, lease_expires_at)
+            claims::claim_due_job_on_path(&path, project_id, &owner, now, lease_expires_at)
         })
         .await
         .map_err(|error| {
@@ -595,10 +647,9 @@ impl MaiStore {
             let connection = open_review_job_connection(&path)?;
             let changed = connection.execute(
                 "UPDATE project_review_jobs SET updated_at = ?1, lease_expires_at = ?2 \
-                 WHERE id = ?3 AND lease_owner = ?4 AND (status IN \
+                 WHERE id = ?3 AND lease_owner = ?4 AND julianday(lease_expires_at) > julianday(?1) AND (status IN \
                  ('preparing','running','submission_pending','reconciling') OR ( \
                      status = 'succeeded' AND submission_receipt_json IS NOT NULL \
-                     AND active_run_id IS NOT NULL \
                  ))",
                 params![
                     updated_at.to_rfc3339(),
@@ -638,29 +689,7 @@ impl MaiStore {
             let mut connection = open_review_job_connection(&path)?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let job_ids = {
-                let mut statement = transaction.prepare(
-                    "SELECT id FROM project_review_jobs WHERE project_id = ?1 AND status IN
-                     ('queued','preparing','running','retry_waiting','submission_pending','reconciling')",
-                )?;
-                statement
-                    .query_map(params![project_id.to_string()], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            let changed = transaction.execute(
-                "UPDATE project_review_jobs SET status = 'cancelled', finished_at = ?1, \
-                 updated_at = ?1, lease_owner = NULL, lease_expires_at = NULL \
-                 WHERE project_id = ?2 AND status IN \
-                 ('queued','preparing','running','retry_waiting','submission_pending','reconciling')",
-                params![now.to_rfc3339(), project_id.to_string()],
-            )?;
-            for job_id in job_ids {
-                ensure_project_review_cleanup_tasks(
-                    &transaction,
-                    parse_uuid(&job_id)?,
-                    now,
-                )?;
-            }
+            let changed = cancel_review_jobs(&transaction, project_id, now)?;
             transaction.commit()?;
             Ok(changed)
         })
@@ -888,73 +917,6 @@ fn enqueue_in_transaction(
     })
 }
 
-fn claim_due_job_on_path(
-    path: &Path,
-    project_id: ProjectId,
-    owner: &str,
-    now: DateTime<Utc>,
-    lease_expires_at: DateTime<Utc>,
-) -> Result<Option<ProjectReviewJobSummary>> {
-    let mut connection = open_review_job_connection(path)?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // 旧 Job 的悬空 reviewer 不能作为排他保留项阻挡其他任务。
-    detach_missing_reviewers(&transaction, project_id, &now.to_rfc3339())?;
-    let candidate_id = transaction
-        .query_row(
-            "SELECT candidate.id FROM project_review_jobs AS candidate \
-             WHERE candidate.project_id = ?1 \
-             AND candidate.status IN ('queued','retry_waiting','reconciling') \
-             AND (candidate.next_attempt_at IS NULL OR candidate.next_attempt_at <= ?2) \
-             AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at <= ?2) \
-             AND NOT EXISTS (SELECT 1 FROM project_review_jobs AS active_lease \
-                 WHERE active_lease.project_id = ?1 \
-                 AND active_lease.lease_owner IS NOT NULL \
-                 AND active_lease.lease_expires_at > ?2) \
-             AND NOT EXISTS (SELECT 1 FROM project_review_jobs AS reserved \
-                 WHERE reserved.project_id = candidate.project_id \
-                 AND reserved.id <> candidate.id \
-                 AND reserved.reviewer_agent_id IS NOT NULL \
-                 AND reserved.status IN ( \
-                     'preparing','running','retry_waiting','submission_pending','reconciling' \
-                 )) \
-             ORDER BY CASE candidate.status \
-                 WHEN 'reconciling' THEN 0 ELSE 1 END, \
-                 COALESCE(candidate.next_attempt_at, candidate.created_at) ASC, \
-                 candidate.created_at ASC, candidate.id ASC LIMIT 1",
-            params![project_id.to_string(), now.to_rfc3339()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(candidate_id) = candidate_id else {
-        transaction.commit()?;
-        return Ok(None);
-    };
-    let existing = load_job(&transaction, parse_uuid(&candidate_id)?)?
-        .ok_or_else(|| StoreError::InvalidConfig("claimed review job vanished".to_string()))?;
-    let next_status = if existing.submission_intent_json.is_some() {
-        ProjectReviewJobStatus::Reconciling
-    } else {
-        ProjectReviewJobStatus::Preparing
-    };
-    transaction.execute(
-        "UPDATE project_review_jobs SET status = ?1, next_attempt_at = NULL, \
-         lease_owner = ?2, lease_expires_at = ?3, updated_at = ?4 WHERE id = ?5",
-        params![
-            next_status.to_string(),
-            owner,
-            lease_expires_at.to_rfc3339(),
-            now.to_rfc3339(),
-            candidate_id
-        ],
-    )?;
-    let job = load_job(&transaction, parse_uuid(&candidate_id)?)?
-        .ok_or_else(|| StoreError::InvalidConfig("claimed review job vanished".to_string()))?
-        .into_summary()?;
-    transaction.commit()?;
-    Ok(Some(job))
-}
-
 fn recover_jobs_on_path(path: &Path, project_id: ProjectId, now: DateTime<Utc>) -> Result<usize> {
     let mut connection = open_review_job_connection(path)?;
     let transaction =
@@ -1145,9 +1107,7 @@ fn record_submission_receipt_on_path(
     transaction.execute(
         "UPDATE project_review_jobs SET status = 'succeeded', submission_receipt_json = ?1, \
          finished_at = ?2, updated_at = ?2, next_attempt_at = NULL, \
-         failure_json = NULL, skip_reason = NULL, \
-         lease_owner = CASE WHEN active_run_id IS NULL THEN NULL ELSE lease_owner END, \
-         lease_expires_at = CASE WHEN active_run_id IS NULL THEN NULL ELSE lease_expires_at END \
+         failure_json = NULL, skip_reason = NULL \
          WHERE id = ?3",
         params![
             serde_json::to_string(&receipt)?,
@@ -1219,4 +1179,33 @@ fn upsert_job(connection: &Connection, job: &ProjectReviewJobSummary) -> Result<
         ensure_project_review_cleanup_tasks(connection, job.id, job.updated_at)?;
     }
     Ok(())
+}
+
+pub(crate) fn cancel_review_jobs(
+    transaction: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let job_ids = {
+        let mut statement = transaction.prepare(
+            "SELECT id FROM project_review_jobs WHERE project_id = ?1 AND status IN
+             ('queued','preparing','running','retry_waiting','submission_pending','reconciling')",
+        )?;
+        statement
+            .query_map(params![project_id.to_string()], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let changed = transaction.execute(
+        "UPDATE project_review_jobs SET status = 'cancelled', finished_at = ?1, \
+         updated_at = ?1 \
+         WHERE project_id = ?2 AND status IN \
+         ('queued','preparing','running','retry_waiting','submission_pending','reconciling')",
+        params![now.to_rfc3339(), project_id.to_string()],
+    )?;
+    for job_id in job_ids {
+        ensure_project_review_cleanup_tasks(transaction, parse_uuid(&job_id)?, now)?;
+    }
+    Ok(changed)
 }

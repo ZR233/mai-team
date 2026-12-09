@@ -45,6 +45,7 @@ mod runtime_reference_host;
 mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
+mod runtime_review_ownership;
 mod runtime_review_traits;
 mod runtime_sdk;
 mod runtime_skills;
@@ -87,11 +88,12 @@ use projects::instructions::ProjectInstructionSourceFile;
 use projects::review::ProjectReviewCycleResult;
 use projects::review::pool::{ProjectReviewPoolEnqueueSummary, ProjectReviewSignalInput};
 use projects::review::runs::FinishReviewRun;
+#[cfg(test)]
 use projects::review::state::ReviewStateUpdate;
 use projects::skills::ProjectSkillSourceDir;
 use projects::workspace::ProjectWorkspaceManager;
-pub use thread_observation::MaiThreadEventSubscription;
 use state::{AgentRecord, ProjectRecord, RuntimeState, TaskRecord};
+pub use thread_observation::MaiThreadEventSubscription;
 
 const DEFAULT_SIDECAR_IMAGE: &str = "ghcr.io/zr233/mai-team-sidecar:latest";
 const UNCONFIGURED_PROVIDER_ID: &str = "unconfigured";
@@ -232,6 +234,7 @@ pub struct AgentRuntime {
     mai_config: Arc<RwLock<MaiConfig>>,
     agent_registry: agent_registry::AgentRegistry,
     session_history: session_history::SessionHistory,
+    review_shutdown_requested: std::sync::atomic::AtomicBool,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
     cache_root: PathBuf,

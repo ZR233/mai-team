@@ -101,38 +101,6 @@ pub(crate) async fn record_project_review_startup_failure(
     .await
 }
 
-pub(crate) async fn cancel_active_project_review_runs(
-    store: &MaiStore,
-    snapshot_source: &impl ReviewRunSnapshotSource,
-    project_id: ProjectId,
-    reviewer_agent_id: Option<AgentId>,
-) -> Result<()> {
-    let runs = store.load_active_project_review_runs(project_id).await?;
-    for run in runs {
-        if reviewer_agent_id.is_some_and(|id| run.reviewer_agent_id != Some(id)) {
-            continue;
-        }
-        let _ = finish_project_review_run(
-            store,
-            snapshot_source,
-            FinishReviewRun {
-                run_id: run.id,
-                project_id,
-                reviewer_agent_id: run.reviewer_agent_id,
-                status: ProjectReviewRunStatus::Cancelled,
-                outcome: None,
-                review_event: None,
-                pr: run.pr,
-                summary_text: run.summary,
-                error: Some("review cancelled".to_string()),
-                failure: None,
-            },
-        )
-        .await;
-    }
-    Ok(())
-}
-
 pub(crate) async fn save_project_review_run_status(
     store: &MaiStore,
     summary: ProjectReviewRunSummary,
@@ -647,6 +615,7 @@ mod tests {
         ThreadTurnHistory,
     ) {
         let project_id = Uuid::new_v4();
+        insert_review_project(&store, project_id).await;
         let job = new_project_review_job(NewProjectReviewJob {
             project_id,
             pr,
@@ -742,6 +711,17 @@ mod tests {
         (job, run, history)
     }
 
+    async fn insert_review_project(store: &MaiStore, id: ProjectId) {
+        let project: mai_protocol::ProjectSummary = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "review-fixture", "status": "ready", "owner": "owner", "repo": "repo",
+            "repository_id": 42, "installation_id": 0, "installation_account": "owner",
+            "docker_image": "unused", "clone_status": "ready",
+            "maintainer_agent_id": Uuid::new_v4(), "created_at": Utc::now(), "updated_at": Utc::now(),
+            "auto_review_enabled": true
+        })).unwrap();
+        store.insert_project(&project).await.unwrap();
+    }
+
     async fn test_store() -> (tempfile::TempDir, MaiStore) {
         let directory = tempdir().expect("tempdir");
         let store = MaiStore::open_with_config_and_artifact_index_path(
@@ -808,8 +788,10 @@ mod tests {
             .expect("load completed job")
             .expect("completed job");
         assert_eq!(None, completed_job.active_run_id);
-        assert_eq!(None, completed_job.lease_owner);
-        assert_eq!(None, completed_job.lease_expires_at);
+        assert_eq!(
+            (completed_job.lease_owner, completed_job.lease_expires_at),
+            (job.lease_owner, job.lease_expires_at)
+        );
     }
 
     #[tokio::test]
@@ -872,6 +854,7 @@ mod tests {
     async fn superseded_accepted_input_without_a_turn_releases_only_its_own_ownership() {
         let (_directory, store) = test_store().await;
         let project_id = Uuid::new_v4();
+        insert_review_project(&store, project_id).await;
         let job = new_project_review_job(NewProjectReviewJob {
             project_id,
             pr: 2099,
@@ -997,6 +980,7 @@ mod tests {
     async fn recovery_waits_for_lease_expiry_before_archiving_active_attempt() {
         let (_directory, store) = test_store().await;
         let project_id = Uuid::new_v4();
+        insert_review_project(&store, project_id).await;
         let job = new_project_review_job(NewProjectReviewJob {
             project_id,
             pr: 2043,

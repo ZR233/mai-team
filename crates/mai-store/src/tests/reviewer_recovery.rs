@@ -7,6 +7,18 @@ async fn start_with_reviewer(
     store: &MaiStore,
     project_id: Uuid,
 ) -> (ProjectReviewJobSummary, Uuid, Uuid) {
+    if !store
+        .load_projects()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.id == project_id)
+    {
+        store
+            .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+            .await
+            .unwrap();
+    }
     let mut job = test_review_job(project_id, 3156, "head", None);
     let now = job.created_at;
     let reviewer = Uuid::new_v4();
@@ -50,6 +62,10 @@ async fn start_with_reviewer(
 async fn deleting_singleton_reviewer_releases_job_for_a_new_attempt() {
     let (_dir, store) = store().await;
     let project = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project, Uuid::new_v4()))
+        .await
+        .unwrap();
     let (job, reviewer, run_id) = start_with_reviewer(&store, project).await;
     let expired_at = job.lease_expires_at.unwrap() + chrono::TimeDelta::seconds(1);
 
@@ -146,6 +162,10 @@ async fn deleting_singleton_reviewer_releases_job_for_a_new_attempt() {
 async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
     let (_dir, store) = store().await;
     let project = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project, Uuid::new_v4()))
+        .await
+        .unwrap();
     let (job, reviewer, _) = start_with_reviewer(&store, project).await;
     let expired_at = job.lease_expires_at.unwrap() + chrono::TimeDelta::seconds(1);
     let intent = ProjectReviewSubmissionIntent {
@@ -249,6 +269,10 @@ async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
 async fn claim_ignores_the_reservation_of_a_reviewer_missing_from_legacy_data() {
     let (_dir, store) = store().await;
     let project = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project, Uuid::new_v4()))
+        .await
+        .unwrap();
     let mut delayed = test_review_job(project, 3156, "old-head", None);
     delayed.status = ProjectReviewJobStatus::RetryWaiting;
     delayed.next_attempt_at = Some(delayed.created_at + chrono::TimeDelta::hours(1));

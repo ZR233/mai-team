@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Bot, GitBranch, Library, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, Users } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { toast } from "sonner"
 
@@ -14,14 +14,14 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Textarea } from "@/components/ui/textarea"
 import { WorkspaceHeader } from "@/components/workspace-header"
 import { agentPresentationStatus } from "@/features/agents/agent-lifecycle"
+import { CreateProjectDialog } from "@/features/projects/create-project-dialog"
+import { ProjectReviewSettings } from "@/features/projects/project-review-settings"
 import { ReviewPanel } from "@/features/projects/review-panel"
 import { ThreadWorkspace } from "@/features/thread/thread-workspace"
-import { CreateProjectDialog } from "@/features/projects/create-project-dialog"
+import { useProjectDraft } from "@/features/projects/use-project-draft"
 import { ProjectReferencesPanel } from "@/features/references/project-references-panel"
 import { useReferenceNavigationGuard } from "@/features/references/use-reference-draft"
 
@@ -108,7 +108,7 @@ function ProjectWorkspace({ detail, view, selectedAgentId, setView, selectAgent,
     <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background">
       <WorkspaceHeader
         crumbs={[{ label: "Projects", href: "/projects" }, { label: detail.name }, { label: view.slice(0, 1).toUpperCase() + view.slice(1) }]}
-        actions={<><StatusBadge status={detail.status} /><ProjectAutoReview project={detail} refresh={refresh} /></>}
+        actions={<StatusBadge status={detail.status} />}
       />
       <div className="flex min-w-0 max-w-full shrink-0 items-center overflow-x-auto border-b px-4 md:px-6">
         <Tabs className="shrink-0" value={view} onValueChange={(value: string) => setView(value as ProjectView)}>
@@ -165,31 +165,17 @@ function AgentStrip({ agents, selectedId, onSelect }: { agents: ProjectDetail["a
   )
 }
 
-function ProjectAutoReview({ project, refresh }: { project: ProjectDetail; refresh(): Promise<unknown> }) {
-  const enabled = Boolean(project.auto_review_enabled)
-  return (
-    <Field orientation="horizontal" className="w-auto">
-      <FieldLabel htmlFor="auto-review" className="text-xs font-normal">Auto review</FieldLabel>
-      <Switch checked={enabled} onCheckedChange={async (checked: boolean) => {
-        try {
-          await api(`/projects/${project.id}`, { method: "PATCH", ...jsonBody({ auto_review_enabled: checked }) })
-          await refresh()
-        } catch (error) { toast.error(error instanceof Error ? error.message : String(error)) }
-      }} id="auto-review" />
-    </Field>
-  )
-}
-
 function RepositoryPanel({ project, refresh, onDeleted }: { project: ProjectDetail; refresh(): Promise<unknown>; onDeleted(): Promise<void> }) {
-  const [name, setName] = useState(project.name)
-  const [image, setImage] = useState(String(project.docker_image || ""))
-  const [reviewerPrompt, setReviewerPrompt] = useState(String(project.reviewer_extra_prompt || ""))
+  // 远端刷新时未修改的草稿跟随最新值，编辑中的值不被覆盖；项目切换后草稿重新初始化。
+  const remote = useMemo(() => ({ name: project.name, image: String(project.docker_image || "") }), [project.name, project.docker_image])
+  const [draft, setDraft] = useProjectDraft(project.id, remote, (current, saved) => current.name !== saved.name || current.image !== saved.image)
   const [saving, setSaving] = useState(false)
-  useEffect(() => { setName(project.name); setImage(String(project.docker_image || "")); setReviewerPrompt(String(project.reviewer_extra_prompt || "")) }, [project])
+  const dirty = draft.name !== remote.name || draft.image !== remote.image
   const save = async () => {
+    if (saving) return
     setSaving(true)
     try {
-      await api(`/projects/${project.id}`, { method: "PATCH", ...jsonBody({ name: name.trim() || project.name, docker_image: image.trim() || null, reviewer_extra_prompt: reviewerPrompt.trim() || null }) })
+      await api(`/projects/${project.id}`, { method: "PATCH", ...jsonBody({ name: draft.name.trim() || project.name, docker_image: draft.image.trim() || null }) })
       await refresh()
       toast.success("Project settings saved")
     } catch (error) { toast.error(error instanceof Error ? error.message : String(error)) } finally { setSaving(false) }
@@ -200,7 +186,8 @@ function RepositoryPanel({ project, refresh, onDeleted }: { project: ProjectDeta
   return (
     <div className="min-h-0 flex-1 overflow-auto p-5 md:p-7"><div className="mx-auto flex max-w-3xl flex-col gap-5">
       <div className="divide-y rounded-lg border"><InfoRow label="Repository" value={String(project.repository_full_name || project.repository || "—")} /><InfoRow label="Default branch" value={String(project.branch || project.default_branch || "—")} /><InfoRow label="Clone status" value={String(project.clone_status || project.status)} /><InfoRow label="Authentication" value={project.auth_status || "—"} /></div>
-      <section className="flex flex-col gap-4 rounded-lg border p-5"><h2 className="text-sm font-semibold">Project settings</h2><FieldGroup><Field><FieldLabel htmlFor="project-name">Name</FieldLabel><Input id="project-name" value={name} onChange={(event) => setName(event.target.value)} /></Field><Field><FieldLabel htmlFor="project-image">Docker image</FieldLabel><Input id="project-image" value={image} onChange={(event) => setImage(event.target.value)} placeholder="Server default" /></Field><Field><FieldLabel htmlFor="reviewer-instructions">Reviewer instructions</FieldLabel><Textarea id="reviewer-instructions" className="min-h-24" value={reviewerPrompt} onChange={(event) => setReviewerPrompt(event.target.value)} /></Field></FieldGroup><div className="flex justify-between"><AlertDialog><AlertDialogTrigger asChild><Button variant="destructive"><Trash2 data-icon="inline-start" /> Delete project</Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {project.name}?</AlertDialogTitle><AlertDialogDescription>This removes project agents and local workspaces. The remote repository is not changed.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => void remove()}>Delete project</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog><Button disabled={saving} onClick={() => void save()}><Save data-icon="inline-start" /> Save changes</Button></div></section>
+      <section className="flex flex-col gap-4 rounded-lg border p-5"><h2 className="text-sm font-semibold">Project settings</h2><FieldGroup><Field><FieldLabel htmlFor="project-name">Name</FieldLabel><Input id="project-name" value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></Field><Field><FieldLabel htmlFor="project-image">Docker image</FieldLabel><Input id="project-image" value={draft.image} onChange={(event) => setDraft({ ...draft, image: event.target.value })} placeholder="Server default" /></Field></FieldGroup><div className="flex justify-between"><AlertDialog><AlertDialogTrigger asChild><Button variant="destructive"><Trash2 data-icon="inline-start" /> Delete project</Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete {project.name}?</AlertDialogTitle><AlertDialogDescription>This removes project agents and local workspaces. The remote repository is not changed.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => void remove()}>Delete project</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog><Button disabled={saving || !dirty} onClick={() => void save()}><Save data-icon="inline-start" /> Save changes</Button></div></section>
+      <ProjectReviewSettings key={project.id} project={project} refresh={refresh} />
     </div></div>
   )
 }

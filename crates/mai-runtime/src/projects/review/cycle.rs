@@ -223,7 +223,7 @@ pub(crate) async fn run_project_review_once(
             project_id,
             ProjectReviewStatus::Running,
             ReviewStateUpdate {
-                current_reviewer_agent_id: ReviewerAgentUpdate::Set(reviewer_id),
+                reviewer_update: ReviewerAgentUpdate::Set(reviewer_id),
                 ..Default::default()
             },
         )
@@ -284,7 +284,8 @@ pub(crate) async fn run_project_review_once(
         let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
         ops.bind_project_review_run_input(project_id, run_id, reviewer_id, turn_id.clone())
             .await?;
-        let identity = crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
+        let identity =
+            crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
         let wait_outcome = ops
             .wait_agent_turn(reviewer_id, &identity, &cancellation_token)
             .await?;
@@ -487,7 +488,8 @@ async fn parse_reviewer_final_response_with_timeout(
                 "project reviewer final JSON missing or invalid; requesting one repair turn"
             );
             // 修复轮是新起的一轮，身份是真实受理输入。
-            let repair_identity = crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
+            let repair_identity =
+                crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
             let wait_outcome = match tokio::time::timeout_at(
                 deadline,
                 ops.wait_agent_turn(reviewer_id, &repair_identity, cancellation_token),
@@ -946,7 +948,9 @@ mod tests {
         let result = parse_reviewer_final_response_with_timeout(
             &ops,
             reviewer_id,
-            &crate::projects::review::identity::ReviewTurnIdentity::Input("original-input".to_owned()),
+            &crate::projects::review::identity::ReviewTurnIdentity::Input(
+                "original-input".to_owned(),
+            ),
             &CancellationToken::new(),
             std::time::Duration::from_millis(20),
         )
@@ -987,7 +991,9 @@ mod tests {
             parse_reviewer_final_response_with_timeout(
                 &ops,
                 reviewer_id,
-                &crate::projects::review::identity::ReviewTurnIdentity::Input("original-input".to_owned()),
+                &crate::projects::review::identity::ReviewTurnIdentity::Input(
+                    "original-input".to_owned(),
+                ),
                 &CancellationToken::new(),
                 std::time::Duration::from_millis(20),
             ),
@@ -1083,7 +1089,8 @@ mod tests {
             auto_review_enabled: true,
             reviewer_extra_prompt: None,
             review_status,
-            current_reviewer_agent_id: None,
+            current_reviewer_agent_ids: Vec::new(),
+            max_concurrent_reviews: Default::default(),
             last_review_started_at: None,
             last_review_finished_at: None,
             next_review_at: None,

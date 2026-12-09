@@ -567,6 +567,9 @@ pub struct EnvironmentDetail {
     pub root_agent: AgentDetail,
 }
 
+mod review_concurrency;
+pub use review_concurrency::ReviewConcurrency;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub id: ProjectId,
@@ -595,9 +598,11 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub reviewer_extra_prompt: Option<String>,
     #[serde(default)]
+    pub max_concurrent_reviews: ReviewConcurrency,
+    #[serde(default)]
     pub review_status: ProjectReviewStatus,
     #[serde(default)]
-    pub current_reviewer_agent_id: Option<AgentId>,
+    pub current_reviewer_agent_ids: Vec<AgentId>,
     #[serde(default)]
     pub last_review_started_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -937,6 +942,8 @@ pub struct CreateProjectRequest {
     pub auto_review_enabled: bool,
     #[serde(default)]
     pub reviewer_extra_prompt: Option<String>,
+    #[serde(default)]
+    pub max_concurrent_reviews: ReviewConcurrency,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -949,6 +956,12 @@ pub struct UpdateProjectRequest {
     pub auto_review_enabled: Option<bool>,
     #[serde(default)]
     pub reviewer_extra_prompt: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "review_concurrency::deserialize_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_concurrent_reviews: Option<ReviewConcurrency>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

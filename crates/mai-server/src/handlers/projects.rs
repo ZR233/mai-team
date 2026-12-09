@@ -457,6 +457,99 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn patch_review_concurrency_rejects_invalid_values_without_overwriting_settings() {
+        let project_id = ProjectId::new_v4();
+        let (state, _dir) = test_app_state(project_id, AgentId::new_v4()).await;
+        let app = axum::Router::new()
+            .route(
+                "/projects/{id}",
+                axum::routing::get(get_project).patch(update_project),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/projects/{project_id}",
+            listener.local_addr().unwrap()
+        );
+        let (done, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let initial: serde_json::Value =
+            client.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(initial["max_concurrent_reviews"], 1);
+        assert_eq!(initial["current_reviewer_agent_ids"], serde_json::json!([]));
+        assert!(initial.get("current_reviewer_agent_id").is_none());
+        let patched: serde_json::Value = client
+            .patch(&url)
+            .json(&serde_json::json!({
+                "max_concurrent_reviews": 16, "reviewer_extra_prompt": "保留此配置"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["project"]["max_concurrent_reviews"], 16);
+        for value in [
+            serde_json::Value::Null,
+            0.into(),
+            (-1).into(),
+            1.5.into(),
+            "".into(),
+            17.into(),
+        ] {
+            let status = client
+                .patch(&url)
+                .json(&serde_json::json!({
+                    "max_concurrent_reviews": value, "reviewer_extra_prompt": "不应写入"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let updated: serde_json::Value = client
+            .patch(&url)
+            .json(&serde_json::json!({
+                "name": "renamed"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                &updated["project"]["max_concurrent_reviews"],
+                &updated["project"]["reviewer_extra_prompt"]
+            ),
+            (&serde_json::json!(16), &serde_json::json!("保留此配置"))
+        );
+        assert_eq!(
+            state.store.load_projects().await.unwrap()[0]
+                .max_concurrent_reviews
+                .get(),
+            16
+        );
+        done.send(()).unwrap();
+        server.await.unwrap();
+    }
+
     async fn test_app_state(
         project_id: ProjectId,
         maintainer_id: AgentId,
@@ -565,7 +658,8 @@ mod tests {
                 auto_review_enabled,
                 reviewer_extra_prompt: None,
                 review_status: Default::default(),
-                current_reviewer_agent_id: None,
+                current_reviewer_agent_ids: Vec::new(),
+                max_concurrent_reviews: Default::default(),
                 last_review_started_at: None,
                 last_review_finished_at: None,
                 next_review_at: None,

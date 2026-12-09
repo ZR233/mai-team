@@ -180,7 +180,8 @@ fn test_project_summary(project_id: ProjectId, maintainer_agent_id: AgentId) -> 
         auto_review_enabled: true,
         reviewer_extra_prompt: None,
         review_status: ProjectReviewStatus::Waiting,
-        current_reviewer_agent_id: None,
+        current_reviewer_agent_ids: Vec::new(),
+        max_concurrent_reviews: Default::default(),
         last_review_started_at: None,
         last_review_finished_at: None,
         next_review_at: None,
@@ -1813,7 +1814,8 @@ async fn delete_project_removes_review_runs() {
             auto_review_enabled: true,
             reviewer_extra_prompt: None,
             review_status: ProjectReviewStatus::Waiting,
-            current_reviewer_agent_id: None,
+            current_reviewer_agent_ids: Vec::new(),
+            max_concurrent_reviews: Default::default(),
             last_review_started_at: None,
             last_review_finished_at: None,
             next_review_at: None,
@@ -2020,6 +2022,10 @@ async fn mcp_servers_round_trip_json_config() {
 async fn review_jobs_dedupe_same_head_and_supersede_old_head() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let first = test_review_job(project_id, 42, "head-a", None);
 
     let queued = store
@@ -2225,6 +2231,10 @@ async fn review_discovery_admission_batches_jobs_and_ci_watches() {
 async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhausted() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let reviewer_id = Uuid::new_v4();
     let mut failed = test_review_job(project_id, 44, "failed-head", None);
     failed.status = ProjectReviewJobStatus::Failed;
@@ -2737,6 +2747,10 @@ async fn job_preflight_preserves_existing_ci_watch_generation_and_cooldown() {
     for head_sha in ["old-head", "new-head"] {
         let (_dir, store) = store().await;
         let project_id = Uuid::new_v4();
+        store
+            .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+            .await
+            .unwrap();
         let old_job = store
             .enqueue_project_review_job(test_review_job(
                 project_id,
@@ -2799,6 +2813,10 @@ async fn job_preflight_preserves_existing_ci_watch_generation_and_cooldown() {
 async fn ci_pending_skip_rechecks_changed_delivery_and_allows_next_generation() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let first = store
         .enqueue_project_review_job(test_review_job(
             project_id,
@@ -2965,14 +2983,24 @@ async fn active_review_job_projection_does_not_hide_reviewer_owner() {
 }
 
 #[tokio::test]
-async fn delayed_review_retry_reserves_the_project_reviewer_slot() {
+async fn delayed_review_retry_does_not_reserve_execution_capacity() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let current_time = Utc::now();
     let mut waiting = test_review_job(project_id, 41, "head-waiting", None);
     waiting.status = ProjectReviewJobStatus::RetryWaiting;
     let reviewer_id = Uuid::new_v4();
-    store.insert_agent(&test_agent_summary(reviewer_id, Some(waiting.id), current_time), None).await.unwrap();
+    store
+        .insert_agent(
+            &test_agent_summary(reviewer_id, Some(waiting.id), current_time),
+            None,
+        )
+        .await
+        .unwrap();
     waiting.reviewer_agent_id = Some(reviewer_id);
     waiting.next_attempt_at = Some(current_time + chrono::TimeDelta::minutes(2));
     store
@@ -2999,7 +3027,7 @@ async fn delayed_review_retry_reserves_the_project_reviewer_slot() {
         )
         .await
         .expect("check project reviewer reservation");
-    assert_eq!(None, claimed);
+    assert_eq!(Some(queued_id), claimed.map(|job| job.id));
 
     let retry_time = current_time + chrono::TimeDelta::minutes(2);
     let claimed = store
@@ -3018,7 +3046,7 @@ async fn delayed_review_retry_reserves_the_project_reviewer_slot() {
         claimed.reviewer_agent_id
     );
     assert_eq!(
-        ProjectReviewJobStatus::Queued,
+        ProjectReviewJobStatus::Preparing,
         store
             .load_project_review_job(project_id, queued_id)
             .await
@@ -3080,6 +3108,10 @@ async fn webhook_delivery_is_idempotent_per_pull_request() {
 async fn concurrent_review_job_claim_has_one_winner() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 7, "head", None);
     let job_id = job.id;
     store
@@ -3130,6 +3162,10 @@ async fn concurrent_review_job_claim_has_one_winner() {
 async fn review_attempt_start_atomically_increments_job_and_creates_run() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 42, "head", None);
     let job_id = job.id;
     store
@@ -3208,6 +3244,10 @@ async fn review_attempt_start_atomically_increments_job_and_creates_run() {
 async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 43, "head", None);
     let job_id = job.id;
     store
@@ -3375,6 +3415,10 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
 async fn expired_recovery_archives_run_detached_by_failed_job_transition() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 44, "head", None);
     let job_id = job.id;
     store
@@ -3465,7 +3509,13 @@ async fn expired_review_job_recovers_without_losing_reviewer() {
     let project_id = Uuid::new_v4();
     let reviewer_id = Uuid::new_v4();
     let mut job = test_review_job(project_id, 9, "head", None);
-    store.insert_agent(&test_agent_summary(reviewer_id, Some(job.id), Utc::now()), None).await.unwrap();
+    store
+        .insert_agent(
+            &test_agent_summary(reviewer_id, Some(job.id), Utc::now()),
+            None,
+        )
+        .await
+        .unwrap();
     job.status = ProjectReviewJobStatus::Running;
     job.reviewer_agent_id = Some(reviewer_id);
     job.lease_owner = Some("dead-owner".to_string());
@@ -3496,6 +3546,10 @@ async fn expired_review_job_recovers_without_losing_reviewer() {
 async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let current_time = Utc::now();
     let mut job = test_review_job(project_id, 91, "head", None);
     job.status = ProjectReviewJobStatus::Failed;
@@ -3604,6 +3658,10 @@ async fn failed_missing_submission_receipt_recovers_once_for_reconciliation() {
 async fn claimed_job_persists_reconciliation_and_releases_lease_atomically() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let mut job = test_review_job(project_id, 92, "head", None);
     let current_time = job.updated_at + chrono::TimeDelta::seconds(1);
     job.submission_intent = Some(ProjectReviewSubmissionIntent {
@@ -3692,6 +3750,10 @@ async fn recovery_preserves_live_lease_and_reviewer_ownership() {
 async fn expired_active_attempt_can_begin_the_next_attempt() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let mut job = test_review_job(project_id, 11, "head", None);
     job.max_attempts = 2;
     let job_id = job.id;
@@ -3815,6 +3877,10 @@ async fn expired_active_attempt_can_begin_the_next_attempt() {
 async fn expired_lease_recovery_interrupts_only_the_active_run() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 12, "head", None);
     let job_id = job.id;
     store
@@ -3892,6 +3958,10 @@ async fn expired_lease_recovery_interrupts_only_the_active_run() {
 async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
+        .await
+        .unwrap();
     let job = test_review_job(project_id, 11, "head", None);
     store
         .save_project_review_job(job.clone())
@@ -5083,4 +5153,5 @@ async fn review_recovery_never_updates_a_different_projects_broken_job() {
     );
 }
 
+mod review_consumers;
 mod reviewer_recovery;

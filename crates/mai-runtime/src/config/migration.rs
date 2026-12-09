@@ -21,11 +21,19 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
     let version = document.get("schema_version").and_then(Value::as_integer);
     match version {
         Some(version) if version == i64::from(MAI_CONFIG_SCHEMA_VERSION) => {
-            load_current(document)?;
-            Ok(None)
+            let changed = remove_global_review_limit(&mut document);
+            load_current(document.clone())?;
+            if changed {
+                toml::to_string_pretty(&document)
+                    .map(Some)
+                    .map_err(|_| invalid_legacy("cannot encode the migrated document"))
+            } else {
+                Ok(None)
+            }
         }
         Some(PROVIDER_SCHEMA) => {
             upgrade(&mut document)?;
+            remove_global_review_limit(&mut document);
             load_current(document.clone())?;
             toml::to_string_pretty(&document)
                 .map(Some)
@@ -33,6 +41,14 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
         }
         _ => Err(invalid_legacy("unsupported or missing schema version")),
     }
+}
+
+pub(super) fn remove_global_review_limit(document: &mut Table) -> bool {
+    document
+        .get_mut("review")
+        .and_then(Value::as_table_mut)
+        .and_then(|review| review.remove("max_concurrent_reviews"))
+        .is_some()
 }
 
 pub(super) fn parse(source: &str) -> Result<Table> {
@@ -305,6 +321,26 @@ turn_cancel_grace_ms = 750
 [other_product_extension]
 keep = { scope = "project", env_ref = "FIXTURE_EXTENSION" }
 "#;
+
+    #[test]
+    fn review_limit_config_migration_removes_only_obsolete_key() {
+        let mut expected = toml::Table::try_from(MaiConfig::default()).unwrap();
+        expected["review"]["enabled_by_default"] = true.into();
+        expected["review"]
+            .as_table_mut()
+            .unwrap()
+            .insert("custom_extension".into(), "保留".into());
+        let mut legacy = expected.clone();
+        legacy["review"]
+            .as_table_mut()
+            .unwrap()
+            .insert("max_concurrent_reviews".into(), 8.into());
+        let migrated = migrate_config_document(&toml::to_string(&legacy).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse(&migrated).unwrap(), expected);
+        assert_eq!(migrate_config_document(&migrated).unwrap(), None);
+    }
 
     #[test]
     fn migration_preserves_sections_credentials_model_options_and_role_routes() {

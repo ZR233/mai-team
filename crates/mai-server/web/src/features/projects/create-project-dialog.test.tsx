@@ -115,6 +115,8 @@ describe("create project dialog", () => {
     // 只发送协议字段：不新增 access/read_only 之类的键。
     expect(Object.keys(bindings[0]).sort()).toEqual(["alias", "description", "enabled", "id", "source_id"])
     expect(body?.repository_full_name).toBe("owner/repo")
+    // 并发数默认 1：对话框必须正确携带项目级 Review 上限。
+    expect(body?.max_concurrent_reviews).toBe(1)
     await waitFor(() => expect(created).toEqual(["project-9"]))
   })
 

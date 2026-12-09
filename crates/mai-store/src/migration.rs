@@ -153,7 +153,10 @@ fn inspect(connection: &Connection, path: &Path) -> Result<ProductMigrationRepor
     )?;
     if !matches!(
         schema.as_str(),
-        "37" | "38" | crate::schema::UPGRADABLE_SCHEMA_VERSION | crate::schema::SCHEMA_VERSION
+        "37" | "38"
+            | "39"
+            | crate::schema::UPGRADABLE_SCHEMA_VERSION
+            | crate::schema::SCHEMA_VERSION
     ) {
         return Err(StoreError::InvalidConfig(format!("不支持 schema {schema}")));
     }

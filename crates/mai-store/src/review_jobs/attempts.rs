@@ -199,6 +199,7 @@ impl MaiStore {
                         .into_summary()?;
                     if job.status != ProjectReviewJobStatus::Preparing
                         || job.lease_owner.as_deref() != Some(owner.as_str())
+                        || job.lease_expires_at.is_none_or(|expiry| expiry <= started_at)
                         || job.active_run_id.is_some()
                     {
                         return Err(StoreError::InvalidConfig(format!(
@@ -481,10 +482,11 @@ impl MaiStore {
                     }
                     if let Some(job_id) = terminal_job {
                         transaction.execute(
-                            "UPDATE project_review_jobs SET active_run_id = NULL, \
-                             lease_owner = NULL, lease_expires_at = NULL \
-                             WHERE id = ?1",
-                            params![job_id.to_string()],
+                            "UPDATE project_review_jobs SET active_run_id=NULL,
+                              lease_owner=CASE WHEN julianday(lease_expires_at)>julianday(?2) THEN lease_owner END,
+                              lease_expires_at=CASE WHEN julianday(lease_expires_at)>julianday(?2) THEN lease_expires_at END
+                             WHERE id=?1",
+                            params![job_id.to_string(), finished_at.to_rfc3339()],
                         )?;
                     }
                     transaction.commit()?;

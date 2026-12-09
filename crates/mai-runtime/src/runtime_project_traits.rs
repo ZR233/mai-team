@@ -6,6 +6,18 @@ impl projects::service::ProjectLifecycleOps for Arc<AgentRuntime> {
         Ok(())
     }
 
+    async fn patch_project_settings(
+        &self,
+        project: ProjectSummary,
+        request: mai_protocol::UpdateProjectRequest,
+    ) -> Result<ProjectSummary> {
+        Ok(self
+            .deps
+            .store
+            .patch_project_settings(project, request)
+            .await?)
+    }
+
     async fn delete_project_from_store(&self, project_id: ProjectId) -> Result<()> {
         self.deps.store.delete_project(project_id).await?;
         Ok(())

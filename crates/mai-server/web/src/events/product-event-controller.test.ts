@@ -42,8 +42,8 @@ describe("product event cache projection", () => {
     const client = new QueryClient()
     const first = ["projects", "project-1"] as const
     const second = ["projects", "project-2"] as const
-    client.setQueryData<ProjectSummary>(first, { id: "project-1", name: "One", status: "ready", maintainer_agent_id: "a" })
-    client.setQueryData<ProjectSummary>(second, { id: "project-2", name: "Two", status: "ready", maintainer_agent_id: "b" })
+    client.setQueryData<ProjectSummary>(first, { id: "project-1", name: "One", status: "ready", maintainer_agent_id: "a", auto_review_enabled: true, max_concurrent_reviews: 1, current_reviewer_agent_ids: [] })
+    client.setQueryData<ProjectSummary>(second, { id: "project-2", name: "Two", status: "ready", maintainer_agent_id: "b", auto_review_enabled: false, max_concurrent_reviews: 2, current_reviewer_agent_ids: [] })
 
     applyProductEvent(client, event("project_review_queued", { project_id: "project-1" }))
 

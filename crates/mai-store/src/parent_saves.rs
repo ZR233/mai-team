@@ -196,7 +196,7 @@ pub(crate) async fn save_project_row(store: &MaiStore, project: &ProjectSummary)
                 format!("项目 `{id}` 正在删除，拒绝把状态改回 `{status}`"),
             ));
         }
-        let sql = "UPDATE projects SET name=?2, status=?3, owner=?4, repo=?5, repository_full_name=?6, git_account_id=?7, repository_id=?8, installation_id=?9, installation_account=?10, branch=?11, docker_image=?12, clone_status=?13, maintainer_agent_id=?14, updated_at=?15, last_error=?16, auto_review_enabled=?17, reviewer_extra_prompt=?18, review_status=?19, current_reviewer_agent_id=?20, last_review_started_at=?21, last_review_finished_at=?22, next_review_at=?23, last_review_outcome=?24, review_last_error=?25 WHERE id=?1";
+        let sql = "UPDATE projects SET name=?2, status=?3, owner=?4, repo=?5, repository_full_name=?6, git_account_id=?7, repository_id=?8, installation_id=?9, installation_account=?10, branch=?11, docker_image=?12, clone_status=?13, maintainer_agent_id=?14, updated_at=?15, last_error=?16 WHERE id=?1";
         let changed = tx.execute(sql, params![
             id.clone(),
             project.name.clone(),
@@ -214,17 +214,6 @@ pub(crate) async fn save_project_row(store: &MaiStore, project: &ProjectSummary)
             project.maintainer_agent_id.to_string(),
             project.updated_at.to_rfc3339(),
             project.last_error.clone(),
-            project.auto_review_enabled,
-            project.reviewer_extra_prompt.clone(),
-            project.review_status.to_string(),
-            project.current_reviewer_agent_id.map(|id| id.to_string()),
-            project.last_review_started_at.map(|time| time.to_rfc3339()),
-            project
-                .last_review_finished_at
-                .map(|time| time.to_rfc3339()),
-            project.next_review_at.map(|time| time.to_rfc3339()),
-            project.last_review_outcome.as_ref().map(|o| o.to_string()),
-            project.review_last_error.clone()
         ])?;
         if changed != 1 {
             return Err(parent_conflict(
@@ -260,7 +249,7 @@ pub(crate) async fn insert_project_row(store: &MaiStore, project: &ProjectSummar
             ));
         }
         tx.execute(
-            "INSERT INTO projects (id, name, status, owner, repo, repository_full_name, git_account_id, repository_id, installation_id, installation_account, branch, docker_image, clone_status, maintainer_agent_id, created_at, updated_at, last_error, auto_review_enabled, reviewer_extra_prompt, review_status, current_reviewer_agent_id, last_review_started_at, last_review_finished_at, next_review_at, last_review_outcome, review_last_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+            "INSERT INTO projects (id, name, status, owner, repo, repository_full_name, git_account_id, repository_id, installation_id, installation_account, branch, docker_image, clone_status, maintainer_agent_id, created_at, updated_at, last_error, auto_review_enabled, reviewer_extra_prompt, review_status, current_reviewer_agent_ids_json, last_review_started_at, last_review_finished_at, next_review_at, last_review_outcome, review_last_error, max_concurrent_reviews) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 id,
                 project.name.clone(),
@@ -282,14 +271,15 @@ pub(crate) async fn insert_project_row(store: &MaiStore, project: &ProjectSummar
                 project.auto_review_enabled,
                 project.reviewer_extra_prompt.clone(),
                 project.review_status.to_string(),
-                project.current_reviewer_agent_id.map(|id| id.to_string()),
+                serde_json::to_string(&project.current_reviewer_agent_ids)?,
                 project.last_review_started_at.map(|time| time.to_rfc3339()),
                 project
                     .last_review_finished_at
                     .map(|time| time.to_rfc3339()),
                 project.next_review_at.map(|time| time.to_rfc3339()),
                 project.last_review_outcome.as_ref().map(|o| o.to_string()),
-                project.review_last_error.clone()
+                project.review_last_error.clone(),
+                project.max_concurrent_reviews.get()
             ],
         )?;
         tx.execute(

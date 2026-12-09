@@ -105,8 +105,8 @@ pub struct MaiGithubConfig {
 /// 自动审查产品参数。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaiReviewConfig {
+    #[serde(default)]
     pub enabled_by_default: bool,
-    pub max_concurrent_reviews: usize,
 }
 
 /// 服务器历史数据与临时资源的保留策略。
@@ -152,11 +152,6 @@ impl MaiConfig {
                 "turn_cancel_grace_ms must be greater than zero".to_string(),
             ));
         }
-        if self.review.max_concurrent_reviews == 0 {
-            return Err(RuntimeError::InvalidInput(
-                "max_concurrent_reviews must be greater than zero".to_string(),
-            ));
-        }
         if [
             self.retention.review_history_days,
             self.retention.product_events_days,
@@ -183,7 +178,15 @@ impl MaiConfig {
 pub(crate) async fn load_or_initialize(store: &mai_store::MaiStore) -> Result<MaiConfig> {
     let documents = store.config_documents();
     match tokio::fs::read_to_string(documents.path()).await {
-        Ok(source) => migration::load_current(migration::parse(&source)?),
+        Ok(source) => {
+            let mut document = migration::parse(&source)?;
+            let changed = migration::remove_global_review_limit(&mut document);
+            let config = migration::load_current(document.clone())?;
+            if changed {
+                documents.save(&document).await?;
+            }
+            Ok(config)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = MaiConfig::default();
             config.validate()?;
@@ -333,7 +336,6 @@ impl Default for MaiReviewConfig {
     fn default() -> Self {
         Self {
             enabled_by_default: false,
-            max_concurrent_reviews: 1,
         }
     }
 }

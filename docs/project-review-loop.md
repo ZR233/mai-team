@@ -14,7 +14,34 @@ Queued -> Preparing -> Running -> SubmissionPending -> Reconciling -> Succeeded
                      \-> Failed | Cancelled | Superseded
 ```
 
-`RetryWaiting` 是活跃状态，不是最终失败。`ProjectSummary.review_status` 只是当前活跃 Job 的只读投影，不能反向驱动 Job，也不能被 selector 状态覆盖。
+`RetryWaiting` 是活跃状态，不是最终失败。`ProjectSummary.review_status` 是活动 Job 集合的只读投影，不能反向驱动 Job，也不能被 selector 状态覆盖。
+
+## 项目配置与多消费者
+
+项目的 `max_concurrent_reviews` 是同时执行的 Job 上限，默认 `1`，范围为 `1–16`。
+创建、读取与更新项目 API 使用同一个字段，更新时缺省表示不修改；显式 `null`、
+非整数和范围外值均拒绝。旧项目迁移为 `1`，原全局 `[review].max_concurrent_reviews`
+不再作为配置入口，避免文件与项目界面各自声明一个上限。
+
+项目页的 Review 设置区域统一展示自动 Review、并发数和 Reviewer 提示词，提供
+范围说明、未保存状态、保存中状态和失败反馈。自动 Review 关闭时仍可保存配置；
+切换项目不能串用草稿。保存成功后立即唤醒调度，无需重启服务。
+
+扩容允许及时领取更多 Job。缩容只限制新领取，不取消既有尝试；在途任务自然结束后
+收敛到新上限。该上限不是整台服务的总配额，提高并发会增加同时占用的模型、Docker
+与 GitHub 资源。并行任务不保证按入队顺序完成。
+
+持久化 Job 是每个消费者唯一的执行意图。数据库在同一个领取事务中读取项目上限、
+统计未过期的执行租约并检查同 PR 排他，不能仅以本地任务数或内存 Semaphore 保证容量。
+每个领取者拥有独立 owner；到期重试和提交结果核对优先，等待重试不占执行容量，
+也不阻塞其他 PR。旧 head 已 Superseded 但执行租约未释放时，仍计入容量并阻止
+同 PR 的新 head 执行。每个 Job 拥有独立 Reviewer、canonical Thread 和工作区。
+
+`ProjectSummary.current_reviewer_agent_ids` 表示活动 Job 的 Reviewer 集合，替换
+单个 `current_reviewer_agent_id`；它是展示投影，不是准入或所有权事实源。
+项目状态优先反映运行中的任务，其次准备、提交核对、等待重试和排队；
+仍有活动任务时，另一个任务结束不能把项目置为 Idle。状态聚合与保存必须串行化，
+避免旧快照覆盖新状态或刚保存的并发配置。
 
 ## 持久化入队与幂等
 
@@ -101,7 +128,9 @@ discovery 快照与 `ProjectSummary.review_status` 正交，不能覆盖活跃 J
 
 ## Claim、租约与启动恢复
 
-worker 只从数据库原子 claim 到期 Job。claim 写入实例 owner，租约为 60 秒，每 15 秒续租。数据库事务保证同一 Job 只有一个 owner；项目内任一仍存活的执行租约会阻止另一个实例启动新 Job。
+worker 只从数据库原子 claim 到期 Job。claim 写入实例 owner，租约为 60 秒，每 15 秒续租。
+数据库事务保证同一 Job 只有一个 owner、同 PR 不重叠、项目执行租约不超过持久化上限。
+关停先停止新领取，再取消并排空该项目全部消费者；不得遗留脱离项目生命周期的后台执行。
 
 非手动 Job 被 claim 后必须再次读取当前 head、review 历史和 CI。此时 CI 仍在运行
 则在同一事务中进入 `Skipped(CiPending)` 并登记 CI watch，不创建 Reviewer；
@@ -110,7 +139,9 @@ watch 复核补入。若最终检查与跳过事务之间有新 completed delive
 delivery 条件写入失败，worker 必须重新读取同一个 Job 并再次检查，不能丢失这个
 唤醒信号。
 
-同一项目只允许一个逻辑 Review 占用 Reviewer。尚未到期的 `RetryWaiting` 或 `Reconciling` Job 会阻塞后续排队 Job；到期后优先恢复原 Job，再处理新 Job，避免保留 Thread 的 Reviewer 与新任务竞争。
+同一 Job 只允许一个逻辑执行者占用其 Reviewer。尚未到期的 `RetryWaiting` 或
+`Reconciling` 不阻塞其他 PR；到期后优先恢复原 Job。保留的 Thread 只能由自己的 Job 续跑，
+不同 Job 不得竞争或复用同一个 Reviewer。
 
 新 head 将运行中的旧 Job 标为 `Superseded` 时保留其租约。旧 worker 在下一次心跳发现失去有效状态后取消 Agent turn、清理 reviewer 并主动释放租约；若旧实例消失，新 Job 最多等待旧租约自然过期。
 
@@ -123,12 +154,12 @@ server 启动时：
 - 对旧版本已经留下的“Job 无 `active_run_id`、Run 仍未结束”状态，仅在 Job 没有其他 active Run 且租约已失效时归档为 `Interrupted`；恢复不删除 attempt 记录，也不覆盖仍有效的执行者。
 - 尚未过期的租约继续等待，支持滚动部署时的跨实例排他。
 - Thread repository 发生不可恢复的 revision conflict 时，server 以 fail-stop 方式退出并由生产
-  supervisor 自动重启；启动 singleton repair 根据非终态 Job 的 durable `reviewer_agent_id`
-  恢复唯一合法 owner，并删除没有任何非终态 Job ownership 的孤儿 Reviewer。不能让一个仍显示
-  `Ready`、但其 Thread 从未耐久化的残留 Agent 永久占据项目单 Reviewer 槽位。
-- worker 每次领取 Job 前也执行相同的 singleton repair，清理运行期间因取消、超时或旧版本缺陷
-  留下的无主 Reviewer；修复失败时不领取新 Job，等待下一轮重试，避免反复制造
-  `reviewer_slot_busy`。
+  supervisor 自动重启；启动所有权修复根据全部非终态 Job 的 durable `reviewer_agent_id`
+  恢复合法 owner 集合，只删除没有 Job ownership 的孤儿 Reviewer。
+- worker 每次领取 Job 前也执行所有权修复，清理因取消、超时或旧版本缺陷留下的无主
+  Reviewer；修复失败时不领取新 Job，等待下一轮重试。修复必须保护创建与绑定的窄窗口：
+  marker 对应的 Job 尚合法时不能因 `reviewer_agent_id` 尚未回写而删除 Reviewer，
+  也不能把其他消费者仍在运行的 Run 归档或取消。
 - 恢复和停用调度时按项目查询所有未结束的 `Syncing`、`Running` Run。历史页面可独立分页。
 
 ## Reviewer 与 Thread 生命周期

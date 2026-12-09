@@ -45,7 +45,9 @@ pub(crate) struct ProjectRecord {
     pub(crate) review_discovery: RwLock<ProjectReviewDiscoverySnapshot>,
     pub(crate) sidecar: RwLock<Option<ContainerHandle>>,
     pub(crate) repo_sync_lock: Mutex<()>,
+    #[cfg(test)]
     pub(crate) review_cycle_lock: Mutex<()>,
+    pub(crate) settings_lock: Mutex<()>,
     pub(crate) review_worker: Mutex<Option<ProjectReviewWorker>>,
     pub(crate) review_pool: Mutex<ProjectReviewPool>,
     pub(crate) review_notify: Arc<Notify>,
@@ -70,7 +72,9 @@ impl ProjectRecord {
             }),
             sidecar: RwLock::new(None),
             repo_sync_lock: Mutex::new(()),
+            #[cfg(test)]
             review_cycle_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
             review_worker: Mutex::new(None),
             review_pool: Mutex::new(ProjectReviewPool::default()),
             review_notify: Arc::new(Notify::new()),
@@ -84,7 +88,7 @@ impl ProjectRecord {
 
 pub(crate) struct ProjectReviewWorker {
     pub(crate) cancellation_token: CancellationToken,
-    pub(crate) pool_abort_handle: futures::future::AbortHandle,
+    pub(crate) pool_task: tokio::task::JoinHandle<()>,
     #[cfg(test)]
     pub(crate) relay_selector_abort_handle: Option<futures::future::AbortHandle>,
 }

@@ -93,6 +93,35 @@ impl MaiStore {
         Ok(())
     }
 
+    /// 只读产品 Reviewer 身份，不打开 PL Thread。已启动的其他实例可能还未缓存这条记录。
+    pub async fn load_project_reviewers(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<PersistedAgent>> {
+        let mut db = self.db.clone();
+        let rows = Query::<List<AgentRecordRow>>::filter(
+            AgentRecordRow::fields()
+                .project_id()
+                .eq(Some(project_id.to_string()))
+                .and(
+                    AgentRecordRow::fields()
+                        .role()
+                        .eq(Some("reviewer".to_string())),
+                ),
+        )
+        .exec(&mut db)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let system_prompt = row.system_prompt.clone();
+                Ok(PersistedAgent {
+                    summary: row.into_summary()?,
+                    system_prompt,
+                })
+            })
+            .collect()
+    }
+
     pub async fn load_runtime_snapshot(
         &self,
         recent_event_limit: usize,

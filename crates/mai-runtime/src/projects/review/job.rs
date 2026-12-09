@@ -1,13 +1,15 @@
 use chrono::{DateTime, TimeDelta, Utc};
+#[cfg(test)]
+use mai_protocol::ProjectReviewStatus;
 use mai_protocol::{
     ProjectId, ProjectReviewFailure, ProjectReviewJobSource, ProjectReviewJobStatus,
-    ProjectReviewJobSummary, ProjectReviewSkipReason, ProjectReviewStatus, now,
+    ProjectReviewJobSummary, ProjectReviewSkipReason, now,
 };
 use uuid::Uuid;
 
 pub(crate) const MAX_REVIEW_JOB_ATTEMPTS: u32 = 5;
 pub(crate) const REVIEW_JOB_RETRY_WINDOW_MINUTES: i64 = 30;
-pub(crate) const REVIEW_JOB_LEASE_SECONDS: i64 = 120;
+pub(crate) const REVIEW_JOB_LEASE_SECONDS: i64 = 60;
 pub(crate) const REVIEW_JOB_HEARTBEAT_SECONDS: u64 = 15;
 pub(super) const GITHUB_RATE_LIMIT_FAILURE: &str = "github_rate_limited";
 
@@ -125,6 +127,7 @@ pub(crate) fn skip_job(
     finish_job(job, current_time);
 }
 
+#[cfg(test)]
 pub(crate) fn project_review_status_for_job(
     auto_review_enabled: bool,
     job: Option<&ProjectReviewJobSummary>,

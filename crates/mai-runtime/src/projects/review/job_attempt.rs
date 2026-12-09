@@ -158,7 +158,7 @@ pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
 
     fn cleanup_timed_out_review_preparation(
         &self,
-        project_id: mai_protocol::ProjectId,
+        job: ProjectReviewJobSummary,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn refresh_project_review_job_projection(
@@ -272,7 +272,7 @@ pub(crate) async fn run_project_review_job_attempt(
             if job.reviewer_agent_id.is_none() {
                 let _ = tokio::time::timeout(
                     REVIEW_CLEANUP_TIMEOUT,
-                    ops.cleanup_timed_out_review_preparation(job.project_id),
+                    ops.cleanup_timed_out_review_preparation(job.clone()),
                 )
                 .await;
             }
@@ -463,7 +463,10 @@ async fn execute_turn(
 ) -> Result<ProjectReviewCycleResult> {
     // 身份沿用产生它的那一层：续跑轮是 SDK 新建的 turn，普通轮是受理输入。
     let identity = match saved_recovery {
-        Some(recovery) => match ops.resume_project_reviewer_turn(reviewer_id, recovery).await? {
+        Some(recovery) => match ops
+            .resume_project_reviewer_turn(reviewer_id, recovery)
+            .await?
+        {
             Some(turn_id) => {
                 tracing::info!(
                     reviewer_id = %reviewer_id,
@@ -483,22 +486,12 @@ async fn execute_turn(
     };
     match &identity {
         crate::projects::review::identity::ReviewTurnIdentity::Input(input_id) => {
-            ops.bind_project_review_run_input(
-                job.project_id,
-                run_id,
-                reviewer_id,
-                input_id.clone(),
-            )
-            .await?
+            ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, input_id.clone())
+                .await?
         }
         crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
-            ops.bind_project_review_run_turn(
-                job.project_id,
-                run_id,
-                reviewer_id,
-                turn_id.clone(),
-            )
-            .await?
+            ops.bind_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.clone())
+                .await?
         }
     }
     let wait_outcome = ops
@@ -621,10 +614,9 @@ mod tests {
             REVIEW_CONTINUATION_PROMPT.contains("精确 `mai-review-job:<current job UUID>` 标记")
         );
         assert!(REVIEW_CONTINUATION_PROMPT.contains("缺少该精确标记的既有审查"));
-        assert!(
-            REVIEW_CONTINUATION_PROMPT
-                .contains("除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`")
-        );
+        assert!(REVIEW_CONTINUATION_PROMPT.contains(
+            "除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`"
+        ));
     }
 
     #[test]

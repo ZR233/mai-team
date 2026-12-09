@@ -9,7 +9,7 @@ use crate::{Result, now};
 
 #[derive(Default)]
 pub(crate) struct ReviewStateUpdate {
-    pub(crate) current_reviewer_agent_id: ReviewerAgentUpdate,
+    pub(crate) reviewer_update: ReviewerAgentUpdate,
     pub(crate) next_review_at: Option<DateTime<Utc>>,
     pub(crate) outcome: Option<ProjectReviewOutcome>,
     pub(crate) summary_text: Option<String>,
@@ -21,7 +21,6 @@ pub(crate) struct ReviewStateUpdate {
 pub(crate) enum ReviewerAgentUpdate {
     #[default]
     Clear,
-    Keep,
     Set(AgentId),
 }
 
@@ -48,14 +47,13 @@ pub(crate) async fn set_project_review_state(
     let updated = {
         let mut summary = project.summary.write().await;
         summary.review_status = status;
-        let reviewer_started = match update.current_reviewer_agent_id {
+        let reviewer_started = match update.reviewer_update {
             ReviewerAgentUpdate::Clear => {
-                summary.current_reviewer_agent_id = None;
+                summary.current_reviewer_agent_ids.clear();
                 false
             }
-            ReviewerAgentUpdate::Keep => false,
             ReviewerAgentUpdate::Set(reviewer_id) => {
-                summary.current_reviewer_agent_id = Some(reviewer_id);
+                summary.current_reviewer_agent_ids = vec![reviewer_id];
                 true
             }
         };

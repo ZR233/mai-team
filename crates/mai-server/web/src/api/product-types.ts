@@ -79,6 +79,14 @@ export interface ProjectSummary {
   repository_full_name?: string
   status: string
   maintainer_agent_id: Id
+  /** 自动 Review 总开关；关闭时不再自动扫描入队，但配置仍可保存。 */
+  auto_review_enabled: boolean
+  /** 同时执行的 Review Job 上限；范围 1–16，默认 1。扩容立即生效，缩容不打断在途任务。 */
+  max_concurrent_reviews: number
+  /** 活动 Job 的 Reviewer 集合；展示投影，不是准入或所有权事实源。 */
+  current_reviewer_agent_ids: string[]
+  /** 追加到每次 Reviewer 提示词之后的项目说明；空表示未配置。 */
+  reviewer_extra_prompt?: string | null
   review?: Record<string, unknown>
   [key: string]: unknown
 }

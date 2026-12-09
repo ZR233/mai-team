@@ -14,6 +14,7 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
     }
 }
 
+#[cfg(test)]
 impl projects::review::state::ProjectReviewStateOps for AgentRuntime {
     fn project(
         &self,
@@ -189,6 +190,8 @@ impl projects::review::cleanup::ProjectReviewCleanupOps for Arc<AgentRuntime> {
                         task.resource_id
                     ))
                 })?;
+                self.restore_project_review_agent_by_id(task.project_id, agent_id)
+                    .await?;
                 match AgentRuntime::delete_agent(self.as_ref(), agent_id).await {
                     Ok(()) | Err(RuntimeError::AgentNotFound(_)) => Ok(()),
                     Err(error) => Err(error),
@@ -411,13 +414,6 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
         context: Arc<projects::review::context::ProjectReviewContext>,
     ) -> Result<()> {
         AgentRuntime::cleanup_project_review_context(self.as_ref(), project_id, &context).await
-    }
-
-    fn delete_agent(
-        &self,
-        agent_id: AgentId,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        AgentRuntime::delete_agent(self.as_ref(), agent_id)
     }
 
     fn start_agent_turn(
@@ -718,10 +714,7 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
             .read(reviewer_id)
             .await
             .map_err(RuntimeError::from)?;
-        let state = reader
-            .load_state()
-            .await
-            .map_err(RuntimeError::from)?;
+        let state = reader.load_state().await.map_err(RuntimeError::from)?;
         let Some(state) = state.as_ref() else {
             return Ok(projects::review::job_attempt::ReviewerRecovery::None);
         };
@@ -926,9 +919,18 @@ impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRunt
         )
     }
 
-    async fn cleanup_timed_out_review_preparation(&self, project_id: ProjectId) -> Result<()> {
-        for reviewer in self.project_auto_reviewer_agents(project_id).await {
-            AgentRuntime::delete_agent(self.as_ref(), reviewer.id).await?;
+    async fn cleanup_timed_out_review_preparation(
+        &self,
+        job: ProjectReviewJobSummary,
+    ) -> Result<()> {
+        // 本次尝试可能正处于 Agent 创建与 Job ID 回写之间，只处理匹配本 Job 的 Reviewer。
+        let id =
+            projects::review::worker::ProjectReviewWorkerOps::find_project_review_job_reviewer(
+                self, job,
+            )
+            .await?;
+        if let Some(id) = id {
+            AgentRuntime::delete_agent(self.as_ref(), id).await?;
         }
         Ok(())
     }
@@ -1119,20 +1121,6 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         .await
     }
 
-    async fn cancel_active_project_review_runs(
-        &self,
-        project_id: ProjectId,
-        reviewer_agent_id: Option<AgentId>,
-    ) -> Result<()> {
-        projects::review::runs::cancel_active_project_review_runs(
-            &self.deps.store,
-            self.as_ref(),
-            project_id,
-            reviewer_agent_id,
-        )
-        .await
-    }
-
     async fn record_project_review_startup_failure(
         &self,
         project_id: ProjectId,
@@ -1146,13 +1134,14 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         .await
     }
 
+    #[cfg(test)]
     async fn set_project_review_state(
         &self,
         project_id: ProjectId,
         status: ProjectReviewStatus,
         update: ReviewStateUpdate,
     ) -> Result<ProjectSummary> {
-        AgentRuntime::set_project_review_state(self.as_ref(), project_id, status, update).await
+        AgentRuntime::set_project_review_state(self, project_id, status, update).await
     }
 
     fn ensure_project_repository_ready(
@@ -1250,26 +1239,29 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             .await?)
     }
 
-    async fn load_active_project_review_job(
+    async fn load_project_review_ownership_jobs(
         &self,
         project_id: ProjectId,
-    ) -> Result<Option<ProjectReviewJobSummary>> {
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ProjectReviewJobSummary>> {
         Ok(self
             .deps
             .store
-            .load_active_project_review_job(project_id)
+            .load_project_review_ownership_jobs(project_id, now)
             .await?)
     }
 
-    async fn load_reviewer_owned_active_project_review_job(
+    async fn refresh_project_review_projection(
         &self,
         project_id: ProjectId,
-    ) -> Result<Option<ProjectReviewJobSummary>> {
-        Ok(self
-            .deps
-            .store
-            .load_reviewer_owned_active_project_review_job(project_id)
-            .await?)
+        outcome: Option<ProjectReviewOutcome>,
+    ) -> Result<ProjectSummary> {
+        AgentRuntime::refresh_project_review_projection(self, project_id, outcome).await
+    }
+
+    fn review_shutdown_requested(&self) -> bool {
+        self.review_shutdown_requested
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     async fn save_claimed_project_review_job(
@@ -1387,18 +1379,6 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
         .await
     }
 
-    async fn cancel_active_project_review_jobs(
-        &self,
-        project_id: ProjectId,
-        now: DateTime<Utc>,
-    ) -> Result<usize> {
-        Ok(self
-            .deps
-            .store
-            .cancel_active_project_review_jobs(project_id, now)
-            .await?)
-    }
-
     fn run_project_review_job_attempt(
         &self,
         job: ProjectReviewJobSummary,
@@ -1430,19 +1410,6 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             })?;
         self.reconcile_project_review_submission(&token, &project_summary, intent)
             .await
-    }
-
-    async fn reviewer_recovery_resumable(&self, agent_id: AgentId) -> bool {
-        let Ok(reader) = self.session_history.read(agent_id).await else {
-            return false;
-        };
-        let Ok(state) = reader.load_state().await else {
-            return false;
-        };
-        state
-            .as_ref()
-            .and_then(mai_sessions::SavedRecovery::from_state)
-            .is_some_and(|recovery| crate::session_continuation::resumable(&recovery))
     }
 
     fn cancel_agent_turn(
