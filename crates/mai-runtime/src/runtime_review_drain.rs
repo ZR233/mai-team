@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use any_agent::{AgentHost, ThreadError, TurnState, thread::input::InputState};
+use any_agent::{
+    AgentHost, ThreadError, TurnState,
+    thread::{ContinuationDisposition, ExecutionPhase, input::InputState},
+};
 use mai_protocol::AgentId;
 use tokio_util::sync::CancellationToken;
 
@@ -8,6 +11,9 @@ use crate::{
     AgentRuntime, Result, RuntimeError, projects::review::ReviewTurnIdentity,
     runtime_agent_api::ThreadWaitOutcome,
 };
+
+#[cfg(test)]
+mod tests;
 
 const REVIEW_TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -99,29 +105,36 @@ async fn request_review_stop(handle: &AgentHost, identity: &ReviewTurnIdentity) 
     let mut snapshots = handle.subscribe();
     while let Some(snapshot) = snapshots.next().await {
         // 只匹配绑定的类型。在 input 执行前允许丢弃，在 SDK 启动后只取消真实 execution。
-        if let Some(turn) = snapshot.turns.iter().find(|turn| {
+        let running = snapshot.turns.iter().find(|turn| {
             turn.state == TurnState::Running
                 && match identity {
                     ReviewTurnIdentity::Input(id) => turn.input_id.as_ref() == Some(id),
                     ReviewTurnIdentity::Turn(id) => turn.turn_id == *id,
                 }
+        });
+        // 续跑已受理但尚未进入 Running 时，只有同一 Turn 的 SDK 回执能证明 execution 归属。
+        let scheduled = match identity {
+            ReviewTurnIdentity::Turn(id) => snapshot.continuation_operations.iter().find(|op| {
+                op.turn_id == *id && op.disposition == ContinuationDisposition::Scheduled
+            }),
+            ReviewTurnIdentity::Input(_) => None,
+        };
+        if let Some(execution) = snapshot.execution.as_ref().filter(|execution| {
+            running.is_some_and(|turn| execution.turn_id.as_deref() == Some(&turn.turn_id))
+                || scheduled.is_some_and(|op| op.execution_id == execution.id)
         }) {
-            if let Some(execution) = snapshot
-                .execution
-                .as_ref()
-                .filter(|execution| execution.turn_id.as_deref() == Some(&turn.turn_id))
-            {
-                if execution.phase == any_agent::thread::ExecutionPhase::Stopping {
-                    return Ok(());
-                }
-                match handle.interrupt_execution(execution.id.clone()).await {
-                    Ok(_) => return Ok(()),
-                    // 目标在 actor 处理命令前退出：重读，但不回退为取消当前轮。
-                    Err(ThreadError::InvalidIdentity) => continue,
-                    Err(error) => return Err(error.into()),
-                }
+            if execution.phase == ExecutionPhase::Stopping {
+                return Ok(());
             }
-            // 有 Run、还没有可核对的 execution 时等 SDK 发布，而不停止其他身份。
+            match handle.interrupt_execution(execution.id.clone()).await {
+                Ok(_) => return Ok(()),
+                // 目标在 actor 处理命令前退出：重读，但不回退为取消当前轮。
+                Err(ThreadError::InvalidIdentity) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if running.is_some() || scheduled.is_some() {
+            // 该轮仍在等待自己的 execution；前序或其他 execution 不属于该回执。
             continue;
         }
         if let ReviewTurnIdentity::Input(id) = identity
