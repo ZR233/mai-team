@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::time::Duration;
 
-use mai_protocol::{AgentId, ProjectId, ProjectReviewRunDetail, ProjectReviewRunSummary, TurnId};
+use mai_protocol::{AgentId, ProjectId, ProjectReviewRunDetail, ProjectReviewRunSummary};
 #[cfg(test)]
-use mai_protocol::{ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus, now};
+use mai_protocol::{
+    ProjectReviewOutcome, ProjectReviewRunStatus, ProjectReviewStatus, TurnId, now,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -20,7 +22,6 @@ use crate::{Result, RuntimeError};
 
 const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "上一条回复未包含要求的最终 JSON 对象，项目审查调度器因此无法记录结果。请基于当前审查状态继续：如果 GitHub 审查已经提交，请勿重复提交；如果尚未提交，请立即通过可用的 GitHub API 工具提交。随后仅回复一个严格符合以下结构的 JSON 对象，不要附带任何额外文本：{\"outcome\":\"review_submitted|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"简短结果说明\",\"error\":null|\"失败原因\"}";
 const REVIEWER_FINAL_JSON_REPAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const REVIEWER_TURN_CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewTimeoutKind {
@@ -122,7 +123,7 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
     fn cancel_reviewer_turn(
         &self,
         reviewer_id: AgentId,
-        turn_id: TurnId,
+        identity: &crate::projects::review::ReviewTurnIdentity,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn reviewer_final_response(
@@ -468,19 +469,13 @@ async fn parse_reviewer_final_response_with_timeout(
     match super::parse_project_review_cycle_report(&response) {
         Ok(result) => Ok(result),
         Err(first_err) => {
-            let turn_id = match tokio::time::timeout_at(
-                deadline,
-                ops.start_reviewer_turn(reviewer_id, REVIEWER_FINAL_JSON_REPAIR_PROMPT.to_string()),
-            )
-            .await
-            {
-                Ok(turn_id) => turn_id?,
-                Err(_) => {
-                    return Ok(retryable_review_timeout_result(
-                        ReviewTimeoutKind::FinalJsonRepair,
-                    ));
-                }
-            };
+            if cancellation_token.is_cancelled() {
+                return Err(RuntimeError::TurnCancelled);
+            }
+            // SDK 受理必须收到真实 InputId 后才能继续，不能在 timeout 分支丢失已受理输入。
+            let turn_id = ops
+                .start_reviewer_turn(reviewer_id, REVIEWER_FINAL_JSON_REPAIR_PROMPT.to_string())
+                .await?;
             tracing::warn!(
                 reviewer_id = %reviewer_id,
                 turn_id = %turn_id,
@@ -498,13 +493,8 @@ async fn parse_reviewer_final_response_with_timeout(
             {
                 Ok(wait_outcome) => wait_outcome?,
                 Err(_) => {
-                    cancel_reviewer_turn_with_timeout(
-                        ops,
-                        reviewer_id,
-                        &turn_id,
-                        repair_timeout.min(REVIEWER_TURN_CANCEL_TIMEOUT),
-                    )
-                    .await;
+                    ops.cancel_reviewer_turn(reviewer_id, &repair_identity)
+                        .await?;
                     return Ok(retryable_review_timeout_result(
                         ReviewTimeoutKind::FinalJsonRepair,
                     ));
@@ -530,37 +520,12 @@ async fn parse_reviewer_final_response_with_timeout(
                     ));
                 }
             };
+            if cancellation_token.is_cancelled() {
+                ops.cancel_reviewer_turn(reviewer_id, &repair_identity)
+                    .await?;
+                return Err(RuntimeError::TurnCancelled);
+            }
             super::parse_project_review_cycle_report(&repaired_response)
-        }
-    }
-}
-
-async fn cancel_reviewer_turn_with_timeout(
-    ops: &impl ProjectReviewCycleOps,
-    reviewer_id: AgentId,
-    turn_id: &TurnId,
-    cancel_timeout: Duration,
-) {
-    match tokio::time::timeout(
-        cancel_timeout,
-        ops.cancel_reviewer_turn(reviewer_id, turn_id.clone()),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(
-                reviewer_id = %reviewer_id,
-                turn_id = %turn_id,
-                "failed to cancel timed-out reviewer turn: {error}"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                reviewer_id = %reviewer_id,
-                turn_id = %turn_id,
-                "timed out while cancelling timed-out reviewer turn"
-            );
         }
     }
 }
@@ -615,7 +580,7 @@ mod tests {
         fail_running_state: bool,
         target_stale: bool,
         block_wait: bool,
-        block_cancel: bool,
+        unconfirmed_cancel: bool,
     }
 
     impl FakeCycleOps {
@@ -632,7 +597,7 @@ mod tests {
                 fail_running_state: false,
                 target_stale: false,
                 block_wait: false,
-                block_cancel: false,
+                unconfirmed_cancel: false,
             }
         }
 
@@ -651,8 +616,8 @@ mod tests {
             self
         }
 
-        fn with_blocked_cancel(mut self) -> Self {
-            self.block_cancel = true;
+        fn with_unconfirmed_cancel(mut self) -> Self {
+            self.unconfirmed_cancel = true;
             self
         }
     }
@@ -782,10 +747,21 @@ mod tests {
             Ok(completed_wait_outcome())
         }
 
-        async fn cancel_reviewer_turn(&self, _reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
-            self.cancelled_turns.lock().await.push(turn_id);
-            if self.block_cancel {
-                return std::future::pending().await;
+        async fn cancel_reviewer_turn(
+            &self,
+            _reviewer_id: AgentId,
+            identity: &crate::projects::review::ReviewTurnIdentity,
+        ) -> Result<()> {
+            self.cancelled_turns
+                .lock()
+                .await
+                .push(identity.key().to_owned());
+            if self.unconfirmed_cancel {
+                return Err(RuntimeError::ProjectReviewTurnDrain {
+                    reviewer_id: _reviewer_id,
+                    identity: identity.key().to_owned(),
+                    failure: "未收到 SDK 排空确认".into(),
+                });
             }
             Ok(())
         }
@@ -975,7 +951,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_json_repair_deadline_does_not_wait_forever_for_cancellation() {
+    async fn final_json_repair_deadline_reports_unconfirmed_sdk_cleanup() {
         let project_id = Uuid::new_v4();
         let reviewer_id = Uuid::new_v4();
         let ops = FakeCycleOps::new(
@@ -984,7 +960,7 @@ mod tests {
             vec!["review completed without the required JSON".to_string()],
         )
         .with_blocked_wait()
-        .with_blocked_cancel();
+        .with_unconfirmed_cancel();
 
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -1000,9 +976,12 @@ mod tests {
         )
         .await
         .expect("repair timeout must not be extended by a stuck cancellation")
-        .expect("repair timeout is a structured review result");
+        .expect_err("未排空不能被当作可重试完成");
 
-        assert_eq!(ProjectReviewOutcome::Failed, result.outcome);
+        assert!(matches!(
+            result,
+            RuntimeError::ProjectReviewTurnDrain { .. }
+        ));
         assert_eq!(1, ops.cancelled_turns.lock().await.len());
     }
 

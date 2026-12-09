@@ -88,7 +88,7 @@ impl ProjectRecord {
 
 pub(crate) struct ProjectReviewWorker {
     pub(crate) cancellation_token: CancellationToken,
-    pub(crate) pool_task: tokio::task::JoinHandle<()>,
+    pub(crate) pool_task: tokio::task::JoinHandle<crate::Result<()>>,
     #[cfg(test)]
     pub(crate) relay_selector_abort_handle: Option<futures::future::AbortHandle>,
 }

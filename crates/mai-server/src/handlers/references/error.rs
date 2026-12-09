@@ -162,6 +162,7 @@ impl ReferenceApiError {
             | Http(_)
             | Jwt(_)
             | ProjectReviewRunFinalization { .. }
+            | ProjectReviewTurnDrain { .. }
             | GithubUnavailable { .. }
             | PullRequestNotOpen { .. }
             | PullRequestStateRefresh(_) => Self::internal(request_id, &error),

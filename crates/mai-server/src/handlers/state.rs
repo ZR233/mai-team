@@ -48,6 +48,7 @@ impl From<mai_runtime::RuntimeError> for ApiError {
             | SessionStore(_)
             | Store(_)
             | ProjectReviewRunFinalization { .. }
+            | ProjectReviewTurnDrain { .. }
             | Io(_)
             | Http(_)
             | Jwt(_)

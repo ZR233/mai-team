@@ -667,13 +667,16 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         cancellation_token: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<crate::runtime_agent_api::ThreadWaitOutcome>> + Send
     {
-        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, identity, cancellation_token)
+        AgentRuntime::wait_review_turn(self, agent_id, identity, cancellation_token)
     }
 
-    async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
-        AgentRuntime::cancel_agent_turn(self, reviewer_id, turn_id).await?;
-        self.wait_thread_settled(reviewer_id, None).await?;
-        Ok(())
+    async fn cancel_reviewer_turn(
+        &self,
+        reviewer_id: AgentId,
+        identity: &projects::review::ReviewTurnIdentity,
+    ) -> Result<()> {
+        self.cancel_and_drain_review_turn(reviewer_id, identity)
+            .await
     }
 
     fn reviewer_final_response(

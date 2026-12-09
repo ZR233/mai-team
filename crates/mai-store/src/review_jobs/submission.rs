@@ -145,7 +145,7 @@ fn record_submission_intent_on_path(
            SELECT 1 FROM project_review_jobs job
            JOIN project_review_runs run ON run.id=job.active_run_id AND run.job_id=job.id
            JOIN agents reviewer ON reviewer.id=job.reviewer_agent_id AND reviewer.project_id=job.project_id
-             AND reviewer.role='reviewer' AND reviewer.resource_state='ready' 
+             AND reviewer.role='reviewer' AND reviewer.resource_state='ready'
            WHERE job.id=?1 AND job.project_id=?2 AND job.reviewer_agent_id=?3
              AND job.lease_owner=?4 AND julianday(job.lease_expires_at)>julianday('now')
              AND run.id=?5 AND run.project_id=job.project_id AND run.reviewer_agent_id=?3

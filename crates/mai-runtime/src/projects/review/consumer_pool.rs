@@ -1,3 +1,4 @@
+use crate::{Result, RuntimeError};
 use chrono::{TimeDelta, Utc};
 use tokio::{task::JoinSet, time::Duration};
 
@@ -13,17 +14,16 @@ use super::{
 
 pub(super) async fn consume_reviews(
     context: ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
-) {
+) -> Result<()> {
     let mut consumers = JoinSet::new();
+    let mut drain_failure = None;
     let token = &context.cancellation_token;
     while !token.is_cancelled() && !context.ops.review_shutdown_requested() {
         if !project_still_ready(&context).await {
             break;
         }
         while let Some(completed) = consumers.try_join_next() {
-            if let Err(error) = completed {
-                tracing::error!(project_id = %context.project_id, %error, "审查消费者异常退出");
-            }
+            retain_drain_failure(&mut drain_failure, completed);
         }
         let pass = async {
             recover_expired_project_review_lifecycles(&context.ops, context.project_id, Utc::now())
@@ -55,11 +55,13 @@ pub(super) async fn consume_reviews(
             Ok(Some(job)) => {
                 let context = context.clone();
                 consumers.spawn(async move {
-                    run_claimed_project_review_job(&context, job, owner).await;
+                    run_claimed_project_review_job(&context, job, owner).await
                 });
             }
             Ok(None) => tokio::select! {
-                _ = consumers.join_next(), if !consumers.is_empty() => {}
+                Some(completed) = consumers.join_next(), if !consumers.is_empty() => {
+                    retain_drain_failure(&mut drain_failure, completed);
+                }
                 _ = wait_for_project_review_signal(&context.ops, context.project_id, token) => {}
             },
             Err(error) => {
@@ -70,8 +72,20 @@ pub(super) async fn consume_reviews(
     }
     token.cancel();
     while let Some(completed) = consumers.join_next().await {
-        if let Err(error) = completed {
-            tracing::error!(project_id = %context.project_id, %error, "排空审查消费者失败");
-        }
+        retain_drain_failure(&mut drain_failure, completed);
     }
+    drain_failure.map_or(Ok(()), Err)
+}
+
+fn retain_drain_failure(
+    failure: &mut Option<RuntimeError>,
+    completed: std::result::Result<Result<bool>, tokio::task::JoinError>,
+) {
+    let error = match completed {
+        Ok(Ok(_)) => return,
+        Ok(Err(error)) => error,
+        Err(error) => RuntimeError::InvalidInput(format!("审查消费者异常退出：{error}")),
+    };
+    tracing::error!(%error, "审查消费者未确认排空");
+    failure.get_or_insert(error);
 }

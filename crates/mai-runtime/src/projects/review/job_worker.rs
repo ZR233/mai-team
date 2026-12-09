@@ -6,7 +6,7 @@ use mai_protocol::{
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::RuntimeError;
+use crate::{Result, RuntimeError};
 
 use super::job_heartbeat::run_project_review_job_heartbeat;
 use super::job_preflight::{ProjectReviewPreflight, preflight_project_review_job};
@@ -16,7 +16,19 @@ pub(super) async fn run_claimed_project_review_job(
     ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
     job: ProjectReviewJobSummary,
     owner: String,
-) -> bool {
+) -> Result<bool> {
+    with_review_heartbeat(ops, job.id, owner.clone(), |cancel| {
+        execute_claim(ops, job, owner, cancel)
+    })
+    .await
+}
+
+async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
+    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
+    job_id: uuid::Uuid,
+    owner: String,
+    execute: impl FnOnce(CancellationToken) -> F,
+) -> Result<bool> {
     let heartbeat_cancel = CancellationToken::new();
     let attempt_cancel = ops.cancellation_token.child_token();
     // JoinSet 掉落时会中止心跳；正常路径显式停止并等待它，panic 也不会泄漏后台任务。
@@ -24,12 +36,12 @@ pub(super) async fn run_claimed_project_review_job(
     heartbeat.spawn(run_project_review_job_heartbeat(
         ops.ops.clone(),
         ops.project_id,
-        job.id,
-        owner.clone(),
+        job_id,
+        owner,
         heartbeat_cancel.clone(),
         attempt_cancel.clone(),
     ));
-    let result = execute_claim(ops, job, owner, attempt_cancel).await;
+    let result = execute(attempt_cancel).await;
     heartbeat_cancel.cancel();
     if let Some(Err(error)) = heartbeat.join_next().await {
         tracing::error!(project_id = %ops.project_id, %error, "审查心跳异常退出");
@@ -42,7 +54,7 @@ async fn execute_claim(
     job: ProjectReviewJobSummary,
     owner: String,
     attempt_cancel: CancellationToken,
-) -> bool {
+) -> Result<bool> {
     project_job_state_projection(ops, &job, None, None).await;
     if job.submission_intent.is_some() && job.submission_receipt.is_none() {
         let result = tokio::select! {
@@ -51,9 +63,9 @@ async fn execute_claim(
             result = run_claimed_project_review_reconciliation(ops, job.clone(), owner.clone()) => Some(result),
         };
         if let Some(result) = result {
-            return result;
+            return Ok(result);
         }
-        return settle_cancelled_claim(ops, job.id, &owner).await;
+        return Ok(settle_cancelled_claim(ops, job.id, &owner).await);
     }
     let job_id = job.id;
     let preflight = tokio::select! {
@@ -74,16 +86,20 @@ async fn execute_claim(
                 cleanup_terminal_reviewer(ops, &current).await;
                 release_terminal_lease(ops, &mut current, &owner).await;
             }
-            return true;
+            return Ok(true);
         }
         ProjectReviewPreflight::Cancelled => {
-            return settle_cancelled_claim(ops, job_id, &owner).await;
+            return Ok(settle_cancelled_claim(ops, job_id, &owner).await);
         }
     };
     let attempt = ops
         .ops
         .run_project_review_job_attempt(job.clone(), owner.clone(), attempt_cancel)
         .await;
+    let attempt = match attempt {
+        Err(error @ RuntimeError::ProjectReviewTurnDrain { .. }) => return Err(error),
+        result => result,
+    };
     let mut current = match ops
         .ops
         .load_project_review_job(ops.project_id, job.id)
@@ -92,11 +108,11 @@ async fn execute_claim(
         Ok(Some(job)) => job,
         Ok(None) => {
             tracing::error!(job_id = %job.id, "claimed project review job disappeared");
-            return true;
+            return Ok(true);
         }
         Err(error) => {
             tracing::warn!(job_id = %job.id, "failed to reload claimed project review job: {error}");
-            return true;
+            return Ok(true);
         }
     };
     if current.submission_receipt.is_some() {
@@ -120,7 +136,7 @@ async fn execute_claim(
                     job_id = %current.id,
                     "failed to recover submitted review archive before reviewer cleanup: {error}"
                 );
-                return false;
+                return Ok(false);
             }
             current = match ops
                 .ops
@@ -133,18 +149,18 @@ async fn execute_claim(
                         job_id = %current.id,
                         "submitted review archive recovery left an active Run"
                     );
-                    return false;
+                    return Ok(false);
                 }
                 Ok(None) => {
                     tracing::error!(job_id = %current.id, "submitted review job disappeared");
-                    return false;
+                    return Ok(false);
                 }
                 Err(error) => {
                     tracing::error!(
                         job_id = %current.id,
                         "failed to reload submitted review after archive recovery: {error}"
                     );
-                    return false;
+                    return Ok(false);
                 }
             };
         }
@@ -159,7 +175,7 @@ async fn execute_claim(
             None,
         )
         .await;
-        return true;
+        return Ok(true);
     }
     if current.status.is_terminal() && current.lease_owner.as_deref() == Some(owner.as_str()) {
         if current.active_run_id.is_some() {
@@ -173,24 +189,24 @@ async fn execute_claim(
                 .await
                 .is_err()
             {
-                return false;
+                return Ok(false);
             }
             let Ok(Some(reloaded)) = ops
                 .ops
                 .load_project_review_job(ops.project_id, current.id)
                 .await
             else {
-                return false;
+                return Ok(false);
             };
             current = reloaded;
         }
         cleanup_terminal_reviewer(ops, &current).await;
         release_terminal_lease(ops, &mut current, &owner).await;
         project_job_state_projection(ops, &current, None, None).await;
-        return true;
+        return Ok(true);
     }
     if current.lease_owner.as_deref() != Some(owner.as_str()) || current.status.is_terminal() {
-        return true;
+        return Ok(true);
     }
     if current.submission_intent.is_some()
         && !matches!(
@@ -209,7 +225,7 @@ async fn execute_claim(
             .save_claimed_project_review_job(current.clone(), owner)
             .await;
         project_job_state_projection(ops, &current, None, None).await;
-        return true;
+        return Ok(true);
     }
 
     let (outcome, summary) = match attempt {
@@ -223,7 +239,7 @@ async fn execute_claim(
                 "review Run finalization failed; preserving Job ownership for lease recovery"
             );
             project_job_state_projection(ops, &current, None, None).await;
-            return true;
+            return Ok(true);
         }
         Err(crate::RuntimeError::TurnCancelled) => {
             apply_review_failure(
@@ -267,7 +283,7 @@ async fn execute_claim(
         }
         Err(error) => {
             tracing::warn!(job_id = %current.id, "failed to persist project review job transition: {error}");
-            return true;
+            return Ok(true);
         }
     }
     if current.status.is_terminal() && current.lease_owner.as_deref() == Some(owner.as_str()) {
@@ -275,7 +291,7 @@ async fn execute_claim(
         release_terminal_lease(ops, &mut current, &owner).await;
     }
     project_job_state_projection(ops, &current, outcome, summary).await;
-    true
+    Ok(true)
 }
 
 async fn settle_cancelled_claim(
@@ -606,6 +622,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
         | RuntimeError::Thread(_)
         | RuntimeError::SessionStore(_)
         | RuntimeError::ProjectReviewRunFinalization { .. }
+        | RuntimeError::ProjectReviewTurnDrain { .. }
         | RuntimeError::PullRequestStateRefresh(_) => (
             ProjectReviewFailureCategory::Internal,
             Some("store_unavailable".to_string()),
@@ -1060,3 +1077,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shutdown_tests;

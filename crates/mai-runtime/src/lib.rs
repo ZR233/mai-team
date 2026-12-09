@@ -45,6 +45,7 @@ mod runtime_reference_host;
 mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
+mod runtime_review_drain;
 mod runtime_review_ownership;
 mod runtime_review_submission;
 mod runtime_review_traits;
@@ -149,6 +150,12 @@ pub enum RuntimeError {
     ProjectReviewRunNotFound(Uuid),
     #[error("project review job not found: {0}")]
     ProjectReviewJobNotFound(Uuid),
+    #[error("Reviewer {reviewer_id} 的轮次 {identity} 未确认排空：{failure}")]
+    ProjectReviewTurnDrain {
+        reviewer_id: AgentId,
+        identity: String,
+        failure: String,
+    },
     #[error("project review run {run_id} finalization failed: {source}")]
     ProjectReviewRunFinalization {
         run_id: Uuid,

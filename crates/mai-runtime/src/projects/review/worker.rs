@@ -422,7 +422,7 @@ async fn drain_review_worker(project: &ProjectRecord) -> Result<()> {
         *slot = None;
         result.map_err(|error| {
             crate::RuntimeError::InvalidInput(format!("项目审查调度未正常退出：{error}"))
-        })?;
+        })??;
     }
     Ok(())
 }
@@ -438,7 +438,7 @@ pub(crate) async fn run_project_review_loop(
         project_id,
         cancellation_token,
     };
-    run_project_review_pool_worker(context).await;
+    run_project_review_pool_worker(context).await.unwrap();
 }
 
 #[cfg(test)]
@@ -471,9 +471,9 @@ fn spawn_project_review_child(future: impl Future<Output = ()> + Send + 'static)
 
 async fn run_project_review_pool_worker(
     ops: ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
-) {
+) -> Result<()> {
     if !repair_project_review_worker_startup(&ops).await {
-        return;
+        return Ok(());
     }
     let mut workspace_backoff = project_review_retry_backoff();
     while !ops.cancellation_token.is_cancelled() {
@@ -482,7 +482,7 @@ async fn run_project_review_pool_worker(
         }
         let ready = tokio::select! {
             biased;
-            _ = ops.cancellation_token.cancelled() => return,
+            _ = ops.cancellation_token.cancelled() => return Ok(()),
             result = ops.ops.ensure_project_repository_ready(ops.project_id) => result,
         };
         match ready {
@@ -533,7 +533,7 @@ async fn run_project_review_pool_worker(
             }
         }
     }
-    super::consumer_pool::consume_reviews(ops).await;
+    super::consumer_pool::consume_reviews(ops).await
 }
 
 async fn repair_project_review_worker_startup(
@@ -1648,6 +1648,7 @@ mod tests {
                 "worker-1".to_string(),
             )
             .await
+            .unwrap()
         );
 
         let jobs = ops.review_jobs.lock().await;
@@ -1699,6 +1700,7 @@ mod tests {
                 "worker-1".to_string(),
             )
             .await
+            .unwrap()
         );
 
         let jobs = ops.review_jobs.lock().await;
@@ -1754,6 +1756,7 @@ mod tests {
                 "worker-1".to_string(),
             )
             .await
+            .unwrap()
         );
 
         assert_eq!(vec![42, 42], *ops.relay_selection_calls.lock().await);
@@ -1797,6 +1800,7 @@ mod tests {
                 "worker-1".to_string(),
             )
             .await
+            .unwrap()
         );
 
         let jobs = ops.review_jobs.lock().await;
@@ -1842,6 +1846,7 @@ mod tests {
                 "worker-1".to_string(),
             )
             .await
+            .unwrap()
         );
 
         let jobs = ops.review_jobs.lock().await;
