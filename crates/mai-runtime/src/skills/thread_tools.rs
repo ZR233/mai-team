@@ -317,7 +317,10 @@ mod tests {
                 .map(|tool| tool.tool_id.as_str())
                 .collect::<Vec<_>>();
             tool_ids.sort_unstable();
-            assert_eq!(tool_ids, ["discover_tools", "run_code", "task"]);
+            assert_eq!(
+                tool_ids,
+                ["discover_tools", "end_turn", "run_code", "task", "wait"]
+            );
             let tool_calls = std::mem::take(&mut self.0);
             Ok(PreparedModelCall::new(async move {
                 Ok(ModelStepOutput {

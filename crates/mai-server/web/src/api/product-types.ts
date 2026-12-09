@@ -1,6 +1,6 @@
 export type Id = string
 
-import type { Thread, ThreadSnapshot, Turn } from "@/events/thread-events.generated"
+import type { Thread, ThreadObservation, ThreadSnapshot, Turn } from "@/events/thread-events.generated"
 
 export interface TokenUsage {
   promptTokens: number
@@ -50,6 +50,13 @@ export interface AgentSummary {
 
 export interface AgentDetail extends AgentSummary {
   thread: Thread
+  /**
+   * 与 `thread` 同源的观察来源。
+   *
+   * `thread` 只承载产品元数据，SDK 观察事实由它表达；不能从 `thread` 或 `activeTurn` 的
+   * 缺失值推断 execution 已结束。
+   */
+  observation: ThreadObservation
 }
 
 export interface EnvironmentSummary {

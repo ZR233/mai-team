@@ -62,14 +62,7 @@ impl AgentRuntime {
     }
 
     pub async fn get_agent(&self, agent_id: AgentId) -> Result<AgentDetail> {
-        let agent = self.agent(agent_id).await?;
-        let resident = self.ensure_thread(agent_id).await?;
-        let state = resident.handle.snapshot();
-        let (summary, thread) = self.project_agent_thread(agent.as_ref(), &state).await?;
-        Ok(AgentDetail {
-            thread: thread.thread,
-            summary,
-        })
+        Ok(self.observe_thread_read(agent_id).await?.into_detail())
     }
 
     pub async fn tool_trace(&self, agent_id: AgentId, call_id: String) -> Result<ToolTraceDetail> {
@@ -159,8 +152,13 @@ impl AgentRuntime {
         turn_id: TurnId,
     ) -> Result<()> {
         self.agent(agent_id).await?;
-        let resident = self.ensure_thread(agent_id).await?;
-        crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await
+        // 取消是 SDK 控制面：常驻 owner 直接按精确身份取消；没有常驻 owner 时
+        // 由仅控制 owner 打开同一会话表达取消，两种情况都不装配完整审查工具/frozen view。
+        // 同一身份感知流程：命中的运行轮按 turn 中断，未消费的受理输入按 input 丢弃。
+        if let Some(resident) = self.resident_thread(agent_id) {
+            return crate::runtime_input_cancel::cancel(&resident.handle, &turn_id).await;
+        }
+        self.cancel_without_resident(agent_id, &turn_id).await
     }
 
     pub async fn delete_agent(&self, agent_id: AgentId) -> Result<()> {
@@ -431,68 +429,103 @@ impl AgentRuntime {
         Ok(self.get_agent(agent_id).await?.summary)
     }
 
-    /// 等待指定受理输入，绝不从其他输入的轮次推断完成。
+    /// 等待指定轮次到达终态：普通轮按受理输入，SDK 续跑轮按真实 turn。
+    ///
+    /// 完成条件直接来自既有持久终态（[`Self::completed_thread_turn_by_identity`] →
+    /// `SessionReadLease::completed_turn` → archive `terminal_turns`），不以该轮是否仍在 SDK
+    /// 活动窗口、是否存在 `input_id` 或是否仍 `Running` 为门槛：新 SDK 的活动窗口只保留
+    /// Running，恢复轮结束后就离开窗口，但终态事实仍在 SQLite。
+    ///
+    /// 两个身份都先登记 archive 水位通知再查询；SDK 观察或 durable 通知到达后重查，避免 SDK
+    /// 终态已发布而 SQLite 尚未落盘时错过最后一次提交。Input 的显式丢弃与 Consumed 都不算
+    /// 执行完成；真实取消、故障与存储失败仍按原语义返回。这里不为等待创建执行 owner。
     pub(super) async fn wait_agent_turn(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::ReviewTurnIdentity,
         cancellation_token: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
-        use any_agent::thread::{ThreadLifecycle, TurnState as CoreState, input::InputState};
-        let resident = self.ensure_thread(agent_id).await?;
-        let mut snapshots = resident.handle.subscribe();
+        let agent = self.agent(agent_id).await?;
+        crate::runtime_thread_events::ensure_readable_product_thread(&*agent.summary.read().await)?;
+
+        // 先登记两个真实通知源：archive 水位（权威完成事实）与 registry 发布变化（owner 换代）。
+        let mut durable = {
+            let reader = self.session_history.read(agent_id).await?;
+            let subscription = reader.subscribe_durable().await?;
+            // 读租约只用于登记；守卫单独保留 Slot 身份，不占读锁、不持 writer。
+            reader.release();
+            subscription
+        };
+        let mut publications = self.agent_registry.subscribe_publication();
+        let mut durable_open = true;
+        let mut publications_open = true;
+        // 最近一次取到的已发布代端口；每代只在建立时读取一次原子基线。
+        let mut live = None;
         loop {
-            let snapshot = tokio::select! {
-                biased;
-                () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
-                next = snapshots.next() => next.ok_or_else(|| RuntimeError::ThreadNotFound(agent_id.to_string()))?,
-            };
-            let turn = snapshot
-                .turns
-                .iter()
-                .rev()
-                .find(|turn| turn.input_id.as_ref() == Some(input_id));
-            let input = snapshot
-                .inputs
-                .iter()
-                .find(|entry| &entry.input.id == input_id)
-                .map(|entry| &entry.state)
-                .or_else(|| {
-                    snapshot
-                        .terminal_inputs
-                        .iter()
-                        .find(|entry| &entry.id == input_id)
-                        .map(|entry| &entry.state)
+            // 1. 持久终态：Input/Turn 两类身份都直接按真实持久事实查询。
+            if let Some(history) = self
+                .completed_thread_turn_by_identity(agent_id, identity)
+                .await?
+            {
+                return Ok(ThreadWaitOutcome {
+                    last_turn: Some(history.turn),
                 });
-            if matches!(input, Some(InputState::Discarded)) && turn.is_none() {
+            }
+            // 显式丢弃是真实取消，即使当前没有 live owner 也要从持久切面识别；它不等于完成。
+            if let crate::projects::review::ReviewTurnIdentity::Input(input_id) = identity
+                && durable_input_discarded(self, agent_id, input_id).await?
+            {
                 return Err(RuntimeError::TurnCancelled);
             }
-            if turn.is_some_and(|turn| turn.state != CoreState::Running)
-                || (turn.is_none() && !matches!(input, Some(InputState::Pending)))
+
+            // 2. 取一次当前已发布代的原子视图；半装配或已撤销发布不会出现。
+            if live.is_none()
+                && let Some(observation) = self.agent_registry.observe_published(agent_id)
             {
-                let history = tokio::select! {
+                live_turn_failure(&observation.snapshot.view, identity, agent_id)?;
+                live = Some(observation);
+            }
+
+            // 3. 等下一个真实事件：取消、archive 水位前进、发布代变化或同代 SDK 快照。
+            let mut ended = false;
+            {
+                // 没有同代端口时这一支永远挂起；有端口时只跟随它自己的合并快照流。
+                let subscription = live
+                    .as_mut()
+                    .map(|observation| &mut observation.subscription);
+                let wait_snapshot = async {
+                    match subscription {
+                        Some(subscription) => subscription.next().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
                     biased;
                     () = cancellation_token.cancelled() => return Err(RuntimeError::TurnCancelled),
-                    history = self.completed_thread_turn_for_input(agent_id, input_id) => history?,
-                };
-                if let Some(history) = history {
-                    return Ok(ThreadWaitOutcome {
-                        last_turn: Some(history.turn),
-                    });
-                }
-                if turn.is_none() && input.is_none() {
-                    return Err(RuntimeError::InvalidInput(format!(
-                        "找不到已受理输入 {input_id}"
-                    )));
+                    result = durable.changed(), if durable_open => {
+                        if !result {
+                            // 写端已释放：保留已登记事实，后续只依赖 SDK 与发布变化。
+                            durable_open = false;
+                        }
+                    }
+                    result = publication_changed(&mut publications), if publications_open => {
+                        match result {
+                            // 全局发布信号只是失效通知：任何变化都要重查目标 Agent 的真实
+                            // 状态，不能按最后一次变化的身份过滤，否则会漏掉被覆盖的发布。
+                            Ok(()) => ended = true,
+                            Err(_) => publications_open = false,
+                        }
+                    }
+                    snapshot = wait_snapshot => {
+                        match snapshot {
+                            Some(snapshot) => live_turn_failure(&snapshot, identity, agent_id)?,
+                            None => ended = true,
+                        }
+                    }
                 }
             }
-            if snapshot.lifecycle == ThreadLifecycle::Closed {
-                return Err(RuntimeError::ThreadNotFound(agent_id.to_string()));
-            }
-            if thread_projection::status(&snapshot) == ThreadStatus::Faulted {
-                return Err(RuntimeError::InvalidInput(format!(
-                    "输入 {input_id} 未完成：Thread 已故障"
-                )));
+            if ended {
+                live = None;
             }
         }
     }
@@ -526,33 +559,11 @@ impl AgentRuntime {
                 | ThreadStatus::WaitingTool
                 | ThreadStatus::WaitingInteraction
                 | ThreadStatus::Cancelling
-                | ThreadStatus::Closing => continue,
+                | ThreadStatus::Closing
+                // 驻留订阅只投影 live 状态；冷态来源不会走到这里。
+                | ThreadStatus::Unobserved => continue,
             }
         }
-    }
-
-    /// 把一个驻留 Thread 的 canonical 状态投影成产品摘要与权威首帧。
-    ///
-    /// typed 累计用量来自 core 的 [`any_agent::thread::UsageSummary`]，产品摘要里不保留任何
-    /// 从旧 `thread_runtime` 或 SQLite 原始表反推的用量。
-    async fn project_agent_thread(
-        &self,
-        agent: &crate::state::AgentRecord,
-        state: &any_agent::thread::ThreadSnapshot,
-    ) -> Result<(AgentSummary, ThreadSnapshot)> {
-        let mut summary = agent.summary.read().await.clone();
-        summary.usage = thread_projection::project_usage_snapshot(
-            &state.usage_summary,
-            summary.updated_at.timestamp(),
-        );
-        summary.last_turn = self
-            .completed_thread_turn(summary.id, None)
-            .await?
-            .map(|history| history.turn);
-        let active_mcp_servers = agent.active_mcp_servers.read().await;
-        let thread = project_thread_snapshot(&summary, state, &active_mcp_servers)?;
-        summary.runtime = Some(thread.clone());
-        Ok((summary, thread))
     }
 }
 
@@ -570,6 +581,96 @@ impl ThreadWaitOutcome {
             Some(TurnState::Cancelled(_))
         )
     }
+}
+
+/// 从 SDK 实时视图解释非完成语义：显式丢弃输入、Thread 关闭与故障。
+///
+/// 终态一律由持久事实决定，这里不把“活动窗口里该轮已终态”当成完成：SDK 终态可能先于
+/// SQLite append，提前放行会漏掉最后一次提交。`Consumed` 只说明输入被消费，不是执行完成。
+fn live_turn_failure(
+    snapshot: &any_agent::thread::ThreadSnapshot,
+    identity: &crate::projects::review::ReviewTurnIdentity,
+    agent_id: AgentId,
+) -> Result<()> {
+    use crate::projects::review::ReviewTurnIdentity;
+    use any_agent::thread::{ThreadLifecycle, input::InputState};
+
+    let turn = snapshot.turns.iter().rev().find(|turn| match identity {
+        ReviewTurnIdentity::Input(input_id) => turn.input_id.as_ref() == Some(input_id),
+        ReviewTurnIdentity::Turn(turn_id) => turn.turn_id == *turn_id,
+    });
+    if let ReviewTurnIdentity::Input(input_id) = identity {
+        let input = snapshot
+            .inputs
+            .iter()
+            .find(|entry| &entry.input.id == input_id)
+            .map(|entry| &entry.state)
+            .or_else(|| {
+                snapshot
+                    .terminal_inputs
+                    .iter()
+                    .find(|entry| &entry.id == input_id)
+                    .map(|entry| &entry.state)
+            });
+        // 显式丢弃是产品取消，不是执行完成。
+        if matches!(input, Some(InputState::Discarded)) && turn.is_none() {
+            return Err(RuntimeError::TurnCancelled);
+        }
+    }
+    if snapshot.lifecycle == ThreadLifecycle::Closed {
+        return Err(RuntimeError::ThreadNotFound(agent_id.to_string()));
+    }
+    if thread_projection::status(snapshot) == ThreadStatus::Faulted {
+        return Err(RuntimeError::InvalidInput(format!(
+            "轮次 {} 未完成：Thread 已故障",
+            identity.key()
+        )));
+    }
+    Ok(())
+}
+
+/// 等待下一次发布状态变化。
+///
+/// 通道是电平触发的失效通知，不携带身份：任何变化都返回，由调用方重读目标 Agent 的真实
+/// registry 状态。按“最后一次变化的 AgentId”过滤，会在两次唤醒之间被其他 Agent 覆盖时
+/// 漏掉目标自己的发布，只能靠 feed EOF 收敛。
+async fn publication_changed(
+    publications: &mut tokio::sync::watch::Receiver<()>,
+) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+    publications.changed().await
+}
+
+/// 持久切面中该输入是否已被显式丢弃。
+///
+/// 只读 archive 最新一次提交的 SDK 快照：`Consumed` 是消费事实，不是丢弃，也不是执行完成；
+/// 没有持久切面时返回 `false`，不推断任何取消。
+async fn durable_input_discarded(
+    runtime: &AgentRuntime,
+    agent_id: AgentId,
+    input_id: &str,
+) -> Result<bool> {
+    let Some(latest) = runtime
+        .session_history
+        .read(agent_id)
+        .await?
+        .latest_export()
+        .await?
+    else {
+        return Ok(false);
+    };
+    use any_agent::thread::input::InputState;
+    let state = &latest.export.state;
+    let discarded = |state: &InputState| matches!(state, InputState::Discarded);
+    Ok(state
+        .inputs
+        .iter()
+        .find(|entry| entry.input.id == input_id)
+        .is_some_and(|entry| discarded(&entry.state))
+        || state
+            .terminal_inputs
+            .iter()
+            .find(|entry| entry.id == input_id)
+            .is_some_and(|entry| discarded(&entry.state)))
 }
 
 /// 产品消息在 [`any_agent::thread::input::ThreadInput`] 中的 payload 格式。
@@ -622,10 +723,41 @@ fn product_message_input(
 pub(crate) fn project_thread_snapshot(
     summary: &AgentSummary,
     state: &any_agent::thread::ThreadSnapshot,
-    active_mcp_servers: &[String],
+    observation: &mai_protocol::ThreadObservation,
+    active_mcp_servers: Option<&[String]>,
 ) -> Result<ThreadSnapshot> {
-    let mode = product_thread_mode(summary);
-    let (workspace_mode, workspace_path) = match summary.workspace.as_ref() {
+    let (workspace_mode, workspace_path) = product_workspace(summary);
+    let metadata = thread_projection::ThreadProjectionMetadata {
+        mode: product_thread_mode(summary),
+        workspace_mode,
+        workspace_path: &workspace_path,
+        active_mcp_servers,
+    };
+    thread_projection::project_snapshot(summary, state, observation, &metadata)
+        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+}
+
+/// 尚未建立任何 SDK 观察事实时的产品元数据快照。
+///
+/// 只使用产品自身已知的实体元数据；不调用 SDK 空快照，也不伪造 usage/interaction。
+pub(crate) fn project_uninitialized_thread_snapshot(
+    summary: &AgentSummary,
+) -> Result<ThreadSnapshot> {
+    let (workspace_mode, workspace_path) = product_workspace(summary);
+    let metadata = thread_projection::ThreadProjectionMetadata {
+        mode: product_thread_mode(summary),
+        workspace_mode,
+        workspace_path: &workspace_path,
+        active_mcp_servers: None,
+    };
+    Ok(thread_projection::project_uninitialized_snapshot(
+        summary, &metadata,
+    ))
+}
+
+/// 会话级工作区位置：child 的冻结工作区收据优先于根 Agent 的项目默认路径。
+fn product_workspace(summary: &AgentSummary) -> (mai_protocol::ThreadWorkspaceMode, String) {
+    match summary.workspace.as_ref() {
         Some(assignment) => {
             let mode = match assignment.mode {
                 mai_protocol::AgentWorkspaceMode::Worktree
@@ -647,15 +779,7 @@ pub(crate) fn project_thread_snapshot(
             mai_protocol::ThreadWorkspaceMode::Local,
             "/workspace".to_string(),
         ),
-    };
-    let metadata = thread_projection::ThreadProjectionMetadata {
-        mode,
-        workspace_mode,
-        workspace_path: &workspace_path,
-        active_mcp_servers,
-    };
-    thread_projection::project_snapshot(summary, state, &metadata)
-        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))
+    }
 }
 
 /// Review 会话使用 Review Mode，Task/Project 会话使用 Task Mode，其余使用 Simple Mode。

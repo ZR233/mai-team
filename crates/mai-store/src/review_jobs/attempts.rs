@@ -252,6 +252,56 @@ impl MaiStore {
         .await
     }
 
+    /// 绑定 SDK 续跑轮的真实 turn 身份；不写 input_id，避免把 turn 当成受理输入。
+    pub async fn bind_active_project_review_run_turn(
+        &self,
+        project_id: Uuid,
+        run_id: Uuid,
+        reviewer_agent_id: Uuid,
+        turn_id: mai_protocol::TurnId,
+    ) -> Result<()> {
+        let path = self.path.clone();
+        crate::sqlite_busy::retry_sqlite_busy(|| {
+            let path = path.clone();
+            let turn_id = turn_id.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let connection = open_review_job_connection(&path)?;
+                    let changed = connection.execute(
+                        "UPDATE project_review_runs AS run SET reviewer_agent_id = ?1,
+                         turn_id = ?2, status = 'running'
+                         WHERE run.id = ?3 AND run.project_id = ?4 AND run.finished_at IS NULL
+                         AND EXISTS (
+                             SELECT 1 FROM project_review_jobs job
+                             WHERE job.id = run.job_id AND job.active_run_id = run.id
+                             AND job.status IN
+                             ('preparing','running','submission_pending','reconciling')
+                         )",
+                        params![
+                            reviewer_agent_id.to_string(),
+                            turn_id,
+                            run_id.to_string(),
+                            project_id.to_string(),
+                        ],
+                    )?;
+                    if changed != 1 {
+                        return Err(StoreError::DataIntegrity(format!(
+                            "review run {run_id} is no longer the active unfinished attempt"
+                        )));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|error| {
+                    StoreError::InvalidConfig(format!(
+                        "review run turn update task failed: {error}"
+                    ))
+                })?
+            }
+        })
+        .await
+    }
+
     pub async fn bind_active_project_review_run_input(
         &self,
         project_id: Uuid,

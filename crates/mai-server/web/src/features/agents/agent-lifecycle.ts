@@ -17,6 +17,10 @@ export function agentCanRunThread(agent: AgentSummary, liveStatus?: ThreadStatus
     case "faulted":
     case undefined:
       return false
+    // 没有实时观察来源不等于不可运行：这只说明当前读不到 SDK 执行事实，
+    // 是否真的能开始新一轮由服务端按租约与生命周期判定。
+    case "unobserved":
+      return true
   }
 }
 

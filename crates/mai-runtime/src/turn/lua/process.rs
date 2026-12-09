@@ -9,6 +9,7 @@ use pl_tool::{
     exec::{ThreadProcessControl, saved_command_resources, saved_process_result},
     execution_domain::ThreadExecutionDomains,
 };
+use pl_tool_command::list_commands::ListCommandsArgs;
 use pl_tool_lua::{ProcessCall, ProcessError, ProcessOutput, ReadEncoding};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -50,10 +51,18 @@ impl ProcessBackend {
         .with_resources(self.resources.clone());
         let wait_lifetime = call.wait_lifetime();
         let value = match call {
-            ProcessCall::Ps { pid, domain } => {
+            ProcessCall::Ps {
+                pid,
+                domain,
+                active_only,
+            } => {
                 let domain = domain.as_deref();
                 let result = processes
-                    .ps(pid.as_deref(), domain)
+                    .ps(&ListCommandsArgs {
+                        pid: pid.clone(),
+                        domain: domain.map(str::to_owned),
+                        active_only,
+                    })
                     .await
                     .map_err(backend_error)?;
                 if pid.is_some() {
@@ -73,7 +82,7 @@ impl ProcessBackend {
                 let domain = domain.as_deref();
                 // ps 检查目录和原进程的双重授权，精确等候令牌归调用的 Lua frame。
                 processes
-                    .ps(Some(&pid), domain)
+                    .ps(&authorize_args(&pid, domain))
                     .await
                     .map_err(backend_error)?;
                 let deadline = timeout
@@ -98,7 +107,7 @@ impl ProcessBackend {
                 {
                     ProcessWait::Terminal(mut observation) => {
                         processes
-                            .ps(Some(&pid), domain)
+                            .ps(&authorize_args(&pid, domain))
                             .await
                             .map_err(backend_error)?;
                         observation.bind_domain_authorization(self.authorization.clone());
@@ -130,7 +139,7 @@ impl ProcessBackend {
                     }
                     ProcessWait::TimedOut(record) => {
                         let info = processes
-                            .ps(Some(&pid), domain)
+                            .ps(&authorize_args(&pid, domain))
                             .await
                             .map_err(backend_error)?
                             .into_iter()
@@ -142,7 +151,7 @@ impl ProcessBackend {
                                 .clone()
                                 .unwrap_or_else(|| "workspace".into()),
                             status: if info
-                                .is_some_and(|info| info.status == ProcessStatus::Starting)
+                                .is_some_and(|info| info.process.status == ProcessStatus::Starting)
                             {
                                 ProcessStatus::Starting
                             } else {
@@ -156,7 +165,7 @@ impl ProcessBackend {
             ProcessCall::Kill { pid, domain } => {
                 let domain = domain.as_deref();
                 processes
-                    .ps(Some(&pid), domain)
+                    .ps(&authorize_args(&pid, domain))
                     .await
                     .map_err(backend_error)?;
                 let cancellation = host
@@ -205,6 +214,15 @@ impl ProcessBackend {
             )?,
         };
         Ok(ProcessOutput::new(value))
+    }
+}
+
+/// 单进程授权检查：只关心该 pid 是否存在且可访问，不受活跃集合过滤影响。
+fn authorize_args(pid: &str, domain: Option<&str>) -> ListCommandsArgs {
+    ListCommandsArgs {
+        pid: Some(pid.to_owned()),
+        domain: domain.map(str::to_owned),
+        active_only: false,
     }
 }
 

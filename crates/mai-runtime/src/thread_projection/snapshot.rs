@@ -14,7 +14,8 @@ use any_agent::thread::{
 };
 use mai_protocol::HistoryFault;
 use mai_protocol::{
-    AgentSummary, Thread, ThreadRuntimeSnapshot, ThreadRuntimeUsage, ThreadSnapshot, ThreadStatus,
+    AgentSummary, Thread, ThreadObservation, ThreadRuntimeSnapshot, ThreadRuntimeUsage,
+    ThreadSnapshot, ThreadStatus,
 };
 use mai_protocol::{
     CacheUsageSummary, InteractionRequest, InteractionScope, RuntimeCostAmount,
@@ -38,34 +39,51 @@ pub(crate) struct ThreadProjectionMetadata<'a> {
     pub workspace_mode: ThreadWorkspaceMode,
     /// 会话工作区地址；mai 的 canonical 产品事实。
     pub workspace_path: &'a str,
-    /// Thread 装配时冻结的 MCP generation 所含服务。
-    pub active_mcp_servers: &'a [String],
+    /// Thread 装配时冻结的 MCP generation 所含服务；非 live 来源没有这条实时事实。
+    pub active_mcp_servers: Option<&'a [String]>,
 }
 
 /// 投影一个 Thread 的权威首帧。
 ///
-/// `state` 是该 Thread 当前驻留的 canonical 事实；`summary` 提供产品身份与元数据。`revision`
-/// 取 core 的 `commit_sequence`，`storage` 直接来自 core 的 typed 持久化状态。快照的首帧没有上
-/// 一条活动，因此不携带任何产品侧的增量水位。
+/// `observation` 是本次读取的真实来源：`live` 使用完整发布 owner 的实时字段；非 live 来源
+/// 只投影持久事实，不提供当前 active turn、transient activity 或当前 storage 诊断，也不把
+/// 保存态里的 `Closed` 生命周期当成产品归档。`revision` 取 core 的 `commit_sequence`，调用方
+/// 再用该代真实基线平移成宿主游标。
 ///
 /// # Errors
 /// 当存在 mai 无法投影的 interaction/permission 事实时返回 [`ProjectionError`]。
 pub(crate) fn project_snapshot(
     summary: &AgentSummary,
     state: &CoreThreadSnapshot,
+    observation: &ThreadObservation,
     metadata: &ThreadProjectionMetadata<'_>,
 ) -> Result<ThreadSnapshot, ProjectionError> {
     let thread_id = summary.id.to_string();
-    let thread = project_thread_metadata(summary, state, metadata);
+    let live = observation.is_live();
+    let thread = if live {
+        project_thread_metadata(summary, state, metadata)
+    } else {
+        project_unobserved_thread_metadata(summary, metadata)
+    };
     let updated_at = thread.updated_at;
-    let active_turn = project_active_turn(&thread_id, state, updated_at)?;
-    let activity = active_turn
-        .as_ref()
-        .map(|turn| super::activity::project(state, turn));
+    let (active_turn, activity, storage) = if live {
+        let active_turn = project_active_turn(&thread_id, state, updated_at)?;
+        let activity = active_turn
+            .as_ref()
+            .map(|turn| super::activity::project(state, turn));
+        (
+            active_turn,
+            activity,
+            Some(storage_state(&state.persistence)),
+        )
+    } else {
+        (None, None, None)
+    };
     Ok(ThreadSnapshot {
         schema_version: mai_protocol::THREAD_SCHEMA_VERSION,
         revision: state.commit_sequence,
         thread,
+        observation: observation.clone(),
         active_turn,
         interactions: project_interactions(&thread_id, state)?,
         runtime: Some(project_runtime(
@@ -75,8 +93,29 @@ pub(crate) fn project_snapshot(
             metadata.active_mcp_servers,
         )?),
         activity,
-        storage: Some(storage_state(&state.persistence)),
+        storage,
     })
+}
+
+/// 只有产品实体元数据、尚无任何 SDK 观察事实时的快照。
+///
+/// 没有实时 owner、没有 archive 切面、也没有 Current 时，产品只能陈述自己已知的实体与
+/// “尚未观察”。这里不构造 SDK 空快照，也不推断“从未执行”、伪造 usage 或 interaction。
+pub(crate) fn project_uninitialized_snapshot(
+    summary: &AgentSummary,
+    metadata: &ThreadProjectionMetadata<'_>,
+) -> ThreadSnapshot {
+    ThreadSnapshot {
+        schema_version: mai_protocol::THREAD_SCHEMA_VERSION,
+        revision: 0,
+        observation: ThreadObservation::Uninitialized,
+        thread: project_unobserved_thread_metadata(summary, metadata),
+        active_turn: None,
+        interactions: Vec::new(),
+        runtime: None,
+        activity: None,
+        storage: None,
+    }
 }
 
 /// 用 mai 的产品元数据和一个 canonical core 快照绑定出产品 [`Thread`]。
@@ -86,6 +125,32 @@ pub(crate) fn project_snapshot(
 pub(crate) fn project_thread_metadata(
     summary: &AgentSummary,
     state: &CoreThreadSnapshot,
+    metadata: &ThreadProjectionMetadata<'_>,
+) -> Thread {
+    thread_metadata(
+        summary,
+        status(state),
+        state.lifecycle == ThreadLifecycle::Closed,
+        metadata,
+    )
+}
+
+/// 非 live 来源的产品元数据：当前没有实时 SDK owner，状态是 `Unobserved`。
+///
+/// 保存态里的 `Closed` 只说明上一物理 owner 如何结束，不说明产品实体已归档；删除或归档
+/// 仍由产品自身约束决定，因此这里不因生命周期历史把 `archived` 置真。
+pub(crate) fn project_unobserved_thread_metadata(
+    summary: &AgentSummary,
+    metadata: &ThreadProjectionMetadata<'_>,
+) -> Thread {
+    thread_metadata(summary, ThreadStatus::Unobserved, false, metadata)
+}
+
+/// 用产品元数据与显式来源事实绑定出产品 [`Thread`]。
+fn thread_metadata(
+    summary: &AgentSummary,
+    status: ThreadStatus,
+    archived: bool,
     metadata: &ThreadProjectionMetadata<'_>,
 ) -> Thread {
     let id = summary.id.to_string();
@@ -108,11 +173,11 @@ pub(crate) fn project_thread_metadata(
             .map(|role| role.to_string())
             .unwrap_or_default(),
         agent_path: summary.name.clone(),
-        status: status(state),
+        status,
         created_at: summary.created_at.timestamp(),
         updated_at: summary.updated_at.timestamp(),
         last_user_message_at: None,
-        archived: state.lifecycle == ThreadLifecycle::Closed,
+        archived,
     }
 }
 
@@ -196,7 +261,7 @@ pub(crate) fn project_runtime(
     thread_id: &str,
     state: &CoreThreadSnapshot,
     updated_at: i64,
-    active_mcp_servers: &[String],
+    active_mcp_servers: Option<&[String]>,
 ) -> Result<ThreadRuntimeSnapshot, ProjectionError> {
     let summary: &UsageSummary = &state.usage_summary;
     let mut active_skills = state
@@ -252,7 +317,7 @@ pub(crate) fn project_runtime(
         turn_decode_millis: summary.throughput.response_millis,
         todo: None,
         active_skills: active_skills.into_iter().collect(),
-        active_mcp_servers: active_mcp_servers.to_vec(),
+        active_mcp_servers: active_mcp_servers.map(<[String]>::to_vec),
         active_lsp_servers: Vec::new(),
         progress: None,
         mcp_health: None,
@@ -529,7 +594,7 @@ mod tests {
             "thread-a",
             &state,
             1_700_000_000,
-            &["zhipu_search".to_string()],
+            Some(&["zhipu_search".to_string()]),
         )
         .expect("project runtime with current and saved Skill receipts");
 
@@ -537,6 +602,9 @@ mod tests {
             runtime.active_skills,
             vec!["project-review", "rust-code-quality"]
         );
-        assert_eq!(runtime.active_mcp_servers, vec!["zhipu_search"]);
+        assert_eq!(
+            runtime.active_mcp_servers,
+            Some(vec!["zhipu_search".into()])
+        );
     }
 }

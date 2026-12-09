@@ -4,13 +4,13 @@ impl projects::review::runs::ReviewRunSnapshotSource for AgentRuntime {
     async fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        input_id: Option<&str>,
+        identity: Option<&projects::review::ReviewTurnIdentity>,
     ) -> Result<projects::review::runs::ReviewRunSnapshot> {
         if let Some(resident) = self.resident_thread(reviewer_agent_id) {
             crate::session_history::flush_resident_history(&resident).await?;
         }
         let reader = self.session_history.read(reviewer_agent_id).await?;
-        projects::review::history::snapshot(&reader, input_id).await
+        projects::review::history::snapshot(&reader, identity).await
     }
 }
 
@@ -344,6 +344,34 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
         Ok(())
     }
 
+    async fn rebuild_project_review_context(
+        &self,
+        job_id: Uuid,
+        reviewer_id: AgentId,
+        request: projects::review::target::ProjectReviewRequest,
+    ) -> Result<Arc<projects::review::context::ProjectReviewContext>> {
+        let head_sha = request.head_sha_hint.ok_or_else(|| {
+            RuntimeError::InvalidInput(format!(
+                "review resume requires the job head for PR #{}",
+                request.pr
+            ))
+        })?;
+        let agent = AgentRuntime::agent(self.as_ref(), reviewer_id).await?;
+        let project_id = agent.summary.read().await.project_id.ok_or_else(|| {
+            RuntimeError::InvalidInput(format!("reviewer `{reviewer_id}` has no project"))
+        })?;
+        self.restore_project_review_context_from_snapshot(
+            job_id,
+            project_id,
+            projects::review::target::ResolvedProjectReviewTarget {
+                pr: request.pr,
+                head_sha,
+            },
+            reviewer_id,
+        )
+        .await
+    }
+
     async fn attached_project_review_context(
         &self,
         agent_id: AgentId,
@@ -404,10 +432,10 @@ impl projects::review::reviewer::ProjectReviewerAgentOps for Arc<AgentRuntime> {
     async fn last_turn_response(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
     ) -> Result<Option<String>> {
         Ok(self
-            .completed_thread_turn_for_input(agent_id, input_id)
+            .completed_thread_turn_by_identity(agent_id, identity)
             .await?
             .and_then(|history| last_final_text(&history.items)))
     }
@@ -578,6 +606,23 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
         .await
     }
 
+    async fn bind_project_review_run_turn(
+        &self,
+        project_id: ProjectId,
+        run_id: Uuid,
+        reviewer_agent_id: AgentId,
+        turn_id: mai_protocol::TurnId,
+    ) -> Result<()> {
+        projects::review::runs::bind_project_review_run_turn(
+            &self.deps.store,
+            project_id,
+            run_id,
+            reviewer_agent_id,
+            turn_id,
+        )
+        .await
+    }
+
     async fn finish_project_review_run(&self, request: FinishReviewRun) -> Result<()> {
         projects::review::runs::finish_project_review_run(&self.deps.store, self.as_ref(), request)
             .await
@@ -622,11 +667,11 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
         cancellation_token: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<crate::runtime_agent_api::ThreadWaitOutcome>> + Send
     {
-        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, input_id, cancellation_token)
+        AgentRuntime::wait_agent_turn(self.as_ref(), agent_id, identity, cancellation_token)
     }
 
     async fn cancel_reviewer_turn(&self, reviewer_id: AgentId, turn_id: TurnId) -> Result<()> {
@@ -638,9 +683,9 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &projects::review::ReviewTurnIdentity,
     ) -> impl std::future::Future<Output = Result<String>> + Send {
-        projects::review::reviewer::last_turn_response(self, reviewer_id, input_id)
+        projects::review::reviewer::last_turn_response(self, reviewer_id, identity)
     }
 
     async fn reviewer_target_is_stale(&self, reviewer_id: AgentId) -> Result<bool> {
@@ -663,6 +708,66 @@ impl projects::review::cycle::ProjectReviewCycleOps for Arc<AgentRuntime> {
 }
 
 impl projects::review::job_attempt::ProjectReviewJobAttemptOps for Arc<AgentRuntime> {
+    async fn saved_project_reviewer_recovery(
+        &self,
+        reviewer_id: AgentId,
+        job: &mai_protocol::ProjectReviewJobSummary,
+    ) -> Result<projects::review::job_attempt::ReviewerRecovery> {
+        let reader = self
+            .session_history
+            .read(reviewer_id)
+            .await
+            .map_err(RuntimeError::from)?;
+        let state = reader
+            .load_state()
+            .await
+            .map_err(RuntimeError::from)?;
+        let Some(state) = state.as_ref() else {
+            return Ok(projects::review::job_attempt::ReviewerRecovery::None);
+        };
+        let Some(recovery) = mai_sessions::SavedRecovery::from_state(state) else {
+            return Ok(projects::review::job_attempt::ReviewerRecovery::None);
+        };
+        let attempts = self
+            .deps
+            .store
+            .load_project_review_job_attempts(job.id, job.attempt_count)
+            .await
+            .map_err(RuntimeError::from)?;
+        // 共享 reviewer agent 的旧 checkpoint 不得被当前 Job 接管。
+        let ownership = projects::review::job_attempt::recovery_ownership(
+            job,
+            reviewer_id,
+            &attempts,
+            state,
+            &recovery,
+        );
+        if matches!(
+            ownership,
+            projects::review::job_attempt::ReviewerRecovery::Foreign { .. }
+        ) {
+            tracing::warn!(
+                %reviewer_id,
+                job_id = %job.id,
+                source_turn_id = ?recovery.point.source_turn_id,
+                "恢复点归属不明或属于其他 Job，禁止在其上重发任务"
+            );
+        }
+        Ok(ownership)
+    }
+
+    async fn resume_project_reviewer_turn(
+        &self,
+        reviewer_id: AgentId,
+        recovery: mai_sessions::SavedRecovery,
+    ) -> Result<Option<mai_protocol::TurnId>> {
+        let resident = self.ensure_thread(reviewer_id).await?;
+        Ok(self
+            .resume_saved_execution(reviewer_id, &resident, &recovery)
+            .await?
+            .map(|operation| operation.turn_id))
+    }
+
     async fn load_project_review_job(
         &self,
         project_id: ProjectId,
@@ -1327,9 +1432,17 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
             .await
     }
 
-    async fn agent_current_turn(&self, agent_id: AgentId) -> Result<Option<TurnId>> {
-        let agent = AgentRuntime::agent(self.as_ref(), agent_id).await?;
-        Ok(agent.summary.read().await.active_turn())
+    async fn reviewer_recovery_resumable(&self, agent_id: AgentId) -> bool {
+        let Ok(reader) = self.session_history.read(agent_id).await else {
+            return false;
+        };
+        let Ok(state) = reader.load_state().await else {
+            return false;
+        };
+        state
+            .as_ref()
+            .and_then(mai_sessions::SavedRecovery::from_state)
+            .is_some_and(|recovery| crate::session_continuation::resumable(&recovery))
     }
 
     fn cancel_agent_turn(

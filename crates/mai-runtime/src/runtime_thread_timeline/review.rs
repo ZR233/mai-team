@@ -26,7 +26,7 @@ pub(crate) struct ReviewTimeline {
 
 enum ReviewData {
     Waiting,
-    Live { input: String },
+    Live { identity: crate::projects::review::identity::ReviewTurnIdentity },
     Archived(ThreadTurnHistory),
     Unavailable,
 }
@@ -38,7 +38,11 @@ impl ReviewTimeline {
             run.status,
             ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
         ) {
-            return match (run.reviewer_agent_id, &run.input_id) {
+            // 续跑轮没有受理输入，live 绑定必须沿用 Run 的真实身份（输入或 SDK turn）。
+            return match (
+                run.reviewer_agent_id,
+                crate::projects::review::identity::ReviewTurnIdentity::from_run(run),
+            ) {
                 (Some(signal_thread_id), Some(_)) => {
                     ReviewTimelineBinding::Live { signal_thread_id }
                 }
@@ -69,12 +73,12 @@ impl ReviewTimeline {
                 ReviewData::Unavailable,
             ),
             ReviewTimelineBinding::Live { signal_thread_id } => {
-                let input = run.input_id.clone().expect("绑定已检查");
-                let digest = Sha256::digest(format!("{signal_thread_id}:{input}"));
+                let identity = crate::projects::review::identity::ReviewTurnIdentity::from_run(run).expect("绑定已检查");
+                let digest = Sha256::digest(format!("{signal_thread_id}:{}", identity.key()));
                 (
                     signal_thread_id,
                     format!("live-{digest:x}"),
-                    ReviewData::Live { input },
+                    ReviewData::Live { identity },
                 )
             }
             ReviewTimelineBinding::Archived => (
@@ -144,10 +148,13 @@ impl ReviewTimeline {
         let after = refresh.map(|(_, frontier)| frontier);
         let window = before.map_or(TimelineWindow::Latest, Before::window);
         match self.data {
-            ReviewData::Live { input } => {
+            ReviewData::Live { identity } => {
                 let reader = history.read(source.id).await?;
                 let events = reader.timeline_window(window).await?;
-                let turn = reader.turn_for_input(&input).await?;
+                let turn = match &identity {
+                    crate::projects::review::identity::ReviewTurnIdentity::Input(input) => reader.turn_for_input(input).await?,
+                    crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => Some(turn_id.clone()),
+                };
                 effect_page(
                     source,
                     before,
@@ -188,10 +195,13 @@ impl ReviewTimeline {
         self.check_anchor_generation(token)?;
         let anchor = Anchor::parse_detail(&self.source.anchor_scope, token)?;
         match self.data {
-            ReviewData::Live { input } if anchor.position > 0 => {
+            ReviewData::Live { identity } if anchor.position > 0 => {
                 let reader = history.read(self.source.id).await?;
                 let effect = reader.timeline_detail(anchor.sequence).await?;
-                let turn = reader.turn_for_input(&input).await?;
+                let turn = match &identity {
+                    crate::projects::review::identity::ReviewTurnIdentity::Input(input) => reader.turn_for_input(input).await?,
+                    crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => Some(turn_id.clone()),
+                };
                 if let TimelineDetailEffect::Selected(event) = effect {
                     return effect_detail(
                         &self.source,

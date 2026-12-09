@@ -1,5 +1,8 @@
 // 由 `cargo xtask generate thread-types` 从 mai-protocol 生成。
 
+// 协议 schema 版本：严格校验必须引用本常量，不得另写版本值。
+export const THREAD_SCHEMA_VERSION: number = 15;
+
 export type AgentSessionPlanConfirmationPurpose = { expectedRevision: number, operationId: string, argumentHash: string, planHash: string, };
 
 export type ApprovedThreadTool = null;
@@ -262,9 +265,19 @@ export type ThreadModeId = string;
 
 export type ThreadModelRouteSnapshot = { providerId: string, model: string, effort?: string, revision: number, available: boolean, unavailableReason?: string, };
 
-export type ThreadNotification = { "type": "threadStatusChanged", status: ThreadStatus, } | { "type": "turnStarted", turn: Turn, } | { "type": "turnUpdated", turn: Turn, } | { "type": "turnCompleted", turn: Turn, } | { "type": "interactionChanged", interaction: InteractionRequest, } | { "type": "threadRuntimeUpdated", runtime: ThreadRuntimeSnapshot, } | { "type": "activityChanged", activity: ThreadActivity | null, } | { "type": "storageChanged", storage: ThreadStorageState | null, } | { "type": "lagged", dropped: number, };
+export type ThreadNotification = { "type": "threadStatusChanged", status: ThreadStatus, } | { "type": "turnStarted", turn: Turn, } | { "type": "turnUpdated", turn: Turn, } | { "type": "turnCompleted", turn: Turn, } | { "type": "interactionChanged", interaction: InteractionRequest, } | { "type": "threadRuntimeUpdated", runtime: ThreadRuntimeSnapshot, } | { "type": "activityChanged", activity: ThreadActivity | null, } | { "type": "storageChanged", storage: ThreadStorageState | null, };
 
-export type ThreadNotificationEnvelope = { threadId: string, epoch: number, baseRevision: number, revision: number, emittedAt: number, notification: ThreadNotification, };
+export type ThreadNotificationEnvelope = { threadId: string,
+/**
+ * 生产端 SDK 运行代（`RuntimeEpoch` 的 UUID 字符串），与读取观察的 epoch 同源。
+ */
+epoch: string, baseRevision: number, revision: number, emittedAt: number,
+/**
+ * 一笔真实提交导出的全部 typed 变化；空数组是合法的空提交批次。
+ */
+changes: Array<ThreadNotification>, };
+
+export type ThreadObservation = { "kind": "live", epoch: string, durableThrough: number, } | { "kind": "durable", epoch: string, durableThrough: number, } | { "kind": "checkpoint", epoch: string, durableThrough: number, } | { "kind": "uninitialized" };
 
 export type ThreadRawItem = { payloads: Array<ThreadRawPayload>, notice: string, recordedAt: number, };
 
@@ -276,7 +289,11 @@ export type ThreadRuntimeSnapshot = { threadId: string, modelRoute?: ThreadModel
 /**
  * 当前推理尝试的临时用量。持久累计值见 `usage`。
  */
-liveUsage?: ThreadRuntimeLiveUsage, turnCompletionTokens: number, turnDecodeMillis: number, todo?: TodoListSnapshot, activeSkills: Array<string>, activeMcpServers: Array<string>, activeLspServers: Array<string>, progress?: string, mcpHealth?: McpHealthSnapshot, workflow?: WorkflowRuntimeSnapshot, updatedAt: number, };
+liveUsage?: ThreadRuntimeLiveUsage, turnCompletionTokens: number, turnDecodeMillis: number, todo?: TodoListSnapshot, activeSkills: Array<string>,
+/**
+ * live 来源下空数组表示已确认没有活动连接；非 live 来源缺失表示未知。
+ */
+activeMcpServers?: Array<string>, activeLspServers: Array<string>, progress?: string, mcpHealth?: McpHealthSnapshot, workflow?: WorkflowRuntimeSnapshot, updatedAt: number, };
 
 export type ThreadRuntimeUsage = { hasIncompleteUsage: boolean, model: string, contextWindow?: number, latestContextTokens: number, promptTokens: number, completionTokens: number, cachedPromptTokens: number, cacheWriteTokens: number, reasoningTokens: number, inferenceCount: number, totalTokens: number, cacheUsage: CacheUsageSummary, estimatedCosts?: Array<RuntimeCostAmount>, estimatedCacheSavings?: Array<RuntimeCostAmount>, hasUnpricedUsage: boolean, promptGeneration?: number, promptCachePolicy?: string, prefixChangedReason?: PromptPrefixChangedReason, updatedAt: number, };
 
@@ -284,7 +301,11 @@ export type ThreadRuntimeUsageState = "live" | "authoritative";
 
 export type ThreadSkillItem = { activation: SkillActivation, };
 
-export type ThreadSnapshot = { schemaVersion: number, revision: number, thread: Thread, activeTurn?: Turn, interactions: Array<InteractionRequest>, runtime?: ThreadRuntimeSnapshot,
+export type ThreadSnapshot = { schemaVersion: number, revision: number, thread: Thread,
+/**
+ * 本次观察的真实来源与持久水位；消费方不得据缺失值推断执行状态。
+ */
+observation: ThreadObservation, activeTurn?: Turn, interactions: Array<InteractionRequest>, runtime?: ThreadRuntimeSnapshot,
 /**
  * 当前执行活动的摘要，空值表示没有活动。
  */
@@ -294,7 +315,7 @@ activity?: ThreadActivity,
  */
 storage?: ThreadStorageState, };
 
-export type ThreadStatus = "idle" | "queued" | "running" | "waitingTool" | "waitingInteraction" | "cancelling" | "closing" | "closed" | "faulted";
+export type ThreadStatus = "idle" | "queued" | "running" | "waitingTool" | "waitingInteraction" | "cancelling" | "closing" | "closed" | "faulted" | "unobserved";
 
 export type ThreadStorageExecution = "running" | "pausing" | "paused";
 

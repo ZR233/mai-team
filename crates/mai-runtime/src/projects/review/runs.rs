@@ -18,7 +18,7 @@ pub(crate) trait ReviewRunSnapshotSource: Send + Sync {
     fn snapshot(
         &self,
         reviewer_agent_id: AgentId,
-        input_id: Option<&str>,
+        identity: Option<&super::identity::ReviewTurnIdentity>,
     ) -> impl Future<Output = Result<ReviewRunSnapshot>> + Send;
 }
 
@@ -157,6 +157,20 @@ pub(crate) async fn bind_project_review_run_input(
     Ok(())
 }
 
+/// 绑定续跑 attempt 的真实 SDK turn 身份；不写 input_id，避免把 turn 当作受理输入。
+pub(crate) async fn bind_project_review_run_turn(
+    store: &MaiStore,
+    project_id: ProjectId,
+    run_id: Uuid,
+    reviewer_agent_id: AgentId,
+    turn_id: mai_protocol::TurnId,
+) -> Result<()> {
+    store
+        .bind_active_project_review_run_turn(project_id, run_id, reviewer_agent_id, turn_id)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn finish_project_review_run(
     store: &MaiStore,
     snapshot_source: &impl ReviewRunSnapshotSource,
@@ -210,25 +224,42 @@ async fn finish_project_review_run_at(
     let reviewer_agent_id = request
         .reviewer_agent_id
         .or(existing.summary.reviewer_agent_id);
-    let input_id = existing.summary.accepted_input_id().map(str::to_owned);
+    let identity = super::identity::ReviewTurnIdentity::from_run(&existing.summary);
+    // 身份是唯一事实来源：收尾只保留绑定阶段真实写入的受理输入，绝不从 turn 列回推。
+    let input_id = existing.summary.input_id.clone();
     let known_turn_id = existing
         .summary
         .input_id
         .as_ref()
-        .and(existing.summary.turn_id);
-    // 仅旧格式能把完整查询无结果判为永久缺失；新输入可能仍在提交恢复中。
-    let isolate_legacy = !matches!(mode, ReviewRunFinalizationMode::ActiveAttempt)
-        && (existing.summary.input_id.is_none() && input_id.is_some()
-            || existing.summary.history_status
-                == mai_protocol::ProjectReviewHistoryStatus::PlV2Archived);
-    let snapshot_result = if let Some(reviewer_agent_id) = reviewer_agent_id {
+        .and(existing.summary.turn_id.clone());
+    use mai_protocol::ProjectReviewHistoryStatus;
+    let mut snapshot_result = if let Some(reviewer_agent_id) = reviewer_agent_id {
         snapshot_source
-            .snapshot(reviewer_agent_id, input_id.as_deref())
+            .snapshot(reviewer_agent_id, identity.as_ref())
             .await
     } else {
         Ok(ReviewRunSnapshot::default())
     };
-    use mai_protocol::ProjectReviewHistoryStatus;
+    // 旧格式只认归档证据：turn 列存旧受理输入时，按 turn 查不到、按该值当输入能查到。
+    // input_id 为空本身不是证据——新续跑行同样为空。
+    let mut isolate_legacy =
+        existing.summary.history_status == ProjectReviewHistoryStatus::PlV2Archived;
+    if !matches!(mode, ReviewRunFinalizationMode::ActiveAttempt)
+        && !isolate_legacy
+        && existing.summary.input_id.is_none()
+        && let (Some(reviewer_agent_id), Some(turn_column)) =
+            (reviewer_agent_id, existing.summary.turn_id.as_deref())
+        && let Some(archived) = confirm_legacy_input_identity(
+            snapshot_source,
+            reviewer_agent_id,
+            &snapshot_result,
+            turn_column,
+        )
+        .await
+    {
+        isolate_legacy = true;
+        snapshot_result = Ok(archived);
+    }
     let mut diagnostic = None;
     let mut snapshot = match snapshot_result {
         Ok(snapshot) => snapshot,
@@ -238,7 +269,7 @@ async fn finish_project_review_run_at(
         }
         Err(error) => return Err(error),
     };
-    if reviewer_agent_id.is_some() && input_id.is_some() && snapshot.history.is_none() {
+    if reviewer_agent_id.is_some() && identity.is_some() && snapshot.history.is_none() {
         let never_started = snapshot.history_status == ProjectReviewHistoryStatus::NotStarted;
         if !never_started || request.status == ProjectReviewRunStatus::Succeeded {
             if !isolate_legacy {
@@ -308,6 +339,30 @@ async fn finish_project_review_run_at(
         }
     }
     Ok(())
+}
+
+/// 旧格式确认：只有归档能以输入身份读出该轮次时，才把 turn 列的值当作旧的受理输入。
+async fn confirm_legacy_input_identity(
+    snapshot_source: &impl ReviewRunSnapshotSource,
+    reviewer_agent_id: AgentId,
+    primary: &Result<ReviewRunSnapshot>,
+    turn_column: &str,
+) -> Option<ReviewRunSnapshot> {
+    let turn_missing = match primary {
+        Ok(snapshot) => snapshot.history.is_none(),
+        Err(error) => permanent_history_error(error),
+    };
+    if !turn_missing {
+        return None;
+    }
+    let legacy = super::identity::ReviewTurnIdentity::Input(turn_column.to_owned());
+    match snapshot_source
+        .snapshot(reviewer_agent_id, Some(&legacy))
+        .await
+    {
+        Ok(snapshot) if snapshot.history.is_some() => Some(snapshot),
+        _ => None,
+    }
 }
 
 // 只隔离确定的数据错误。忙、I/O、尚未发布的写入或历史 flush 失败仍由 worker 重试。
@@ -493,7 +548,7 @@ mod tests {
         async fn snapshot(
             &self,
             _reviewer_agent_id: AgentId,
-            _turn_id: Option<&str>,
+            _identity: Option<&crate::projects::review::identity::ReviewTurnIdentity>,
         ) -> Result<ReviewRunSnapshot> {
             Ok(self.snapshot.clone())
         }
@@ -532,37 +587,21 @@ mod tests {
         let missing_history = FixedSnapshotSource {
             snapshot: ReviewRunSnapshot::default(),
         };
-        assert_eq!(
+        // input_id 为空且历史缺失的行无法证明是旧格式：如实报错供调查，
+        // 不再降级为 Unavailable 隔离，也不把 turn 列的值回填成受理输入。
+        let recovery =
             recover_expired_terminal_project_review_runs(&store, &missing_history, project_id, now)
-                .await
-                .unwrap(),
-            1
-        );
-        let recovered = store
+                .await;
+        assert!(recovery.is_err(), "无法证明的旧行必须报错而不是隔离");
+        let untouched = store
             .load_project_review_run(project_id, legacy.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (
-                recovered.summary.status.clone(),
-                recovered.summary.history_status,
-                recovered.summary.accepted_input_id()
-            ),
-            (
-                ProjectReviewRunStatus::Succeeded,
-                mai_protocol::ProjectReviewHistoryStatus::Unavailable,
-                Some(legacy_input)
-            )
+            (untouched.summary.finished_at, untouched.summary.input_id),
+            (None, None)
         );
-        assert!(
-            recovered
-                .summary
-                .error
-                .unwrap()
-                .contains("规范 Thread 历史缺失")
-        );
-        assert_eq!(recovered.history, None);
         store
             .recover_expired_project_review_jobs(project_id, now)
             .await

@@ -1,6 +1,14 @@
 import { memo, useMemo } from "react"
 
-import type { ThreadActivity, ThreadItem, ThreadSnapshot, ThreadStatus, Turn } from "@/events/thread-events.generated"
+import type {
+  ThreadActivity,
+  ThreadItem,
+  ThreadObservation,
+  ThreadSnapshot,
+  ThreadStatus,
+  Turn,
+} from "@/events/thread-events.generated"
+import { isLiveThreadStatus, observationNotice } from "@/events/thread-observation"
 
 import { TimelineMessage } from "./timeline-message"
 import { ThreadActivityRow } from "./thread-activity-row"
@@ -10,7 +18,7 @@ import { WorkGroupView, WorkMemberView } from "./work-group"
 
 export function ThreadTimeline({ snapshot, items }: { snapshot: ThreadSnapshot | null; items: ThreadItem[] }) {
   return <TimelineEntriesView items={items} activeTurn={snapshot?.activeTurn} progress={snapshot?.runtime?.progress}
-    status={snapshot?.thread.status} activity={snapshot?.activity} />
+    status={snapshot?.thread.status} activity={snapshot?.activity} observation={snapshot?.observation} />
 }
 
 interface LiveProps {
@@ -18,6 +26,7 @@ interface LiveProps {
   progress?: string
   status?: ThreadStatus
   activity?: ThreadActivity
+  observation?: ThreadObservation
 }
 
 export function TimelineEntriesView({ items, ...live }: LiveProps & { items: ThreadItem[] }) {
@@ -25,7 +34,7 @@ export function TimelineEntriesView({ items, ...live }: LiveProps & { items: Thr
   return <TimelineProjectionView entries={entries} {...live} />
 }
 
-export function TimelineProjectionView({ entries, activeTurn, progress, status, activity }: LiveProps & { entries: TimelineEntry[] }) {
+export function TimelineProjectionView({ entries, activeTurn, progress, status, activity, observation }: LiveProps & { entries: TimelineEntry[] }) {
   const visibleCallIds = useMemo(() => {
     const ids = new Set<string>()
     for (const entry of entries) {
@@ -46,8 +55,11 @@ export function TimelineProjectionView({ entries, activeTurn, progress, status, 
     }
     return ids
   }, [entries])
-  const live = Boolean(activity || activeTurn?.state.kind === "running" || (status && !["idle", "closed", "faulted"].includes(status)))
-  if (!entries.length && !live) return <p className="py-12 text-center text-sm text-muted-foreground">No Thread activity yet.</p>
+  const live = Boolean(activity || activeTurn?.state.kind === "running" || (status && isLiveThreadStatus(status)))
+  if (!entries.length && !live) {
+    const notice = observation ? observationNotice(observation) : null
+    return <p className="py-12 text-center text-sm text-muted-foreground">{notice ?? "No Thread activity yet."}</p>
+  }
   return <div role="feed" aria-label="Conversation timeline" className="mx-auto flex w-full min-w-0 max-w-4xl flex-col gap-3 py-5">
     <TimelineHistory entries={entries} />
     {live && <ThreadActivityRow turn={activeTurn} progress={progress} status={status} activity={activity} visibleCallIds={visibleCallIds} />}

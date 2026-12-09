@@ -1,10 +1,12 @@
-//! 显式、离线、只产出独立候选的 v3→v4 维护入口。正常读写从不调用本模块。
+//! 会话格式的显式离线维护入口。正常读写从不调用本模块。
 //!
 //! 输入必须是静止快照。仅覆盖固定基线已验证的结构化资源、纯文本和 JSON 参数。
 //! 计费账本与历史归档在同一个候选内发布；未知旧格式明确失败，不输出半成品。
 
 mod archive;
 mod billing;
+#[cfg(target_os = "linux")]
+mod billing_handoff;
 mod json;
 mod references;
 mod sessions;
@@ -19,6 +21,8 @@ use std::{
 use uuid::Uuid;
 
 use crate::{Result, SessionStoreError, layout::LAYOUT};
+#[cfg(target_os = "linux")]
+pub use billing_handoff::{BillingHandoff, BillingHandoffDirection, handoff_billing};
 use references::Resources;
 pub use sessions::SessionReport;
 

@@ -65,6 +65,14 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
         context: Arc<ProjectReviewContext>,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// 重启后按持久 Job/快照事实重建冻结上下文；只读存活快照，不创建不清理。
+    fn rebuild_project_review_context(
+        &self,
+        job_id: Uuid,
+        reviewer_id: AgentId,
+        request: ProjectReviewRequest,
+    ) -> impl Future<Output = Result<Arc<ProjectReviewContext>>> + Send;
+
     fn attached_project_review_context(
         &self,
         agent_id: AgentId,
@@ -99,7 +107,7 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
     fn last_turn_response(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::identity::ReviewTurnIdentity,
     ) -> impl Future<Output = Result<Option<String>>> + Send;
 }
 
@@ -296,13 +304,11 @@ pub(crate) async fn resume_project_reviewer(
             project_revision: context.project_revision.clone(),
         });
     }
-    let project_revision = ops
-        .sync_project_repository_for_review(project_id, target.clone())
-        .await?;
+    // 重启后进程内上下文必空：按持久 Job/快照事实重建，只读存活快照，
+    // 不 `rm -rf`、不重克隆、不用 fresh 镜像替代原收据；缺快照直接失败并保留现场。
     let context = ops
-        .create_project_review_context(project_id, job_id, target, project_revision)
+        .rebuild_project_review_context(job_id, reviewer_id, request)
         .await?;
-    // 冻结工作区由 Job 持有。附加失败时保留现有容器挂载和下次恢复所需的目录。
     ops.attach_project_review_context(reviewer_id, Arc::clone(&context))
         .await?;
     ops.ensure_project_reviewer_container(reviewer_id, Arc::clone(&context))
@@ -354,9 +360,9 @@ pub(crate) async fn start_reviewer_turn(
 pub(crate) async fn last_turn_response(
     ops: &impl ProjectReviewerAgentOps,
     reviewer_id: AgentId,
-    input_id: &mai_protocol::InputId,
+    identity: &crate::projects::review::identity::ReviewTurnIdentity,
 ) -> Result<String> {
-    ops.last_turn_response(reviewer_id, input_id)
+    ops.last_turn_response(reviewer_id, identity)
         .await?
         .ok_or_else(|| {
             RuntimeError::InvalidInput("reviewer did not return a final response".to_string())
@@ -567,6 +573,16 @@ mod tests {
             Ok(())
         }
 
+        async fn rebuild_project_review_context(
+            &self,
+            _job_id: Uuid,
+            _reviewer_id: mai_protocol::AgentId,
+            _request: ProjectReviewRequest,
+        ) -> Result<Arc<ProjectReviewContext>> {
+            self.operations.lock().await.push("rebuild_context");
+            Ok(Arc::clone(&self.context))
+        }
+
         async fn attached_project_review_context(
             &self,
             _agent_id: mai_protocol::AgentId,
@@ -618,7 +634,7 @@ mod tests {
         async fn last_turn_response(
             &self,
             _agent_id: mai_protocol::AgentId,
-            _input_id: &mai_protocol::InputId,
+            _identity: &crate::projects::review::identity::ReviewTurnIdentity,
         ) -> Result<Option<String>> {
             Ok(None)
         }

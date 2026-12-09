@@ -69,15 +69,19 @@ pub(crate) async fn repair_project_review_singleton<Ops: ProjectReviewWorkerOps>
     let reviewer_count = snapshot.reviewers.len();
     let active_run_count = snapshot.active_runs.len();
 
+    // 启动清理只结束旧 Run，不得取消仍可接管的 SDK 冷恢复点；真实取消仍按精确身份处理。
     let preserved_reviewer_cancelled_turn_count = match keep_reviewer_id {
-        Some(reviewer_id) if !reason.preserves_active_run() => {
-            cancel_project_reviewer_turn(ops, project_id, reviewer_id).await
+        Some(reviewer_id)
+            if !reason.preserves_active_run()
+                && !ops.reviewer_recovery_resumable(reviewer_id).await =>
+        {
+            cancel_project_reviewer_turn(ops, project_id, reviewer_id).await?
         }
         Some(_) | None => 0,
     };
     let mut cancelled_turn_count = preserved_reviewer_cancelled_turn_count;
     for &reviewer_id in &reviewer_ids_to_delete {
-        cancelled_turn_count += cancel_project_reviewer_turn(ops, project_id, reviewer_id).await;
+        cancelled_turn_count += cancel_project_reviewer_turn(ops, project_id, reviewer_id).await?;
     }
     let cancelled_run_count =
         cancel_project_review_runs(ops, project_id, runs_to_cancel, reason.interrupted_error())
@@ -257,24 +261,23 @@ async fn cancel_project_reviewer_turn<Ops: ProjectReviewWorkerOps>(
     ops: &Ops,
     project_id: ProjectId,
     reviewer_id: AgentId,
-) -> usize {
+) -> Result<usize> {
+    // 只按该 reviewer 活动 Run 的真实身份取消：输入取消该输入，续跑轮取消该 turn。
+    // 没有身份时幂等结束，不去停“当前轮次”，避免误杀后续 Job。
     let identity = match ops.load_active_project_review_runs(project_id).await {
         Ok(runs) => runs
             .into_iter()
             .find(|run| run.reviewer_agent_id == Some(reviewer_id))
-            .and_then(|run| run.accepted_input_id().map(str::to_owned)),
+            .and_then(|run| crate::projects::review::identity::ReviewTurnIdentity::from_run(&run)),
         Err(error) => {
-            tracing::warn!(%project_id, %reviewer_id, %error, "无法确认待取消的审查输入");
-            return 0;
+            tracing::warn!(%project_id, %reviewer_id, %error, "无法确认待取消的审查身份");
+            return Ok(0);
         }
     };
-    let target = match identity {
-        Some(id) => Ok(Some(id)),
-        None => ops.agent_current_turn(reviewer_id).await,
-    };
+    let target = identity.map(|identity| identity.key().to_owned());
     match target {
-        Ok(Some(turn_id)) => match ops.cancel_agent_turn(reviewer_id, turn_id.clone()).await {
-            Ok(()) => 1,
+        Some(turn_id) => match ops.cancel_agent_turn(reviewer_id, turn_id.clone()).await {
+            Ok(()) => Ok(1),
             Err(err) => {
                 tracing::warn!(
                     project_id = %project_id,
@@ -282,18 +285,11 @@ async fn cancel_project_reviewer_turn<Ops: ProjectReviewWorkerOps>(
                     turn_id = %turn_id,
                     "failed to cancel stale project reviewer turn during singleton repair: {err}"
                 );
-                0
+                // 装配失败不得伪装成已取消。
+                return Err(err);
             }
         },
-        Ok(None) => 0,
-        Err(err) => {
-            tracing::warn!(
-                project_id = %project_id,
-                reviewer_id = %reviewer_id,
-                "failed to read stale project reviewer turn during singleton repair: {err}"
-            );
-            0
-        }
+        None => Ok(0),
     }
 }
 

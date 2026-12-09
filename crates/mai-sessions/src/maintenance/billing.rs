@@ -135,7 +135,7 @@ fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 
 type Schema = Vec<(String, String, Option<String>)>;
 
-fn schema(db: &Connection) -> Result<Schema> {
+pub(super) fn schema(db: &Connection) -> Result<Schema> {
     let mut query = db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name")?;
     Ok(query
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?

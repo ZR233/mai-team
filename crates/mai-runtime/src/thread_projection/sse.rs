@@ -2,30 +2,31 @@
 
 use std::collections::HashMap;
 
-use mai_protocol::{ThreadNotification, ThreadNotificationEnvelope, ThreadSnapshot, Turn};
+use mai_protocol::{ThreadNotification, ThreadNotificationEnvelope, ThreadSnapshot};
 
 use crate::{Result, RuntimeError};
 
 /// 产品通知封套的所有权与序号校验。
 ///
-/// 校验与产品客户端一致：Thread 身份必须匹配、epoch 必须稳定、水位必须严格逐帧 +1。任何不一致
-/// 都表示订阅会拼出一个有洞的视图，因此直接失败而不是继续降级。
+/// 校验与产品客户端一致：Thread 身份必须匹配、同一来源 epoch 内水位必须严格逐帧 +1。任何
+/// 不一致都表示订阅会拼出一个有洞的视图，因此直接失败而不是继续降级。来源或 epoch 变化时
+/// 服务端先发完整 Snapshot 重建基线，该快照会重置本校验器；同一连接内允许出现多帧快照。
 #[derive(Debug, Default)]
 pub(crate) struct ThreadUpdateValidator {
-    epoch: Option<u64>,
+    epoch: Option<String>,
     revision: Option<u64>,
 }
 
 impl ThreadUpdateValidator {
-    /// 校验权威首帧，并用它的 revision 播下通知水位。
+    /// 接受一帧权威快照，并用它的 revision 重播通知水位。
+    ///
+    /// 快照既可以是首帧，也可以是来源/epoch 变化后的基线替换；两种情况都重置 epoch 与
+    /// 通知水位，后续通知从这帧 revision 连续递增。
     pub(crate) fn validate_snapshot(
         &mut self,
         thread_id: &str,
         snapshot: &ThreadSnapshot,
     ) -> Result<()> {
-        if self.revision.is_some() {
-            return invalid_thread_update("subscription emitted more than one snapshot");
-        }
         if snapshot.thread.id != thread_id {
             return invalid_thread_update(format!(
                 "snapshot belongs to {}, expected {thread_id}",
@@ -39,11 +40,12 @@ impl ThreadUpdateValidator {
         {
             return invalid_thread_update("snapshot active Turn crossed Thread ownership");
         }
+        self.epoch = None;
         self.revision = Some(snapshot.revision);
         Ok(())
     }
 
-    /// 校验一条出站通知封套的 Thread 身份、epoch 与连续水位。
+    /// 校验一个出站批次的 Thread 身份、epoch、提交连续性与全部变化所有权。
     pub(crate) fn validate_notification(
         &mut self,
         thread_id: &str,
@@ -55,15 +57,9 @@ impl ThreadUpdateValidator {
                 envelope.thread_id
             ));
         }
-        if matches!(envelope.notification, ThreadNotification::Lagged { .. }) {
-            // lagged 帧携带新的 epoch 与水位，客户端据此重同步而不是继续拼接。
-            self.epoch = Some(envelope.epoch);
-            self.revision = Some(envelope.revision);
-            return Ok(());
-        }
-        match self.epoch {
-            None => self.epoch = Some(envelope.epoch),
-            Some(epoch) if epoch == envelope.epoch => {}
+        match &self.epoch {
+            None => self.epoch = Some(envelope.epoch.clone()),
+            Some(epoch) if epoch == &envelope.epoch => {}
             Some(epoch) => {
                 return invalid_thread_update(format!(
                     "epoch changed from {epoch} to {}",
@@ -77,13 +73,23 @@ impl ThreadUpdateValidator {
             .ok_or_else(|| {
                 RuntimeError::InvalidInput("notification arrived before snapshot".to_string())
             })?;
+        let projected = self.revision.expect("已经建立通知水位");
+        if envelope.base_revision != projected {
+            return invalid_thread_update(format!(
+                "批次基线不是上一已投影提交切点：expected {projected}, got {}",
+                envelope.base_revision
+            ));
+        }
         if envelope.revision != expected {
             return invalid_thread_update(format!(
-                "Thread revision gap: expected {expected}, got {}",
+                "真实提交切点不连续：expected {expected}, got {}",
                 envelope.revision
             ));
         }
-        self.validate_ownership(thread_id, &envelope.notification)?;
+        // 整批先校验再发布：任一变化不合法都不允许部分生效。
+        for change in &envelope.changes {
+            self.validate_ownership(thread_id, change)?;
+        }
         self.revision = Some(envelope.revision);
         Ok(())
     }
@@ -112,22 +118,20 @@ impl ThreadUpdateValidator {
             }
             ThreadNotification::ThreadStatusChanged { .. }
             | ThreadNotification::ActivityChanged { .. }
-            | ThreadNotification::StorageChanged { .. }
-            | ThreadNotification::Lagged { .. } => {}
+            | ThreadNotification::StorageChanged { .. } => {}
         }
         Ok(())
     }
 }
 
-/// 由相邻两帧权威快照推导 typed 通知。
+/// 由相邻两帧权威快照推导一笔提交的 typed 变化。
 ///
 /// 只投影 snapshot 本身能确定的事实：Turn 生命周期、interaction、runtime、storage 与 activity。
-/// 已经提交的终态 Turn 不在快照里，由调用方从 effect window 补齐后传入 `terminal_turn`；缺失时
-/// 不生成 `TurnCompleted`，绝不把一个运行中的 Turn 冒充成终态。
+/// 已经提交的终态 Turn 不在快照里，由调用方从该笔 SDK 提交 `effect.turn` 的真实非 Running
+/// 记录补成 `TurnCompleted`；这里绝不把活动轮为空推导成完成，也不把运行中的 Turn 冒充终态。
 pub(crate) fn project_notifications(
     previous: &ThreadSnapshot,
     next: &ThreadSnapshot,
-    terminal_turn: Option<&Turn>,
 ) -> Vec<ThreadNotification> {
     let mut notifications = Vec::new();
     if previous.thread.status != next.thread.status {
@@ -139,34 +143,20 @@ pub(crate) fn project_notifications(
         (None, Some(turn)) => {
             notifications.push(ThreadNotification::TurnStarted { turn: turn.clone() })
         }
-        (Some(before), Some(after)) => {
-            if before.id != after.id {
-                if let Some(turn) = terminal_turn.filter(|turn| turn.id == before.id) {
-                    notifications.push(ThreadNotification::TurnCompleted { turn: turn.clone() });
-                }
-                notifications.push(ThreadNotification::TurnStarted {
-                    turn: after.clone(),
-                });
-            } else if before != after {
+        (Some(before), Some(after)) if before.id == after.id => {
+            if before != after {
                 notifications.push(ThreadNotification::TurnUpdated {
                     turn: after.clone(),
                 });
             }
         }
-        (Some(before), None) => {
-            if let Some(turn) = terminal_turn.filter(|turn| turn.id == before.id) {
-                notifications.push(ThreadNotification::TurnCompleted { turn: turn.clone() });
-            }
+        (Some(_), Some(after)) => {
+            notifications.push(ThreadNotification::TurnStarted {
+                turn: after.clone(),
+            });
         }
+        (Some(_), None) => {}
         (None, None) => {}
-    }
-    if let Some(turn) = terminal_turn
-        && previous
-            .active_turn
-            .as_ref()
-            .is_none_or(|active| active.id != turn.id)
-    {
-        notifications.insert(0, ThreadNotification::TurnCompleted { turn: turn.clone() });
     }
 
     let known = previous

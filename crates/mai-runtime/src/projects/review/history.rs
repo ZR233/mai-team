@@ -7,7 +7,10 @@ use any_agent::thread::{
 use mai_protocol::ProjectReviewHistoryStatus;
 use mai_sessions::{HistoryEffect, HistoryQuery, SessionReadLease, SessionStoreError};
 
-use super::runs::ReviewRunSnapshot;
+use super::{
+    identity::{ReviewTurnIdentity, archived_turn_matches},
+    runs::ReviewRunSnapshot,
+};
 use crate::{
     Result,
     session_history::{EffectWindow, effects_before},
@@ -16,7 +19,7 @@ use crate::{
 
 pub(crate) async fn snapshot(
     reader: &SessionReadLease,
-    input: Option<&str>,
+    identity: Option<&ReviewTurnIdentity>,
 ) -> Result<ReviewRunSnapshot> {
     let thread = reader.agent_id().to_string();
     let mut effects = Vec::new();
@@ -30,19 +33,39 @@ pub(crate) async fn snapshot(
             },
         )
         .await?;
-        let reached_input = input.is_some_and(|id| page.effects.iter().any(|event| {
-            event.effect.inputs.iter().any(|change| matches!(change, InputChange::Accepted(record) if record.input.id == id))
-        }));
         effects.extend(page.effects);
+        // Input 身份回到受理输入所在页；Turn 身份回到该 turn 的首帧（Running）。
+        // 只看最新一页会让长轮次被截断、也会漏掉不在最新页的终态。
+        let reached_identity = match identity {
+            Some(ReviewTurnIdentity::Input(id)) => effects.iter().any(|event| {
+                event.effect.inputs.iter().any(|change| {
+                    matches!(change, InputChange::Accepted(record) if record.input.id == *id)
+                })
+            }),
+            Some(ReviewTurnIdentity::Turn(id)) => {
+                effects.iter().any(|event| {
+                    event.effect.turn.as_ref().is_some_and(|turn| {
+                        turn.turn_id == *id && turn.state == TurnState::Running
+                    })
+                }) || page.next_before_sequence.is_none()
+            }
+            None => false,
+        };
         // 先用 Run 已绑定的 input 找到确切终态轮次，不为每一页重复解码所有候选轮次。
         let terminal = effects.iter().find_map(|event| {
             event.effect.turn.as_ref().filter(|turn| {
                 turn.state != TurnState::Running
-                    && input.is_some_and(|id| turn.input_id.as_deref() == Some(id))
+                    && identity.is_some_and(|identity| {
+                        archived_turn_matches(
+                            identity,
+                            &turn.turn_id,
+                            turn.input_id.as_deref(),
+                        )
+                    })
             })
         });
         if let Some(record) = terminal
-            && (reached_input
+            && (reached_identity
                 || page.next_before_sequence.is_none()
                 || effects.iter().any(|event| {
                     event.effect.turn.as_ref().is_some_and(|turn| {
@@ -54,11 +77,11 @@ pub(crate) async fn snapshot(
                 .map_err(|error| SessionStoreError::Invalid(error.to_string()))?;
         }
         match page.next_before_sequence {
-            Some(next) if input.is_some() && !reached_input => before_sequence = Some(next),
+            Some(next) if identity.is_some() && !reached_identity => before_sequence = Some(next),
             _ => break None,
         }
     };
-    let history_status = if input.is_some_and(|id| accepted_without_turn(&effects, id)) {
+    let history_status = if matches!(identity, Some(ReviewTurnIdentity::Input(id)) if accepted_without_turn(&effects, id)) {
         ProjectReviewHistoryStatus::NotStarted
     } else {
         ProjectReviewHistoryStatus::Available
@@ -221,7 +244,7 @@ mod tests {
             reader.history(query).await,
             Err(SessionStoreError::Json(_))
         ));
-        let actual = snapshot(&reader, Some("review-input")).await.unwrap();
+        let actual = snapshot(&reader, Some(&crate::projects::review::identity::ReviewTurnIdentity::Input("review-input".to_owned()))).await.unwrap();
         assert_eq!(
             (actual.usage, actual.history, actual.history_status),
             (
@@ -240,7 +263,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            snapshot(&reader, Some("review-input")).await,
+            snapshot(&reader, Some(&crate::projects::review::identity::ReviewTurnIdentity::Input("review-input".to_owned()))).await,
             Err(RuntimeError::SessionStore(SessionStoreError::Invalid(_)))
         ));
     }

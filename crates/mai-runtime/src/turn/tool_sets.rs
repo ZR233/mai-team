@@ -6,7 +6,7 @@ use any_agent::{
         CallContext, Registration, ToolCallPolicy, ToolError, ToolOutput, prepare_native_tool,
         prepare_registration,
     },
-    control::{discover_tools, request_user_input, task_control},
+    control::{discover_tools, end_turn, request_user_input, task_control, wait},
     model::ToolPresentationContract,
     tool::opaque::{RuntimeTool, ToolExposure},
 };
@@ -25,6 +25,10 @@ pub(crate) fn control_registrations(summary: &AgentSummary) -> Result<Vec<Regist
             )),
             task_control::register()?
                 .with_presentation_contract(ToolPresentationContract::new("builtin.task@1")),
+            wait::register()?
+                .with_presentation_contract(ToolPresentationContract::new("builtin.wait@1")),
+            end_turn::register()?
+                .with_presentation_contract(ToolPresentationContract::new("builtin.end_turn@1")),
         ];
         if summary.review_run_id.is_some() {
             for kind in SessionNoteToolKind::all() {
@@ -88,6 +92,9 @@ pub(crate) fn fixture_controls() -> Vec<Registration> {
     vec![
         discover_tools::register().unwrap(),
         task_control::register().unwrap(),
+        // 与生产注册保持同一批 Native 顶层控制，测试夹具不能少注册。
+        wait::register().unwrap(),
+        end_turn::register().unwrap(),
         pl_tool::lua::LuaTool::new().registration().unwrap(),
     ]
 }

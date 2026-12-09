@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ThreadEventController } from "@/events/thread-event-controller"
-import type { ThreadNotification, ThreadNotificationEnvelope, ThreadSubscriptionUpdate } from "@/events/thread-events.generated"
+import {
+  THREAD_SCHEMA_VERSION,
+  type ThreadNotification,
+  type ThreadNotificationEnvelope,
+  type ThreadSubscriptionUpdate,
+} from "@/events/thread-events.generated"
 import { ThreadStoreRegistry } from "@/events/thread-store"
+
+/** 夹具用的 SDK 运行代 UUID；协议要求 epoch 是原生 UUID 字符串。 */
+const LIVE_EPOCH = "0b7c6d4e-2f1a-4c3b-9d8e-5a1f2b3c4d5e"
 
 type EventListenerCallback = (event: MessageEvent<string>) => void
 
@@ -156,7 +164,7 @@ describe("ThreadEventController", () => {
     expect(store.getState().connectionMessage).toBe("Thread stream unavailable after repeated reconnect attempts")
   })
 
-  it("Lagged 不进入 reducer，而是使 generation 失效", () => {
+  it("非法批次不进入 reducer，而是使 generation 失效", () => {
     vi.useFakeTimers()
     const store = new ThreadStoreRegistry().get("thread-a")
     const controller = new ThreadEventController(store)
@@ -165,13 +173,15 @@ describe("ThreadEventController", () => {
     const source = FakeEventSource.instances[0]
     source.emit("snapshot", { type: "snapshot", snapshot: snapshot("thread-a") })
     const generation = store.getState().generation
+    // 来源换代（epoch 不同）必须先整帧重基，不能把新代增量拼到旧基线上。
     source.emit("notification", {
       type: "notification",
-      notification: envelope("thread-a", { type: "lagged", dropped: 7 }, { baseRevision: 0, revision: 1 }),
+      notification: envelope("thread-a", { type: "turnStarted", turn: turn("thread-a") },
+        { epoch: "6f1b0c2d-3a4e-4b5c-8d9e-0f1a2b3c4d5e", baseRevision: 0, revision: 1 }),
     })
     expect(store.getState().generation).toBe(generation + 1)
     expect(store.getState().snapshot).toBeNull()
-    expect(store.getState().connectionMessage).toContain("lagged by 7")
+    expect(store.getState().connectionMessage).toContain("epoch changed")
   })
 
   it("dispose 会取消已经排队的重新订阅", () => {
@@ -194,8 +204,9 @@ describe("ThreadEventController", () => {
 
 function snapshot(threadId: string) {
   return {
-    schemaVersion: 14,
+    schemaVersion: THREAD_SCHEMA_VERSION,
     revision: 0,
+    observation: { kind: "live" as const, epoch: LIVE_EPOCH, durableThrough: 0 },
     thread: {
       id: threadId,
       projectId: "",
@@ -228,15 +239,15 @@ function turn(threadId: string) {
 function envelope(
   threadId: string,
   notification: ThreadNotification,
-  overrides: { epoch?: number; baseRevision?: number; revision?: number } = {},
+  overrides: { epoch?: string; baseRevision?: number; revision?: number } = {},
 ): ThreadNotificationEnvelope {
   const revision = overrides.revision ?? 1
   return {
     threadId,
-    epoch: overrides.epoch ?? 1,
+    epoch: overrides.epoch ?? LIVE_EPOCH,
     baseRevision: overrides.baseRevision ?? 0,
     revision,
     emittedAt: revision,
-    notification,
+    changes: [notification],
   }
 }

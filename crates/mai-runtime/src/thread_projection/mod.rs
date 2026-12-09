@@ -34,7 +34,8 @@ pub(crate) use history::{
     project_turn_history_from_effects, turn_terminal_sequence,
 };
 pub(crate) use snapshot::{
-    ThreadProjectionMetadata, project_snapshot, project_usage_snapshot, status,
+    ThreadProjectionMetadata, project_snapshot, project_uninitialized_snapshot,
+    project_usage_snapshot, status,
 };
 pub(crate) use sse::{ThreadUpdateValidator, invalid_thread_update, project_notifications};
 pub(crate) use turns::project_turn;

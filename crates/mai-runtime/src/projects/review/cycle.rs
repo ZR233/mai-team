@@ -74,6 +74,15 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         input_id: mai_protocol::InputId,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// 绑定续跑 attempt 的真实 SDK turn；`input_id` 保持为空，不伪造受理输入。
+    fn bind_project_review_run_turn(
+        &self,
+        project_id: ProjectId,
+        run_id: Uuid,
+        reviewer_agent_id: AgentId,
+        turn_id: mai_protocol::TurnId,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     fn finish_project_review_run(
         &self,
         request: FinishReviewRun,
@@ -101,10 +110,11 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
         message: String,
     ) -> impl Future<Output = Result<mai_protocol::InputId>> + Send;
 
+    /// 等待一轮审查到达终态：普通轮按受理输入，续跑轮按真实 SDK turn。
     fn wait_agent_turn(
         &self,
         agent_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::identity::ReviewTurnIdentity,
         cancellation_token: &CancellationToken,
     ) -> impl Future<Output = Result<ThreadWaitOutcome>> + Send;
 
@@ -118,7 +128,7 @@ pub(crate) trait ProjectReviewCycleOps: Send + Sync {
     fn reviewer_final_response(
         &self,
         reviewer_id: AgentId,
-        input_id: &mai_protocol::InputId,
+        identity: &crate::projects::review::identity::ReviewTurnIdentity,
     ) -> impl Future<Output = Result<String>> + Send;
 
     fn reviewer_target_is_stale(
@@ -274,8 +284,9 @@ pub(crate) async fn run_project_review_once(
         let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
         ops.bind_project_review_run_input(project_id, run_id, reviewer_id, turn_id.clone())
             .await?;
+        let identity = crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
         let wait_outcome = ops
-            .wait_agent_turn(reviewer_id, &turn_id, &cancellation_token)
+            .wait_agent_turn(reviewer_id, &identity, &cancellation_token)
             .await?;
         if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
             return Err(RuntimeError::TurnCancelled);
@@ -283,7 +294,7 @@ pub(crate) async fn run_project_review_once(
         if let Some(result) = super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
             return Ok(result);
         }
-        parse_reviewer_final_response(ops, reviewer_id, &turn_id, &cancellation_token).await
+        parse_reviewer_final_response(ops, reviewer_id, &identity, &cancellation_token).await
     }
     .await;
     let cycle_result = match ops.reviewer_target_is_stale(reviewer_id).await {
@@ -421,13 +432,13 @@ async fn finish_spawned_reviewer_error(
 pub(crate) async fn parse_reviewer_final_response(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
-    input_id: &mai_protocol::InputId,
+    identity: &crate::projects::review::identity::ReviewTurnIdentity,
     cancellation_token: &CancellationToken,
 ) -> Result<ProjectReviewCycleResult> {
     parse_reviewer_final_response_with_timeout(
         ops,
         reviewer_id,
-        input_id,
+        identity,
         cancellation_token,
         REVIEWER_FINAL_JSON_REPAIR_TIMEOUT,
     )
@@ -437,13 +448,13 @@ pub(crate) async fn parse_reviewer_final_response(
 async fn parse_reviewer_final_response_with_timeout(
     ops: &impl ProjectReviewCycleOps,
     reviewer_id: AgentId,
-    input_id: &mai_protocol::InputId,
+    identity: &crate::projects::review::identity::ReviewTurnIdentity,
     cancellation_token: &CancellationToken,
     repair_timeout: Duration,
 ) -> Result<ProjectReviewCycleResult> {
     let deadline = tokio::time::Instant::now() + repair_timeout;
     let response =
-        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id, input_id))
+        match tokio::time::timeout_at(deadline, ops.reviewer_final_response(reviewer_id, identity))
             .await
         {
             Ok(response) => response?,
@@ -475,9 +486,11 @@ async fn parse_reviewer_final_response_with_timeout(
                 error = %first_err,
                 "project reviewer final JSON missing or invalid; requesting one repair turn"
             );
+            // 修复轮是新起的一轮，身份是真实受理输入。
+            let repair_identity = crate::projects::review::identity::ReviewTurnIdentity::Input(turn_id.clone());
             let wait_outcome = match tokio::time::timeout_at(
                 deadline,
-                ops.wait_agent_turn(reviewer_id, &turn_id, cancellation_token),
+                ops.wait_agent_turn(reviewer_id, &repair_identity, cancellation_token),
             )
             .await
             {
@@ -504,7 +517,7 @@ async fn parse_reviewer_final_response_with_timeout(
             }
             let repaired_response = match tokio::time::timeout_at(
                 deadline,
-                ops.reviewer_final_response(reviewer_id, &turn_id),
+                ops.reviewer_final_response(reviewer_id, &repair_identity),
             )
             .await
             {
@@ -744,10 +757,21 @@ mod tests {
             Ok(Uuid::new_v4().to_string())
         }
 
+        async fn bind_project_review_run_turn(
+            &self,
+            _project_id: ProjectId,
+            _run_id: Uuid,
+            reviewer_agent_id: AgentId,
+            turn_id: mai_protocol::TurnId,
+        ) -> Result<()> {
+            let _ = (reviewer_agent_id, turn_id);
+            Ok(())
+        }
+
         async fn wait_agent_turn(
             &self,
             _agent_id: AgentId,
-            _input_id: &mai_protocol::InputId,
+            _identity: &crate::projects::review::identity::ReviewTurnIdentity,
             _cancellation_token: &CancellationToken,
         ) -> Result<ThreadWaitOutcome> {
             if self.block_wait {
@@ -767,7 +791,7 @@ mod tests {
         async fn reviewer_final_response(
             &self,
             _reviewer_id: AgentId,
-            _input_id: &mai_protocol::InputId,
+            _identity: &crate::projects::review::identity::ReviewTurnIdentity,
         ) -> Result<String> {
             let mut responses = self.responses.lock().await;
             if responses.is_empty() {
@@ -922,7 +946,7 @@ mod tests {
         let result = parse_reviewer_final_response_with_timeout(
             &ops,
             reviewer_id,
-            &"original-input".to_owned(),
+            &crate::projects::review::identity::ReviewTurnIdentity::Input("original-input".to_owned()),
             &CancellationToken::new(),
             std::time::Duration::from_millis(20),
         )
@@ -963,7 +987,7 @@ mod tests {
             parse_reviewer_final_response_with_timeout(
                 &ops,
                 reviewer_id,
-                &"original-input".to_owned(),
+                &crate::projects::review::identity::ReviewTurnIdentity::Input("original-input".to_owned()),
                 &CancellationToken::new(),
                 std::time::Duration::from_millis(20),
             ),

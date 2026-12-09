@@ -61,21 +61,28 @@ fn thread_sse_update(update: ThreadSubscriptionUpdate, durable_cursor: Option<u6
         ThreadSubscriptionUpdate::Notification { .. } => "notification",
         ThreadSubscriptionUpdate::HistoryAdvanced { .. } => "historyAdvanced",
     };
-    let revision = match &update {
-        ThreadSubscriptionUpdate::Snapshot { .. }
-        | ThreadSubscriptionUpdate::HistoryAdvanced { .. } => None,
-        ThreadSubscriptionUpdate::Notification { notification } => Some(notification.revision),
-    };
     let event = Event::default().event(event_name);
-    let event = match (durable_cursor, revision) {
-        (Some(cursor), _) => event.id(format!("history:{cursor}")),
-        (None, Some(revision)) => event.id(revision.to_string()),
-        (None, None) => event,
+    let event = match frame_cursor(&update, durable_cursor) {
+        Some(cursor) => event.id(format!("history:{cursor}")),
+        None => event,
     };
     event.json_data(update).unwrap_or_else(|error| {
         tracing::error!(error = %error, "failed to serialize Thread SSE update");
         Event::default().event("serializationError").data("{}")
     })
+}
+
+/// 唯一持久断点：必须真实、正数且不超过已投影的持久范围；live revision 不能当断点。
+fn frame_cursor(update: &ThreadSubscriptionUpdate, delivered: Option<u64>) -> Option<u64> {
+    let delivered = delivered?;
+    let frame = match update {
+        ThreadSubscriptionUpdate::Snapshot { snapshot } => snapshot.observation.durable_through(),
+        ThreadSubscriptionUpdate::Notification { notification } => notification.revision,
+        ThreadSubscriptionUpdate::HistoryAdvanced {
+            durable_through, ..
+        } => *durable_through,
+    };
+    Some(frame.min(delivered)).filter(|cursor| *cursor > 0)
 }
 
 impl EventStreamService {

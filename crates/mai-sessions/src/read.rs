@@ -7,17 +7,45 @@ use any_agent::{
     context::{ContextContent, ResourceReference},
     thread::{ToolDelivery, TurnRecord, cold::DurableToolTask},
 };
-use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::{OwnedRwLockReadGuard, watch};
 
 use crate::{
     HistoryEffect, HistoryPage, HistoryQuery, Result, TimelineDetailEffect, TimelineEffects,
-    TimelineWindow, archive, current::CurrentWriter, layout::Paths,
+    TimelineWindow,
+    archive::{self, LatestExport},
+    current::CurrentWriter,
+    directory::Slot,
+    layout::Paths,
 };
 
 #[derive(Debug)]
 pub struct SessionReadLease {
     pub(super) paths: Paths,
+    /// 该会话 Slot；durable 水位订阅据此保持同一通知身份，读租约本身不持 writer。
+    pub(super) slot: Arc<Slot>,
     pub(super) guard: Arc<ReadGuard>,
+}
+
+/// 一个已登记的 archive durable 水位接收者。
+///
+/// 守卫只保留会话 Slot，使 writer 出现前后仍是同一份水位通知；它不占读锁，也不持 writer，
+/// 因此长期等待不会阻塞删除，也不会延长执行 owner 的生命。
+#[derive(Debug)]
+pub struct DurableSubscription {
+    receiver: watch::Receiver<u64>,
+    _slot: Arc<Slot>,
+}
+
+impl DurableSubscription {
+    /// 等待下一个真实提交；通道关闭时返回 `false`，调用方不应继续轮询。
+    pub async fn changed(&mut self) -> bool {
+        self.receiver.changed().await.is_ok()
+    }
+
+    /// 最近一次真实提交的持久水位；只表示已经写入 archive 的事实。
+    pub fn current(&self) -> u64 {
+        *self.receiver.borrow()
+    }
 }
 
 #[derive(Debug)]
@@ -137,6 +165,34 @@ impl SessionReadLease {
 
     /// 显式释放读租约。已经启动的 I/O 仍持有自己的释放责任。
     pub fn release(self) {}
+
+    /// 订阅该会话 archive 的 durable 水位通知。
+    ///
+    /// 读端可以在 writer 出现之前订阅；通知只是“数据可能前进”，基线始终取
+    /// [`Self::latest_export`]/[`Self::history`] 的同事务切点。初值从真实 archive 水位单调播种。
+    pub async fn subscribe_durable(&self) -> Result<DurableSubscription> {
+        let paths = self.paths.clone();
+        let guard = Arc::clone(&self.guard);
+        let slot = Arc::clone(&self.slot);
+        tokio::task::spawn_blocking(move || {
+            if guard._file.is_some() {
+                slot.published.advance(archive::durable_through(&paths)?);
+            }
+            let receiver = slot.published.subscribe();
+            Ok(DurableSubscription {
+                receiver,
+                _slot: slot,
+            })
+        })
+        .await?
+    }
+
+    /// 读取最新一次 SDK 提交切面，水位与切面来自同一条末行查询。
+    ///
+    /// 没有历史时不创建任何存储、返回 `None`；有行但格式、归属或序号损坏属于损坏，向上传播错误。
+    pub async fn latest_export(&self) -> Result<Option<LatestExport>> {
+        self.run(archive::latest_export).await
+    }
 
     pub(super) async fn run<T: Default + Send + 'static>(
         &self,

@@ -117,6 +117,7 @@ pub async fn collect(
                 .runtime
                 .active_thread_turn_history(reviewer)
                 .await?
+                .history
                 .filter(by_input))
         }
         .await;

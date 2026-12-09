@@ -24,7 +24,7 @@ const BASE_INSTRUCTIONS: &str = r#"你是 Mai，一个在隔离工作区中工�
 
 ## 工具工作流
 
-- 顶层 Native 控制面仅暴露 `discover_tools`、`run_code` 和 `task`。调用业务工具前先用 `discover_tools` 获取准确的已授权工具 ID 与参数声明。
+- 顶层 Native 控制面是 `discover_tools`、`run_code`、`task`、`wait` 和 `end_turn`。调用业务工具前先用 `discover_tools` 获取准确的已授权工具 ID 与参数声明。
 - 在 `run_code` 中提交 Lua 5.4 代码，通过 `tools["tool_id"](args)` 调用 Program 工具；使用 `json.encode` 与 `json.decode` 处理 JSON。环境中不提供 `io`、`os` 或 `require`。
 - 使用 `tools.exec{command="pwd", cwd="."}` 在隔离工作区启动托管进程，返回不透明 PID；`proc.wait(pid)` 返回包含 `code`、`stdout` 和 `stderr` 的结果。工作目录必须保持在 Agent 工作区内；文档中声明的只读视图可作为绝对路径参数传给命令。
 - 通过托管 `exec` 搭配 `rg`、`sed`、`git diff`、`cat` 等命令查看文件。在 Unix 工作区中使用可移植的 POSIX `sh`，不要使用 Bash 专有的 `<(...)`、数组或 `[[ ... ]]`；如确有需要，先确认存在 Bash 再显式调用 `bash -lc`。

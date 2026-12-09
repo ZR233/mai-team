@@ -52,8 +52,69 @@ fn completion_for_persisted_submission(
     }
 }
 
+/// 恢复点是否属于该 Job：按 SDK 记录的 source_turn_id 精确比对本期 Job 的
+/// 历史 attempt turn，并要求该 attempt 的 PR 与 Job 一致。共享 reviewer agent
+/// 的旧 checkpoint 不得被当前 Job 接管。
+/// 恢复点归属判定结果。
+pub(crate) enum ReviewerRecovery {
+    /// 没有可接管的恢复点。
+    None,
+    /// 属于当前 Job，可以接管。
+    Owned(mai_sessions::SavedRecovery),
+    /// 有恢复点但无法证明属于当前 Job：不得静默在其上重发任务。
+    Foreign { source_turn_id: String },
+}
+
+/// 恢复点是否属于该 Job。
+///
+/// 归属证据来自 SDK 记录的真实关系：`source_turn_id` 经终态输入的 `Consumed { turn_id }`
+/// 映射回真实 input，再与该 Job 持久化的 attempt `input_id`/`turn_id` 比对；
+/// 不解析 `input:<id>` 字符串，也不把两个 String 当关系。
+pub(crate) fn recovery_ownership(
+    job: &ProjectReviewJobSummary,
+    reviewer_id: AgentId,
+    attempts: &[mai_protocol::ProjectReviewRunSummary],
+    state: &any_agent::AgentState,
+    recovery: &mai_sessions::SavedRecovery,
+) -> ReviewerRecovery {
+    let Some(source_turn_id) = recovery.point.source_turn_id.clone() else {
+        return ReviewerRecovery::Foreign {
+            source_turn_id: String::new(),
+        };
+    };
+    if job.reviewer_agent_id != Some(reviewer_id) {
+        return ReviewerRecovery::Foreign { source_turn_id };
+    }
+    let input_of_turn = crate::session_continuation::input_for_turn(state, &source_turn_id);
+    let owned = attempts.iter().any(|attempt| {
+        attempt.reviewer_agent_id == Some(reviewer_id)
+            && attempt.pr.is_none_or(|pr| pr == job.pr)
+            && (attempt.turn_id.as_deref() == Some(source_turn_id.as_str())
+                || (input_of_turn.is_some() && attempt.input_id == input_of_turn))
+    });
+    if owned {
+        ReviewerRecovery::Owned(recovery.clone())
+    } else {
+        ReviewerRecovery::Foreign { source_turn_id }
+    }
+}
+
 /// 为持久化 review job 执行一次 continuation turn 所需的边界。
 pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
+    /// 读取审查会话装配前的保存态恢复点；装配会刷新 SDK 的恢复点身份与运行代。
+    fn saved_project_reviewer_recovery(
+        &self,
+        reviewer_id: AgentId,
+        job: &ProjectReviewJobSummary,
+    ) -> impl Future<Output = Result<ReviewerRecovery>> + Send;
+
+    /// 由持 Job 租约的 worker 接管恢复，返回 SDK 实际新建的续跑 turn 身份。
+    fn resume_project_reviewer_turn(
+        &self,
+        reviewer_id: AgentId,
+        recovery: mai_sessions::SavedRecovery,
+    ) -> impl Future<Output = Result<Option<mai_protocol::TurnId>>> + Send;
+
     /// 读取 Job 的最新持久化状态，用于让提交回执覆盖随后到达的取消或关闭结果。
     fn load_project_review_job(
         &self,
@@ -137,6 +198,32 @@ pub(crate) async fn run_project_review_job_attempt(
     }
 
     let continuing = job.reviewer_agent_id.is_some();
+    // 恢复点必须在装配前读取：SDK 激活会把 Current 的恢复点刷新成新身份与新运行代。
+    // 只有 SDK 明确记录的停服中断才进入接管路径；用户停止、步数上限与失败一律不复活。
+    let saved_recovery = match job.reviewer_agent_id {
+        Some(reviewer_id) => {
+            match ops
+                .saved_project_reviewer_recovery(reviewer_id, &job)
+                .await?
+            {
+                ReviewerRecovery::None => None,
+                ReviewerRecovery::Owned(recovery)
+                    if crate::session_continuation::resumable(&recovery) =>
+                {
+                    Some(recovery)
+                }
+                ReviewerRecovery::Owned(_) => None,
+                // 有恢复点却无法证明属于本 Job：不得静默在其上重发完整任务。
+                ReviewerRecovery::Foreign { source_turn_id } => {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "review checkpoint `{source_turn_id}` does not belong to job `{}` (PR #{})",
+                        job.id, job.pr
+                    )));
+                }
+            }
+        }
+        None => None,
+    };
     let prepare = async {
         match job.reviewer_agent_id {
             Some(reviewer_id) => ops.resume_project_reviewer(job.clone(), reviewer_id).await,
@@ -277,6 +364,7 @@ pub(crate) async fn run_project_review_job_attempt(
         reviewer_id,
         prepared,
         continuing,
+        saved_recovery,
         &cancellation_token,
     )
     .await;
@@ -341,15 +429,14 @@ pub(crate) async fn run_project_review_job_attempt(
     result
 }
 
-async fn execute_turn(
+/// 无恢复点时按既有规则起一轮：首次尝试发完整审查 prompt，后续尝试只发续接语。
+async fn start_reviewer_turn_with_message(
     ops: &impl ProjectReviewJobAttemptOps,
     job: &ProjectReviewJobSummary,
-    run_id: Uuid,
     reviewer_id: AgentId,
-    prepared: PreparedProjectReviewer,
+    prepared: &PreparedProjectReviewer,
     continuing: bool,
-    cancellation_token: &CancellationToken,
-) -> Result<ProjectReviewCycleResult> {
+) -> Result<mai_protocol::TurnId> {
     let message = if continuing {
         REVIEW_CONTINUATION_PROMPT.to_string()
     } else {
@@ -361,11 +448,61 @@ async fn execute_turn(
         )
         .await?
     };
-    let turn_id = ops.start_reviewer_turn(reviewer_id, message).await?;
-    ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, turn_id.clone())
-        .await?;
+    ops.start_reviewer_turn(reviewer_id, message).await
+}
+
+async fn execute_turn(
+    ops: &impl ProjectReviewJobAttemptOps,
+    job: &ProjectReviewJobSummary,
+    run_id: Uuid,
+    reviewer_id: AgentId,
+    prepared: PreparedProjectReviewer,
+    continuing: bool,
+    saved_recovery: Option<mai_sessions::SavedRecovery>,
+    cancellation_token: &CancellationToken,
+) -> Result<ProjectReviewCycleResult> {
+    // 身份沿用产生它的那一层：续跑轮是 SDK 新建的 turn，普通轮是受理输入。
+    let identity = match saved_recovery {
+        Some(recovery) => match ops.resume_project_reviewer_turn(reviewer_id, recovery).await? {
+            Some(turn_id) => {
+                tracing::info!(
+                    reviewer_id = %reviewer_id,
+                    turn_id = %turn_id,
+                    "审查 attempt 由 SDK 恢复点接管，未重发审查 prompt"
+                );
+                crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id)
+            }
+            None => crate::projects::review::identity::ReviewTurnIdentity::Input(
+                start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing)
+                    .await?,
+            ),
+        },
+        None => crate::projects::review::identity::ReviewTurnIdentity::Input(
+            start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
+        ),
+    };
+    match &identity {
+        crate::projects::review::identity::ReviewTurnIdentity::Input(input_id) => {
+            ops.bind_project_review_run_input(
+                job.project_id,
+                run_id,
+                reviewer_id,
+                input_id.clone(),
+            )
+            .await?
+        }
+        crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
+            ops.bind_project_review_run_turn(
+                job.project_id,
+                run_id,
+                reviewer_id,
+                turn_id.clone(),
+            )
+            .await?
+        }
+    }
     let wait_outcome = ops
-        .wait_agent_turn(reviewer_id, &turn_id, cancellation_token)
+        .wait_agent_turn(reviewer_id, &identity, cancellation_token)
         .await?;
     if wait_outcome.last_turn_cancelled() && cancellation_token.is_cancelled() {
         return Err(RuntimeError::TurnCancelled);
@@ -373,7 +510,7 @@ async fn execute_turn(
     let result = match super::project_review_cycle_result_for_wait_outcome(&wait_outcome) {
         Some(result) => result,
         None => {
-            parse_reviewer_final_response(ops, reviewer_id, &turn_id, cancellation_token).await?
+            parse_reviewer_final_response(ops, reviewer_id, &identity, cancellation_token).await?
         }
     };
     validate_attempt_result(ops, reviewer_id, &prepared, result).await

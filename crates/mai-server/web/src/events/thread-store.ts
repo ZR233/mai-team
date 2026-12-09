@@ -1,7 +1,7 @@
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { ThreadNotificationEnvelope, ThreadSnapshot } from "@/events/thread-events.generated"
-import { applyThreadNotification, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
+import { applyThreadNotificationBatch, ThreadProjectionError, validateThreadSnapshot } from "@/events/thread-reducer"
 
 export type ThreadConnectionState = "idle" | "connecting" | "live" | "resyncing" | "error" | "closed"
 
@@ -12,8 +12,11 @@ export interface ThreadStoreState {
   connectionMessage: string | null
   /** 权威首帧；历史 Turn/items 不在这里，由 `/threads/{id}/timeline` 单独读取。 */
   snapshot: ThreadSnapshot | null
-  /** 当前广播生命周期水位；首帧后、收到第一条通知前为 null（未知）。 */
-  epoch: number | null
+  /**
+   * SSE 持久游标（`history:<n>`）。
+   *
+   * 只有 archive 前进时才更新，重连首帧不带游标也不清空：持久水位不倒退。
+   */
   durableCursor: string | null
   archiveThrough: number | null
   advanceArchive(generation: number, threadId: string, through: number, durableCursor?: string): void
@@ -55,7 +58,6 @@ function createThreadStore(threadId: string): ThreadStore {
     connection: "idle",
     connectionMessage: null,
     snapshot: null,
-    epoch: null,
     durableCursor: null,
     archiveThrough: null,
     advanceArchive(generation, eventThread, through, durableCursor) {
@@ -70,22 +72,26 @@ function createThreadStore(threadId: string): ThreadStore {
     },
     begin() {
       const generation = get().generation + 1
-      set({ generation, connection: "connecting", connectionMessage: null, snapshot: null, epoch: null, archiveThrough: null })
+      set({ generation, connection: "connecting", connectionMessage: null, snapshot: null, archiveThrough: null })
       return generation
     },
     replace(generation, snapshot, durableCursor) {
       if (generation !== get().generation) return
-      set({ snapshot: validateThreadSnapshot(threadId, snapshot), epoch: null, connection: "live", connectionMessage: null, durableCursor: durableCursor ?? null })
+      set({
+        snapshot: validateThreadSnapshot(threadId, snapshot),
+        connection: "live",
+        connectionMessage: null,
+        durableCursor: durableCursor ?? get().durableCursor,
+      })
     },
-    apply(generation, notification, durableCursor) {
+    apply(generation, batch, durableCursor) {
       if (generation !== get().generation) return
       const snapshot = get().snapshot
       if (!snapshot) throw new ThreadProjectionError("Thread notification arrived before authoritative snapshot")
-      const epoch = get().epoch
-      if (epoch !== null && epoch !== notification.epoch) {
-        throw new ThreadProjectionError(`Thread broadcast epoch changed from ${epoch} to ${notification.epoch}`)
-      }
-      set({ snapshot: applyThreadNotification(snapshot, notification), epoch: notification.epoch, durableCursor: durableCursor ?? get().durableCursor })
+      set({
+        snapshot: applyThreadNotificationBatch(snapshot, batch),
+        durableCursor: durableCursor ?? get().durableCursor,
+      })
     },
     setConnection(generation, connection, message) {
       if (generation !== get().generation) return
@@ -95,7 +101,7 @@ function createThreadStore(threadId: string): ThreadStore {
     invalidate(generation, message) {
       if (generation !== get().generation) return get().generation
       const next = generation + 1
-      set({ generation: next, connection: "resyncing", connectionMessage: message, snapshot: null, epoch: null })
+      set({ generation: next, connection: "resyncing", connectionMessage: message, snapshot: null })
       return next
     },
   }))

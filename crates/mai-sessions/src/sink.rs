@@ -17,7 +17,9 @@ use any_agent::thread::{
 use tokio::sync::{Notify, RwLock, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Result, SessionStoreError, archive, layout::Paths, usage};
+use crate::{
+    Result, SessionStoreError, archive, directory::PublishedWatermark, layout::Paths, usage,
+};
 
 const THREAD_BUDGET: u64 = 96 * 1024 * 1024;
 const STORE_BUDGET: u64 = 384 * 1024 * 1024;
@@ -43,6 +45,8 @@ struct Reservation {
     limit: u64,
     accepted: u64,
     transferred: u64,
+    /// 已按实际接纳字节计入线程与进程预算的数量；释放时只归还这部分。
+    charged: u64,
 }
 
 #[derive(Debug)]
@@ -71,13 +75,19 @@ pub(super) struct HistoryWriter {
     progress: Mutex<Progress>,
     serial: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
-    published: watch::Sender<u64>,
+    published: Arc<PublishedWatermark>,
     pub reads: Arc<RwLock<()>>,
     pub stopped: CancellationToken,
 }
 
 impl HistoryWriter {
-    pub fn new(paths: Paths, base: u64, epoch: RuntimeEpoch, budget: Arc<Budget>) -> Arc<Self> {
+    pub fn new(
+        paths: Paths,
+        base: u64,
+        epoch: RuntimeEpoch,
+        budget: Arc<Budget>,
+        published: Arc<PublishedWatermark>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             paths,
             base,
@@ -86,7 +96,7 @@ impl HistoryWriter {
             progress: Mutex::default(),
             serial: tokio::sync::Mutex::default(),
             changed: Arc::new(Notify::new()),
-            published: watch::channel(base).0,
+            published,
             reads: Arc::default(),
             stopped: CancellationToken::new(),
         })
@@ -156,7 +166,8 @@ impl HistoryWriter {
                     *self.budget.bytes.lock().expect("共享输出额度") -= entry.bytes;
                     progress.durable = sequence;
                     // archive::append 已校验加法并提交 SQLite；不依赖 SDK 是否再发布快照。
-                    self.published.send_replace(base + sequence);
+                    // durable 水位归属 Session Slot：写入成功后才推进，读端共享同一通知。
+                    self.published.advance(base + sequence);
                     if progress.fault.is_some() && progress.queue.is_empty() {
                         progress.fault = None;
                         progress.recovered = Some(progress.generation);
@@ -267,12 +278,12 @@ impl HistorySink for Sink {
         if let Some(existing) = progress.outputs.get(operation) {
             return Ok(existing.limit);
         }
-        let mut store = writer.budget.bytes.lock().expect("共享输出额度");
-        let limit = max
-            .min(MAX_OPERATION_OUTPUT_BYTES)
-            .min(THREAD_BUDGET.saturating_sub(progress.bytes))
-            .min(STORE_BUDGET.saturating_sub(*store));
-        if limit == 0 {
+        // 与 SDK 契约一致：这里只登记该操作允许的最大输出，尚未产生的字节不占用额度。
+        // 实际字节由 charge_operation_output 在接纳前按增量扣减线程与进程预算，
+        // 因此多次大分页读取的“上限”不会提前耗尽额度，内存边界仍由 budget 与队列硬卡。
+        let limit = max.min(MAX_OPERATION_OUTPUT_BYTES);
+        let store = *writer.budget.bytes.lock().expect("共享输出额度");
+        if limit == 0 || progress.bytes >= THREAD_BUDGET || store >= STORE_BUDGET {
             return Err(cold_error(StorageAdmissionBackpressure(
                 "可靠输出额度已满".into(),
             )));
@@ -284,8 +295,6 @@ impl HistorySink for Sink {
                 ..Reservation::default()
             },
         );
-        progress.bytes += limit;
-        *store += limit;
         Ok(limit)
     }
 
@@ -297,16 +306,37 @@ impl HistorySink for Sink {
     ) -> std::result::Result<(), ColdStoreError> {
         let writer = self.writer(thread)?;
         let mut progress = writer.progress();
-        let output = progress
+        let (limit, charged) = progress
             .outputs
-            .get_mut(operation)
+            .get(operation)
+            .map(|output| (output.limit, output.charged))
             .ok_or_else(|| cold_error(SessionStoreError::Inactive))?;
-        if bytes > output.limit {
+        if bytes > limit {
             return Err(cold_error(StorageAdmissionBackpressure(format!(
                 "原操作 {operation} 的输出超过保留额度"
             ))));
         }
-        output.accepted = output.accepted.max(bytes);
+        let added = bytes.saturating_sub(charged);
+        if added == 0 {
+            if let Some(output) = progress.outputs.get_mut(operation) {
+                output.accepted = output.accepted.max(bytes);
+            }
+            return Ok(());
+        }
+        let mut store = writer.budget.bytes.lock().expect("共享输出额度");
+        if progress.bytes.saturating_add(added) > THREAD_BUDGET
+            || store.saturating_add(added) > STORE_BUDGET
+        {
+            return Err(cold_error(StorageAdmissionBackpressure(
+                "History 写端内存额度已满".into(),
+            )));
+        }
+        progress.bytes += added;
+        *store += added;
+        if let Some(output) = progress.outputs.get_mut(operation) {
+            output.charged = bytes;
+            output.accepted = output.accepted.max(bytes);
+        }
         Ok(())
     }
 
@@ -314,7 +344,8 @@ impl HistorySink for Sink {
         if let Ok(writer) = self.writer(thread) {
             let mut progress = writer.progress();
             if let Some(released) = progress.outputs.remove(operation) {
-                let bytes = released.limit - released.transferred;
+                // 只归还仍在占用中的部分：已转入 effect 的字节由写端入队与排空各自结算。
+                let bytes = released.charged.saturating_sub(released.transferred);
                 progress.bytes -= bytes;
                 *writer.budget.bytes.lock().expect("共享输出额度") -= bytes;
                 writer.budget.updates.send_replace(());
