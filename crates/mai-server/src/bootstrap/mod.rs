@@ -16,7 +16,7 @@ use crate::handlers::state::AppState;
 use crate::http::router;
 use crate::services::relay_manager::{DynamicGithubAppBackend, RelayManager};
 
-const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Eq, PartialEq)]
 enum ServerShutdownCause {
@@ -144,47 +144,72 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
-    tokio::pin!(server);
-    let shutdown_request =
-        select_shutdown_cause(shutdown_signal(), shutdown_runtime.wait_for_fatal_error());
-    tokio::pin!(shutdown_request);
-    let cause = tokio::select! {
-        cause = &mut shutdown_request => cause,
-        result = &mut server => {
-            shutdown.cancel();
-            let cleanup_result = complete_shutdown_with_timeout(async {
-                relay.shutdown().await;
-                shutdown_runtime.shutdown().await?;
-                Ok(())
-            }, SERVER_SHUTDOWN_TIMEOUT)
-            .await;
-            cleanup_result?;
-            result.context("HTTP server stopped unexpectedly")?;
-            anyhow::bail!("HTTP server stopped without a shutdown request");
-        }
+    serve_until_shutdown(
+        server,
+        select_shutdown_cause(shutdown_signal(), shutdown_runtime.wait_for_fatal_error()),
+        shutdown,
+        || shutdown_runtime.begin_review_shutdown(),
+        shutdown_runtime.drain_review_workers(),
+        relay.shutdown(),
+        shutdown_runtime.shutdown(),
+    )
+    .await
+}
+
+async fn serve_until_shutdown(
+    server: impl Future<Output = std::io::Result<()>>,
+    request: impl Future<Output = ServerShutdownCause>,
+    shutdown: CancellationToken,
+    begin_review_shutdown: impl FnOnce(),
+    drain_reviews: impl Future<Output = mai_runtime::Result<()>>,
+    stop_relay: impl Future<Output = ()>,
+    finish_runtime: impl Future<Output = mai_runtime::Result<()>>,
+) -> Result<()> {
+    tokio::pin!(server, request);
+    let (cause, early_http) = tokio::select! {
+        biased;
+        cause = &mut request => (Some(cause), None),
+        result = &mut server => (None, Some(result)),
     };
+    // 不等待 HTTP/SSE 或 relay：同步关 Review 准入并通知全部本地消费者。
+    begin_review_shutdown();
+    shutdown.cancel();
     match &cause {
-        ServerShutdownCause::Signal => info!("server shutdown signal received"),
-        ServerShutdownCause::FatalRuntime(failure) => {
+        Some(ServerShutdownCause::Signal) => info!("server shutdown signal received"),
+        Some(ServerShutdownCause::FatalRuntime(failure)) => {
             error!("fatal agent runtime failure detected; restarting server: {failure}")
         }
+        None => {}
     }
-    shutdown.cancel();
-    let shutdown_result = complete_shutdown_with_timeout(
+    let result = complete_shutdown_with_timeout(
         async {
-            (&mut server)
-                .await
-                .context("HTTP server failed while draining")?;
-            info!("HTTP connections drained");
-            relay.shutdown().await;
-            shutdown_runtime.shutdown().await?;
-            info!("runtime shutdown drained");
+            let (http, reviews, ()) = tokio::join!(
+                async {
+                    match early_http {
+                        Some(result) => result,
+                        None => (&mut server).await,
+                    }
+                },
+                drain_reviews,
+                stop_relay,
+            );
+            reviews.context("Review consumers did not drain cleanly")?;
+            let runtime = finish_runtime.await;
+            runtime.context("runtime shutdown did not drain cleanly")?;
+            http.context("HTTP server failed while draining")?;
+            info!("HTTP、relay 与 runtime 已排空");
             Ok(())
         },
         SERVER_SHUTDOWN_TIMEOUT,
     )
     .await;
-    finish_server_shutdown(cause, shutdown_result)
+    match cause {
+        Some(cause) => finish_server_shutdown(cause, result),
+        None => {
+            result?;
+            anyhow::bail!("HTTP server stopped without a shutdown request");
+        }
+    }
 }
 
 async fn select_shutdown_cause(
@@ -206,7 +231,7 @@ async fn complete_shutdown_with_timeout(
         .await
         .with_context(|| {
             format!(
-                "server shutdown timed out after {} seconds",
+                "server shutdown timed out after {} seconds; clean drain not confirmed",
                 timeout.as_secs()
             )
         })?
@@ -330,6 +355,92 @@ mod tests {
         .expect_err("stuck drain must be bounded");
 
         assert!(result.to_string().contains("server shutdown timed out"));
+    }
+
+    #[tokio::test]
+    async fn server_signal_begins_runtime_drain_while_real_http_is_still_open() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(
+            mai_store::MaiStore::open_in_data_dir(dir.path())
+                .await
+                .unwrap(),
+        );
+        let runtime = test_runtime(&dir, store).await;
+        let entered = CancellationToken::new();
+        let release_http = CancellationToken::new();
+        let handler = {
+            let entered = entered.clone();
+            let release = release_http.clone();
+            move || async move {
+                entered.cancel();
+                release.cancelled().await;
+                "done"
+            }
+        };
+        let listener = bind_server_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let shutdown = CancellationToken::new();
+        let signal = CancellationToken::new();
+        let started = CancellationToken::new();
+        let finish_cleanup = CancellationToken::new();
+        let task = tokio::spawn({
+            let request = signal.clone();
+            let started = started.clone();
+            let finish_cleanup = finish_cleanup.clone();
+            async move {
+                let server = axum::serve(
+                    listener,
+                    axum::Router::new().route("/slow", axum::routing::get(handler)),
+                )
+                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                .into_future();
+                serve_until_shutdown(
+                    server,
+                    async move {
+                        request.cancelled().await;
+                        ServerShutdownCause::Signal
+                    },
+                    shutdown,
+                    || runtime.begin_review_shutdown(),
+                    async {
+                        started.cancel();
+                        finish_cleanup.cancelled().await;
+                        runtime.drain_review_workers().await
+                    },
+                    async {},
+                    runtime.shutdown(),
+                )
+                .await
+            }
+        });
+        let http =
+            tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
+            .await
+            .unwrap();
+        signal.cancel();
+        // 旧入口在 HTTP 排空前不会开始 runtime drain，必定在这里超时。
+        tokio::time::timeout(Duration::from_secs(5), started.cancelled())
+            .await
+            .unwrap();
+        assert!(!http.is_finished());
+        release_http.cancel();
+        assert_eq!(
+            "done",
+            tokio::time::timeout(Duration::from_secs(5), http)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(!task.is_finished(), "未完成的 runtime 清理不能被当作排空");
+        finish_cleanup.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

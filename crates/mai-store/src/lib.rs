@@ -36,6 +36,7 @@ mod logs;
 mod parent_saves;
 mod project_pull_request_states;
 mod projects;
+pub use projects::ProjectSettingsPatch;
 mod reference_schema;
 mod references;
 mod resource_deletion;
@@ -68,7 +69,8 @@ pub use review_jobs::{
     ProjectReviewCiPendingSkipResult, ProjectReviewCiWatchEnqueueResult,
     ProjectReviewDiscoveryAdmission, ProjectReviewJobEnqueueDisposition,
     ProjectReviewJobEnqueueResult, ProjectReviewReviewableJobEnqueueResult,
-    ProjectReviewSubmissionAdmission, REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS,
+    ProjectReviewSubmissionAdmission, REVIEW_JOB_HEARTBEAT_SQLITE_BUSY_TIMEOUT_SECS,
+    REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS, ReviewSubmissionCaller, ReviewSubmissionRunIdentity,
 };
 pub use sqlite_busy::is_retryable_sqlite_error;
 pub use store::MaiStore;

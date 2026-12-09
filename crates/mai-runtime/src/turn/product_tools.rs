@@ -179,7 +179,7 @@ impl MaiProductTools {
 
         let execution = self
             .runtime
-            .execute_project_github_api_request(&self.agent, &request)
+            .execute_project_github_api_request(&self.agent, &request, &context)
             .await?;
         let mut output_artifacts = Vec::new();
         if execution.full_output != execution.model_output {

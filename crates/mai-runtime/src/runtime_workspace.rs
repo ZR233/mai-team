@@ -153,6 +153,9 @@ impl AgentRuntime {
         owner: String,
         cancellation_token: CancellationToken,
     ) -> Result<ProjectReviewCycleResult> {
+        let _claim =
+            self.local_review_attempts
+                .register(job.id, &owner, cancellation_token.clone())?;
         if !cancellation_token.is_cancelled() {
             self.restore_claimed_review_agent(&job).await?;
         }

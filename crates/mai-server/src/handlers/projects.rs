@@ -546,6 +546,37 @@ mod tests {
                 .get(),
             16
         );
+        let clear = client
+            .patch(&url)
+            .json(&serde_json::json!({
+                "reviewer_extra_prompt": "", "auto_review_enabled": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            clear.json::<serde_json::Value>().await.unwrap()["project"]["reviewer_extra_prompt"],
+            serde_json::Value::Null
+        );
+        let read = client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                &read["reviewer_extra_prompt"],
+                &read["max_concurrent_reviews"]
+            ),
+            (&serde_json::Value::Null, &serde_json::json!(16))
+        );
         done.send(()).unwrap();
         server.await.unwrap();
     }

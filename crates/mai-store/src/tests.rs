@@ -3240,6 +3240,63 @@ async fn review_attempt_start_atomically_increments_job_and_creates_run() {
     );
 }
 
+async fn bind_review_submission_fixture(
+    store: &MaiStore,
+    mut job: ProjectReviewJobSummary,
+    reviewer_id: Uuid,
+    turn_id: &str,
+) -> ReviewSubmissionCaller {
+    let mut reviewer = test_agent_summary(reviewer_id, Some(job.id), Utc::now());
+    reviewer.project_id = Some(job.project_id);
+    store.insert_agent(&reviewer, None).await.unwrap();
+    let owner = job.lease_owner.clone().unwrap();
+    let run_id = job.active_run_id.unwrap();
+    job.status = ProjectReviewJobStatus::Running;
+    job.reviewer_agent_id = Some(reviewer_id);
+    assert!(
+        store
+            .save_claimed_project_review_job(job.clone(), owner.clone())
+            .await
+            .unwrap()
+    );
+    store
+        .bind_active_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.into())
+        .await
+        .unwrap();
+    ReviewSubmissionCaller {
+        project_id: job.project_id,
+        run_id,
+        reviewer_id,
+        owner,
+        identity: ReviewSubmissionRunIdentity::Turn(turn_id.into()),
+    }
+}
+
+async fn claim_review_submission_fixture(
+    store: &MaiStore,
+    job: &ProjectReviewJobSummary,
+    owner: &str,
+) -> ReviewSubmissionCaller {
+    store.enqueue_project_review_job(job.clone()).await.unwrap();
+    let now = Utc::now();
+    let claimed = store
+        .claim_due_project_review_job(
+            job.project_id,
+            owner.into(),
+            now,
+            now + chrono::TimeDelta::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, job.id);
+    let attempt = store
+        .begin_claimed_project_review_attempt(job.id, owner.into(), Uuid::new_v4(), now)
+        .await
+        .unwrap();
+    bind_review_submission_fixture(store, attempt, Uuid::new_v4(), "submission-turn").await
+}
+
 #[tokio::test]
 async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
     let (_dir, store) = store().await;
@@ -3267,14 +3324,16 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
         .expect("claim")
         .expect("claimed job");
     let run_id = Uuid::new_v4();
-    store
+    let active = store
         .begin_claimed_project_review_attempt(job_id, owner.clone(), run_id, started_at)
         .await
         .expect("begin attempt");
+    let reviewer_id = Uuid::new_v4();
+    let caller = bind_review_submission_fixture(&store, active, reviewer_id, "turn-43").await;
     let submitted_at = started_at + chrono::TimeDelta::seconds(10);
     store
         .record_project_review_submission_intent(
-            project_id,
+            caller,
             ProjectReviewSubmissionIntent {
                 job_id,
                 head_sha: "head".to_string(),
@@ -3326,7 +3385,7 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
             job_id: Some(job_id),
             attempt_index: 1,
             project_id,
-            reviewer_agent_id: Some(Uuid::new_v4()),
+            reviewer_agent_id: Some(reviewer_id),
             input_id: None,
             turn_id: Some(turn_id.clone()),
             started_at,
@@ -3382,14 +3441,33 @@ async fn submitted_attempt_archives_run_before_releasing_job_ownership() {
             .contains("no longer the active unfinished attempt")
     );
 
-    let completed = store
+    let mut completed = store
         .load_project_review_job(project_id, job_id)
         .await
         .expect("load completed job")
         .expect("completed job");
     assert_eq!(None, completed.active_run_id);
-    assert_eq!(None, completed.lease_owner);
-    assert_eq!(None, completed.lease_expires_at);
+    assert_eq!(completed.lease_owner, Some(owner.clone()));
+    assert_eq!(completed.lease_expires_at, receipted.lease_expires_at);
+    assert!(
+        store
+            .claim_due_project_review_cleanup_task(
+                "cleanup-before-release".into(),
+                submitted_at,
+                submitted_at + chrono::TimeDelta::minutes(5),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    completed.lease_owner = None;
+    completed.lease_expires_at = None;
+    assert!(
+        store
+            .save_claimed_project_review_job(completed, owner)
+            .await
+            .unwrap()
+    );
     assert!(
         store
             .claim_due_project_review_cleanup_task(
@@ -3963,10 +4041,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         .await
         .unwrap();
     let job = test_review_job(project_id, 11, "head", None);
-    store
-        .save_project_review_job(job.clone())
-        .await
-        .expect("save job");
+    let caller = claim_review_submission_fixture(&store, &job, "submitting-worker").await;
     let created_at = Utc::now();
     let intent = ProjectReviewSubmissionIntent {
         job_id: job.id,
@@ -3977,8 +4052,8 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         created_at,
     };
     let (first, second) = tokio::join!(
-        store.record_project_review_submission_intent(project_id, intent.clone()),
-        store.record_project_review_submission_intent(project_id, intent.clone()),
+        store.record_project_review_submission_intent(caller.clone(), intent.clone()),
+        store.record_project_review_submission_intent(caller.clone(), intent.clone()),
     );
     let admissions = [first.unwrap(), second.unwrap()];
     assert!(admissions.contains(&ProjectReviewSubmissionAdmission::Send));
@@ -3991,7 +4066,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Reconcile(intent.clone()),
         store
-            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .record_project_review_submission_intent(caller.clone(), body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -4009,7 +4084,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Send,
         store
-            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .record_project_review_submission_intent(caller.clone(), body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -4022,7 +4097,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     assert_eq!(
         ProjectReviewSubmissionAdmission::Reconcile(body_only_retry.clone()),
         store
-            .record_project_review_submission_intent(project_id, body_only_retry.clone())
+            .record_project_review_submission_intent(caller.clone(), body_only_retry.clone())
             .await
             .unwrap(),
     );
@@ -4032,14 +4107,38 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         .unwrap()
         .unwrap();
 
+    let mut run = store
+        .load_project_review_run(project_id, caller.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let turn = run.summary.turn_id.as_ref().unwrap().clone();
+    run.summary.finished_at = Some(Utc::now());
+    run.summary.status = ProjectReviewRunStatus::Interrupted;
+    run.history = Some(ThreadTurnHistory {
+        turn: completed_turn(
+            turn,
+            caller.reviewer_id.to_string(),
+            created_at.timestamp_millis(),
+            Utc::now().timestamp_millis(),
+        ),
+        items: Vec::new(),
+        context_disposition: ThreadContextDisposition::Active,
+    });
+    store.finish_project_review_run(&run).await.unwrap();
     let owner = "reconciliation-worker".to_string();
     let mut reconciling = pending;
     reconciling.status = ProjectReviewJobStatus::Reconciling;
     reconciling.next_attempt_at = Some(created_at);
-    store
-        .save_project_review_job(reconciling)
-        .await
-        .expect("schedule reconciliation");
+    reconciling.active_run_id = None;
+    reconciling.lease_owner = None;
+    reconciling.lease_expires_at = None;
+    assert!(
+        store
+            .save_claimed_project_review_job(reconciling, caller.owner.clone())
+            .await
+            .unwrap()
+    );
     let claimed = store
         .claim_due_project_review_job(
             project_id,
@@ -4050,7 +4149,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         .await
         .expect("claim reconciliation")
         .expect("due reconciliation");
-    assert_eq!(Some(owner), claimed.lease_owner);
+    assert_eq!(Some(owner.clone()), claimed.lease_owner);
 
     let receipt = ProjectReviewSubmissionReceipt {
         github_review_id: 123,
@@ -4059,22 +4158,43 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         html_url: Some("https://example.test/review/123".to_string()),
         submitted_at: Utc::now(),
     };
-    let completed = store
+    let mut completed = store
         .record_project_review_submission_receipt(job.id, receipt.clone())
         .await
         .expect("record receipt");
     assert_eq!(ProjectReviewJobStatus::Succeeded, completed.status);
     assert_eq!(Some(receipt.clone()), completed.submission_receipt);
-    assert_eq!(
-        ProjectReviewSubmissionAdmission::Submitted(receipt),
+    assert!(
         store
-            .record_project_review_submission_intent(project_id, body_only_retry)
+            .record_project_review_submission_intent(caller, body_only_retry)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .record_project_review_submission_receipt(job.id, receipt.clone())
             .await
             .unwrap(),
+        completed,
     );
     assert_eq!(None, completed.active_run_id);
-    assert_eq!(None, completed.lease_owner);
-    assert_eq!(None, completed.lease_expires_at);
+    assert_eq!(Some(owner.clone()), completed.lease_owner);
+    assert_eq!(claimed.lease_expires_at, completed.lease_expires_at);
+    completed.lease_owner = None;
+    completed.lease_expires_at = None;
+    assert!(
+        store
+            .save_claimed_project_review_job(completed.clone(), owner)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .load_project_review_job(project_id, job.id)
+            .await
+            .unwrap(),
+        Some(completed.clone())
+    );
     assert_eq!(None, completed.next_attempt_at);
     assert_eq!(None, completed.failure);
 }
@@ -4083,13 +4203,17 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
 async fn stale_worker_snapshot_cannot_overwrite_terminal_submission_receipt() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
-    let mut stale_worker_snapshot = test_review_job(project_id, 111, "head", None);
-    stale_worker_snapshot.status = ProjectReviewJobStatus::Running;
-    stale_worker_snapshot.updated_at = Utc::now();
     store
-        .save_project_review_job(stale_worker_snapshot.clone())
+        .insert_project(&test_project_summary(project_id, Uuid::new_v4()))
         .await
-        .expect("save running job");
+        .unwrap();
+    let queued = test_review_job(project_id, 111, "head", None);
+    let caller = claim_review_submission_fixture(&store, &queued, "original-worker").await;
+    let mut stale_worker_snapshot = store
+        .load_project_review_job(project_id, queued.id)
+        .await
+        .unwrap()
+        .unwrap();
     let receipt = ProjectReviewSubmissionReceipt {
         github_review_id: 456,
         event: ProjectReviewDecision::Approve,
@@ -4099,7 +4223,7 @@ async fn stale_worker_snapshot_cannot_overwrite_terminal_submission_receipt() {
     };
     store
         .record_project_review_submission_intent(
-            project_id,
+            caller,
             ProjectReviewSubmissionIntent {
                 job_id: stale_worker_snapshot.id,
                 head_sha: receipt.head_sha.clone(),

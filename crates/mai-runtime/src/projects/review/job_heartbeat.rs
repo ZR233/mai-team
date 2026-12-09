@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::worker::ProjectReviewWorkerOps;
 
 const REVIEW_JOB_HEARTBEAT_OPERATION_TIMEOUT: Duration =
-    Duration::from_secs(mai_store::REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS + 5);
+    Duration::from_secs(mai_store::REVIEW_JOB_HEARTBEAT_SQLITE_BUSY_TIMEOUT_SECS + 2);
 const REVIEW_JOB_HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(super) async fn run_project_review_job_heartbeat(
@@ -18,6 +18,7 @@ pub(super) async fn run_project_review_job_heartbeat(
     attempt_cancellation_token: CancellationToken,
 ) {
     let mut completed_heartbeats = 0;
+    let mut consecutive_failures = 0;
     loop {
         tokio::select! {
             _ = sleep(heartbeat_delay(completed_heartbeats)) => {
@@ -35,6 +36,7 @@ pub(super) async fn run_project_review_job_heartbeat(
                 match heartbeat {
                     HeartbeatOperation::Completed(Ok(true)) => {
                         completed_heartbeats += 1;
+                        consecutive_failures = 0;
                     }
                     HeartbeatOperation::Completed(Ok(false)) => {
                         let current = wait_heartbeat_operation(
@@ -68,7 +70,7 @@ pub(super) async fn run_project_review_job_heartbeat(
                         break;
                     }
                     HeartbeatOperation::Completed(Err(error)) => {
-                        if heartbeat_error_requires_attempt_cancellation(&error) {
+                        if heartbeat_error_requires_attempt_cancellation(&error) || consecutive_failures >= 1 {
                             tracing::warn!(job_id = %job_id, "review job heartbeat failed: {error}");
                             attempt_cancellation_token.cancel();
                             break;
@@ -78,22 +80,16 @@ pub(super) async fn run_project_review_job_heartbeat(
                             retry_delay_ms = REVIEW_JOB_HEARTBEAT_RETRY_DELAY.as_millis(),
                             "review job heartbeat hit temporary SQLite contention; retrying"
                         );
+                        consecutive_failures += 1;
                         completed_heartbeats = 0;
                         if !wait_heartbeat_retry(&cancellation_token).await {
                             break;
                         }
                     }
                     HeartbeatOperation::TimedOut => {
-                        tracing::warn!(
-                            job_id = %job_id,
-                            timeout_seconds = REVIEW_JOB_HEARTBEAT_OPERATION_TIMEOUT.as_secs(),
-                            retry_delay_ms = REVIEW_JOB_HEARTBEAT_RETRY_DELAY.as_millis(),
-                            "review job heartbeat operation timed out; retrying"
-                        );
-                        completed_heartbeats = 0;
-                        if !wait_heartbeat_retry(&cancellation_token).await {
-                            break;
-                        }
+                        tracing::warn!(job_id = %job_id, "审查心跳没有在预算内确认续租，取消本地尝试");
+                        attempt_cancellation_token.cancel();
+                        break;
                     }
                     HeartbeatOperation::Cancelled => break,
                 }
@@ -185,7 +181,7 @@ mod tests {
         );
         assert!(
             REVIEW_JOB_HEARTBEAT_OPERATION_TIMEOUT.as_secs()
-                > mai_store::REVIEW_JOB_SQLITE_BUSY_TIMEOUT_SECS
+                > mai_store::REVIEW_JOB_HEARTBEAT_SQLITE_BUSY_TIMEOUT_SECS
         );
         assert!(
             super::super::job::REVIEW_JOB_HEARTBEAT_SECONDS

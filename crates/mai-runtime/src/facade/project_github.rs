@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod submission;
+
 use crate::shell_quote_word;
 use chrono::{DateTime, Utc};
 use mai_docker::{SidecarParams, project_agent_workspace_volume};
@@ -8,7 +10,6 @@ use mai_protocol::{
     ProjectReviewFailureCategory, ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt,
     ProjectSummary, now,
 };
-use mai_store::ProjectReviewSubmissionAdmission;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -74,6 +75,7 @@ impl AgentRuntime {
         &self,
         agent: &AgentRecord,
         request: &turn::product_tools::GithubApiRequest,
+        call: &any_agent::tool::opaque::CallContext,
     ) -> Result<GithubApiExecution> {
         let method = github::normalize_github_api_method(request.method.as_str())?;
         let path = github::normalize_github_api_get_path(&request.path)?;
@@ -120,7 +122,7 @@ impl AgentRuntime {
             summary.role.as_ref(),
             &summary.model,
         )?;
-        let mut submission_intent = None;
+        let mut submission = None;
         if let Some(submitted_pr) = projects::review::project_review_submission_pr(&method, &path) {
             let context = review_context.as_ref().ok_or_else(|| {
                 RuntimeError::InvalidInput(
@@ -179,30 +181,10 @@ impl AgentRuntime {
             append_review_job_marker(body_object, context.run_id)?;
             let intent =
                 review_submission_intent(context.run_id, &context.target.head_sha, body_object)?;
-            match self
-                .deps
-                .store
-                .record_project_review_submission_intent(project_id, intent.clone())
-                .await?
-            {
-                ProjectReviewSubmissionAdmission::Send => {}
-                ProjectReviewSubmissionAdmission::Submitted(receipt) => {
-                    return github_receipt_execution(&receipt);
-                }
-                ProjectReviewSubmissionAdmission::Reconcile(pending) => {
-                    if let Some(receipt) = self
-                        .reconcile_project_review_submission(&account, &project_summary, &pending)
-                        .await?
-                    {
-                        return github_receipt_execution(&receipt);
-                    }
-                    return Err(RuntimeError::InvalidInput(format!(
-                        "GitHub review submission for job {} remains uncertain; reconciliation found no receipt yet",
-                        context.run_id
-                    )));
-                }
-            }
-            submission_intent = Some(intent);
+            let caller = self
+                .review_submission_caller(project_id, summary.id, context.run_id, call)
+                .await?;
+            submission = Some((caller, intent));
             tracing::info!(
                 project_id = %project_id,
                 run_id = %context.run_id,
@@ -240,61 +222,46 @@ impl AgentRuntime {
                 shell_quote_word(&path)
             )
         };
-        let output = self
-            .deps
-            .docker
-            .run_sidecar_shell_env(&SidecarParams {
-                name: &sidecar_name,
-                image: &self.sidecar_image,
-                command: &command,
-                args: &[],
-                cwd: Some(projects::workspace::AGENT_WORKSPACE_REPO_PATH),
-                env: &env,
-                workspace_volume: Some(&workspace_volume),
-                mounts: &[],
-                timeout_secs: Some(120),
-            })
-            .await?;
+        let send = async {
+            self.deps
+                .docker
+                .run_sidecar_shell_env(&SidecarParams {
+                    name: &sidecar_name,
+                    image: &self.sidecar_image,
+                    command: &command,
+                    args: &[],
+                    cwd: Some(projects::workspace::AGENT_WORKSPACE_REPO_PATH),
+                    env: &env,
+                    workspace_volume: Some(&workspace_volume),
+                    mounts: &[],
+                    timeout_secs: Some(120),
+                })
+                .await
+                .map_err(RuntimeError::from)
+        };
+        if let Some((caller, intent)) = submission {
+            let account = &account;
+            let project_summary = &project_summary;
+            return submission::dispatch_review_submission(
+                &self.deps.store,
+                caller,
+                intent,
+                token,
+                || !self.is_review_shutdown_requested(),
+                send,
+                |pending| async move {
+                    self.reconcile_project_review_submission(account, project_summary, &pending)
+                        .await
+                },
+            )
+            .await;
+        }
+        let output = send.await?;
         if output.status != 0 {
             let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), token);
-            if let Some(intent) = submission_intent.as_ref() {
-                if github_inline_position_is_invalid(&output.stdout, &output.stderr)
-                    && intent.comment_count > 0
-                {
-                    self.deps
-                        .store
-                        .record_project_review_submission_rejection(
-                            intent.clone(),
-                            invalid_inline_position_failure(message.clone()),
-                            now(),
-                        )
-                        .await?;
-                } else if github::github_error_message_is_retryable(&message) {
-                    self.deps
-                        .store
-                        .mark_project_review_submission_reconciling(intent.job_id, now())
-                        .await?;
-                }
-            }
             return Err(RuntimeError::InvalidInput(format!(
                 "GitHub API {method} {path} failed: {message}"
             )));
-        }
-        if let Some(intent) = submission_intent {
-            let receipt = match review_submission_receipt_from_response(&intent, &output.stdout) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    self.deps
-                        .store
-                        .mark_project_review_submission_reconciling(intent.job_id, now())
-                        .await?;
-                    return Err(error);
-                }
-            };
-            self.deps
-                .store
-                .record_project_review_submission_receipt(intent.job_id, receipt)
-                .await?;
         }
         Ok(GithubApiExecution::new(
             output.stdout,
@@ -319,45 +286,16 @@ impl AgentRuntime {
                     intent.job_id
                 ))
             })?;
-        let marker = review_job_marker(intent.job_id);
-        for page in 1..=10 {
+        submission::reconcile_review_receipt(&self.deps.store, intent, |page| async move {
             let path = format!(
                 "/repos/{}/{}/pulls/{}/reviews?per_page=100&page={page}",
                 github::github_path_segment(&project.owner),
                 github::github_path_segment(&project.repo),
                 job.pr
             );
-            let reviews = self.project_github_api_get(Some(account), &path).await?;
-            let Some(reviews) = reviews.as_array() else {
-                return Err(RuntimeError::InvalidInput(
-                    "GitHub reviews response is not an array".to_string(),
-                ));
-            };
-            let receipt = reviews.iter().find_map(|review| {
-                let body_matches = review
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .is_some_and(|body| body.contains(&marker));
-                let head_matches = review
-                    .get("commit_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|head| head == intent.head_sha);
-                (body_matches && head_matches)
-                    .then(|| review_submission_receipt_from_value(intent, review))
-            });
-            if let Some(receipt) = receipt {
-                let receipt = receipt?;
-                self.deps
-                    .store
-                    .record_project_review_submission_receipt(intent.job_id, receipt.clone())
-                    .await?;
-                return Ok(Some(receipt));
-            }
-            if reviews.len() < 100 {
-                break;
-            }
-        }
-        Ok(None)
+            self.project_github_api_get(Some(account), &path).await
+        })
+        .await
     }
 }
 

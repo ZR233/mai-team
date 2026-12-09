@@ -43,9 +43,8 @@ async fn execute_claim(
     owner: String,
     attempt_cancel: CancellationToken,
 ) -> bool {
-    use mai_protocol::ProjectReviewJobStatus;
     project_job_state_projection(ops, &job, None, None).await;
-    if job.status == ProjectReviewJobStatus::Reconciling {
+    if job.submission_intent.is_some() && job.submission_receipt.is_none() {
         let result = tokio::select! {
             biased;
             _ = attempt_cancel.cancelled() => None,
@@ -193,8 +192,18 @@ async fn execute_claim(
     if current.lease_owner.as_deref() != Some(owner.as_str()) || current.status.is_terminal() {
         return true;
     }
-    if current.status == mai_protocol::ProjectReviewJobStatus::Reconciling {
-        schedule_review_reconciliation(&mut current, None);
+    if current.submission_intent.is_some()
+        && !matches!(
+            attempt,
+            Err(crate::RuntimeError::ProjectReviewRunFinalization { .. })
+        )
+    {
+        if current.active_run_id.is_some() {
+            // Run 已由本次尝试归档；存储的状态迁移负责移交 active_run 指针。
+            begin_review_reconciliation(&mut current, None);
+        } else {
+            schedule_review_reconciliation(&mut current, None);
+        }
         let _ = ops
             .ops
             .save_claimed_project_review_job(current.clone(), owner)
@@ -420,6 +429,20 @@ async fn run_claimed_project_review_reconciliation(
 
 fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<&RuntimeError>) {
     let current_time = Utc::now();
+    if job.status.is_terminal() {
+        // 已撤销的 Job 只允许只读核对，不回到可执行状态；超时仍保留原意图。
+        job.next_attempt_at = job
+            .submission_intent
+            .as_ref()
+            .map(|intent| intent.created_at + TimeDelta::minutes(5))
+            .filter(|deadline| *deadline > current_time)
+            .map(|deadline| (current_time + TimeDelta::seconds(10)).min(deadline));
+        job.lease_owner = None;
+        job.lease_expires_at = None;
+        job.updated_at = current_time;
+        return;
+    }
+
     if let Some(error) = error
         && let Some(delay) = crate::github::github_rate_limit_delay(error)
         && let Ok(delay) = TimeDelta::from_std(delay)

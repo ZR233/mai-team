@@ -10,12 +10,20 @@ impl projects::service::ProjectLifecycleOps for Arc<AgentRuntime> {
         &self,
         project: ProjectSummary,
         request: mai_protocol::UpdateProjectRequest,
-    ) -> Result<ProjectSummary> {
+    ) -> Result<mai_store::ProjectSettingsPatch> {
         Ok(self
             .deps
             .store
             .patch_project_settings(project, request)
             .await?)
+    }
+
+    async fn revoke_project_review_jobs(&self, project_id: ProjectId) -> Result<()> {
+        self.deps
+            .store
+            .cancel_active_project_review_jobs(project_id, now())
+            .await?;
+        Ok(())
     }
 
     async fn delete_project_from_store(&self, project_id: ProjectId) -> Result<()> {

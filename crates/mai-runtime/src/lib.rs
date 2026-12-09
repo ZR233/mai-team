@@ -46,6 +46,7 @@ mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
 mod runtime_review_ownership;
+mod runtime_review_submission;
 mod runtime_review_traits;
 mod runtime_sdk;
 mod runtime_skills;
@@ -234,7 +235,8 @@ pub struct AgentRuntime {
     mai_config: Arc<RwLock<MaiConfig>>,
     agent_registry: agent_registry::AgentRegistry,
     session_history: session_history::SessionHistory,
-    review_shutdown_requested: std::sync::atomic::AtomicBool,
+    local_review_attempts: runtime_review_submission::LocalReviewAttempts,
+    review_shutdown_token: tokio_util::sync::CancellationToken,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
     cache_root: PathBuf,

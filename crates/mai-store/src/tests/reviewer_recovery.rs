@@ -22,10 +22,9 @@ async fn start_with_reviewer(
     let mut job = test_review_job(project_id, 3156, "head", None);
     let now = job.created_at;
     let reviewer = Uuid::new_v4();
-    store
-        .insert_agent(&test_agent_summary(reviewer, Some(job.id), now), None)
-        .await
-        .unwrap();
+    let mut agent = test_agent_summary(reviewer, Some(job.id), now);
+    agent.project_id = Some(project_id);
+    store.insert_agent(&agent, None).await.unwrap();
     let id = job.id;
     store.enqueue_project_review_job(job).await.unwrap();
     store
@@ -166,7 +165,14 @@ async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
         .insert_project(&test_project_summary(project, Uuid::new_v4()))
         .await
         .unwrap();
-    let (job, reviewer, _) = start_with_reviewer(&store, project).await;
+    let (job, reviewer, run_id) = start_with_reviewer(&store, project).await;
+    let caller = ReviewSubmissionCaller {
+        project_id: project,
+        run_id,
+        reviewer_id: reviewer,
+        owner: "old-worker".into(),
+        identity: ReviewSubmissionRunIdentity::Input("old-input".into()),
+    };
     let expired_at = job.lease_expires_at.unwrap() + chrono::TimeDelta::seconds(1);
     let intent = ProjectReviewSubmissionIntent {
         job_id: job.id,
@@ -179,11 +185,19 @@ async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
 
     assert_eq!(
         store
-            .record_project_review_submission_intent(project, intent.clone())
+            .record_project_review_submission_intent(caller.clone(), intent.clone())
             .await
             .unwrap(),
         ProjectReviewSubmissionAdmission::Send,
     );
+    let mut archived = store
+        .load_project_review_run(project, run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    archived.summary.finished_at = Some(expired_at);
+    archived.summary.status = ProjectReviewRunStatus::Interrupted;
+    store.finish_project_review_run(&archived).await.unwrap();
     store.delete_agent(reviewer).await.unwrap();
     store
         .recover_expired_project_review_jobs(project, expired_at)
@@ -222,12 +236,11 @@ async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
             .await
             .is_err()
     );
-    assert_eq!(
+    assert!(
         store
-            .record_project_review_submission_intent(project, intent.clone())
+            .record_project_review_submission_intent(caller.clone(), intent.clone())
             .await
-            .unwrap(),
-        ProjectReviewSubmissionAdmission::Reconcile(intent.clone()),
+            .is_err()
     );
 
     let receipt = ProjectReviewSubmissionReceipt {
@@ -247,13 +260,13 @@ async fn deleting_reviewer_preserves_submission_admission_and_receipt() {
         .recover_expired_project_review_jobs(project, expired_at)
         .await
         .unwrap();
-    assert_eq!(
+    assert!(
         store
-            .record_project_review_submission_intent(project, intent.clone())
+            .record_project_review_submission_intent(caller.clone(), intent.clone())
             .await
-            .unwrap(),
-        ProjectReviewSubmissionAdmission::Submitted(receipt.clone()),
+            .is_err()
     );
+
     let submitted = store
         .load_project_review_job(project, job.id)
         .await

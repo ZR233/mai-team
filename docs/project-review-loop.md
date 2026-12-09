@@ -27,6 +27,10 @@ Queued -> Preparing -> Running -> SubmissionPending -> Reconciling -> Succeeded
 范围说明、未保存状态、保存中状态和失败反馈。自动 Review 关闭时仍可保存配置；
 切换项目不能串用草稿。保存成功后立即唤醒调度，无需重启服务。
 
+Reviewer 提示词在 PATCH 中缺省表示不修改，空字符串表示清空。界面必须发送空字符串
+落实“留空表示无提示词”的约定，不能把 `null` 当作清空。自动 Review 的撤销只发生在
+持久化配置从 `true` 转为 `false` 时；重复保存 `false` 或只改并发上限不取消手动审查。
+
 扩容允许及时领取更多 Job。缩容只限制新领取，不取消既有尝试；在途任务自然结束后
 收敛到新上限。该上限不是整台服务的总配额，提高并发会增加同时占用的模型、Docker
 与 GitHub 资源。并行任务不保证按入队顺序完成。
@@ -132,6 +136,15 @@ worker 只从数据库原子 claim 到期 Job。claim 写入实例 owner，租�
 数据库事务保证同一 Job 只有一个 owner、同 PR 不重叠、项目执行租约不超过持久化上限。
 关停先停止新领取，再取消并排空该项目全部消费者；不得遗留脱离项目生命周期的后台执行。
 
+服务收到退出信号时立即关闭本地 Review 准入并通知消费者取消，HTTP、relay 与 Review
+排空并行进行，再关闭 Thread 和会话资源。应用总关闭预算为 180 秒，超时明确报错，
+不记作排空成功；systemd 的 `TimeoutStopSec` 应大于该预算，部署使用 210 秒。
+schema 40→41 升级会删除旧单 Reviewer 列，必须先停止旧版本实例，不能滚动保留旧二进制
+访问已升级数据库；现存 Job、Run、Thread 和历史保留。
+
+心跳仍每 15 秒续 60 秒租约，心跳专用数据库锁等待为 5 秒、单次操作预算 7 秒，
+临时争用最多重试一次。拿到写锁后以实际时间检查租约，不能用排队前的时间续活过期 owner。
+
 非手动 Job 被 claim 后必须再次读取当前 head、review 历史和 CI。此时 CI 仍在运行
 则在同一事务中进入 `Skipped(CiPending)` 并登记 CI watch，不创建 Reviewer；
 下一条不同 completed delivery 可以建立下一代 Job，completed delivery 丢失时由
@@ -161,6 +174,8 @@ server 启动时：
   marker 对应的 Job 尚合法时不能因 `reviewer_agent_id` 尚未回写而删除 Reviewer，
   也不能把其他消费者仍在运行的 Run 归档或取消。
 - 恢复和停用调度时按项目查询所有未结束的 `Syncing`、`Running` Run。历史页面可独立分页。
+- 无法证明规范历史的旧 Run 保留历史行与 `active_run_id`，仅隔离其自身及同 PR 的接管，
+  不阻止同项目其他 PR 领取，也不因恢复失败重新开放已经提交过的 POST。
 
 ## Reviewer 与 Thread 生命周期
 
@@ -221,6 +236,11 @@ Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery �
 租约心跳更新失败时重新读取 Job：如果当前 Job 已有有效提交回执，则只停止心跳并允许 turn 正常完成收尾；其他租约丢失或读取失败场景立即取消本地尝试，避免无法确认 owner 时继续产生副作用。取消 Agent turn 会同时触发 PL 对受管 exec 进程的清理。
 
 ## GitHub 最终提交幂等
+
+首次发送的授权事务同时核对真实调用 Turn/Input 对应的当前 Run、Reviewer、本机实际领取的
+owner、未过期租约和项目可提交状态。停用或 supersede 先发生时必须拒绝发送。已经授权并
+发出的外部请求不能假装撤回：迟到成功回执仍须耐久保存，响应丢失只能按原 intent 只读对账，
+不能因取消或换代复活终态再 POST。模型不可自行提供或推断执行 owner。
 
 Reviewer 调查期间不得提交单条评论。最终 review POST 前，Mai 必须先持久化 `SubmissionIntent`，包括 Job ID、head SHA、event、正文 hash、评论数量和创建时间。服务端自动在 review 正文追加：
 

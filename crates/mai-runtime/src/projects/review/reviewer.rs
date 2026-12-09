@@ -724,7 +724,7 @@ mod tests {
         assert!(error.to_string().contains("attach failed"));
         assert_eq!(
             *ops.operations.lock().await,
-            vec!["create_context", "attach_context"]
+            vec!["rebuild_context", "attach_context"]
         );
     }
 
@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(
             *ops.operations.lock().await,
             vec![
-                "create_context",
+                "rebuild_context",
                 "attach_context",
                 "ensure_container",
                 "ensure_thread",

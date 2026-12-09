@@ -5,17 +5,28 @@ use mai_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
+/// 项目 PATCH 的提交结果；停用标志以同一个 SQLite 事务内读到的旧值为准。
+pub struct ProjectSettingsPatch {
+    pub summary: ProjectSummary,
+    pub review_disabled: bool,
+}
+
 impl MaiStore {
     /// PATCH 仅写请求明确指定的属性；过期的项目或投影摘要不能回写审查配置。
     pub async fn patch_project_settings(
         &self,
         project: ProjectSummary,
         request: UpdateProjectRequest,
-    ) -> Result<ProjectSummary> {
+    ) -> Result<ProjectSettingsPatch> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let mut connection = open_review_job_connection(&path)?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous: bool = tx.query_row(
+                "SELECT auto_review_enabled FROM projects WHERE id=?1",
+                [project.id.to_string()], |row| row.get(0)
+            )?;
+            let review_disabled = previous && request.auto_review_enabled == Some(false);
             let prompt_changed = request.reviewer_extra_prompt.is_some();
             let trim = |value: Option<String>| value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
             let changed = tx.execute(
@@ -34,12 +45,12 @@ impl MaiStore {
                 return Err(StoreError::InvalidConfig(format!("项目 {} 不存在或正在删除", project.id)));
             }
             // 停用自动审查和撤销已有自动领取在同一事务内可见。手动重新审查仍可在关闭后发起。
-            if request.auto_review_enabled == Some(false) {
+            if review_disabled {
                 crate::review_jobs::cancel_review_jobs(&tx, project.id, Utc::now())?;
             }
             let summary = refresh_projection(&tx, project, None)?;
             tx.commit()?;
-            Ok(summary)
+            Ok(ProjectSettingsPatch { summary, review_disabled })
         }).await.map_err(|error| StoreError::InvalidConfig(format!("project settings task failed: {error}")))?
     }
 

@@ -134,6 +134,17 @@ test("Review 设置读取已保存值，保存后持久化并在重载后读回"
   await page.reload()
   await expect(page.getByLabel("Max concurrent reviews")).toHaveValue("4")
   await expect(page.getByLabel("Reviewer instructions")).toHaveValue("Focus on error handling")
+
+  // 清空已有提示词再次保存：PATCH 里 null 被后端当缺省，清空必须发送空字符串。
+  await page.getByLabel("Reviewer instructions").fill("")
+  await expect(page.getByText("Unsaved changes")).toBeVisible()
+  await save.click()
+  await expect(page.getByText("Review settings saved").nth(1)).toBeVisible()
+  expect(patchBodies[1]).toEqual({ auto_review_enabled: true, max_concurrent_reviews: 4, reviewer_extra_prompt: "" })
+  await expect(save).toBeDisabled()
+  await page.reload()
+  await expect(page.getByLabel("Max concurrent reviews")).toHaveValue("4")
+  await expect(page.getByLabel("Reviewer instructions")).toHaveValue("")
 })
 
 test("服务端保存失败保留草稿并展示错误，切换项目不携带旧值", async ({ page }) => {

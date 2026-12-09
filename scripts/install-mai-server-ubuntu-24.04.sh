@@ -399,6 +399,7 @@ EnvironmentFile=$ENV_FILE
 ExecStart=$BIN_PATH --data-path $DATA_DIR
 Restart=always
 RestartSec=5
+TimeoutStopSec=210
 WorkingDirectory=$DATA_DIR
 MemoryHigh=1500M
 MemoryMax=3000M

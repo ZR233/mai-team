@@ -71,7 +71,8 @@ export function ProjectReviewSettings({ project, refresh }: {
       await api(`/projects/${project.id}`, { method: "PATCH", ...jsonBody({
         auto_review_enabled: draft.autoReview,
         max_concurrent_reviews: concurrency,
-        reviewer_extra_prompt: draft.reviewerPrompt.trim() || null,
+        // 清空提示词必须发送空字符串：PATCH 里 null 被后端 Option<String> 当缺省（不修改），无法清空。
+        reviewer_extra_prompt: draft.reviewerPrompt.trim(),
       }) })
       await refresh()
       toast.success("Review settings saved")

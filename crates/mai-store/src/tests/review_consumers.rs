@@ -321,3 +321,123 @@ async fn review_consumers_schema_40_upgrade_preserves_jobs_and_runs() {
         run.summary
     );
 }
+
+#[tokio::test]
+async fn disabled_project_patch_does_not_cancel_live_manual_review() {
+    let (_dir, store) = store().await;
+    let mut project = test_project_summary(Uuid::new_v4(), Uuid::new_v4());
+    project.auto_review_enabled = false;
+    store.insert_project(&project).await.unwrap();
+    let mut job = test_review_job(project.id, 3, "manual-head", None);
+    job.source = ProjectReviewJobSource::Manual;
+    let caller = claim_review_submission_fixture(&store, &job, "manual-owner").await;
+    let running = store
+        .load_project_review_job(project.id, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = store
+        .patch_project_settings(
+            project.clone(),
+            UpdateProjectRequest {
+                auto_review_enabled: Some(false),
+                max_concurrent_reviews: Some(4.try_into().unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            result.review_disabled,
+            result.summary.auto_review_enabled,
+            result.summary.max_concurrent_reviews.get()
+        ),
+        (false, false, 4)
+    );
+    assert_eq!(
+        store
+            .load_project_review_job(project.id, job.id)
+            .await
+            .unwrap(),
+        Some(running)
+    );
+    assert_eq!(
+        store
+            .load_project_review_run(project.id, caller.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .finished_at,
+        None
+    );
+}
+
+#[tokio::test]
+async fn expired_owner_cannot_renew_or_start_submission_after_writer_contention() {
+    use rusqlite::TransactionBehavior;
+    let (_dir, store) = store().await;
+    let project = test_project_summary(Uuid::new_v4(), Uuid::new_v4());
+    store.insert_project(&project).await.unwrap();
+    let job = test_review_job(project.id, 51, "head", None);
+    let caller = claim_review_submission_fixture(&store, &job, "stale-worker").await;
+    let mut connection = rusqlite::Connection::open(store.path()).unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let stale_now = Utc::now();
+    tx.execute(
+        "UPDATE project_review_jobs SET lease_expires_at=?1 WHERE id=?2",
+        rusqlite::params![
+            (stale_now - chrono::TimeDelta::seconds(1)).to_rfc3339(),
+            job.id.to_string()
+        ],
+    )
+    .unwrap();
+    let old_owner = caller.owner.clone();
+    let renew = store.heartbeat_project_review_job(
+        job.id,
+        old_owner,
+        stale_now - chrono::TimeDelta::seconds(2),
+        stale_now + chrono::TimeDelta::seconds(58),
+    );
+    tokio::pin!(renew);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut renew)
+            .await
+            .is_err()
+    );
+    tx.commit().unwrap();
+    assert!(
+        !renew.await.unwrap(),
+        "等待写锁后的旧心跳不能延长已过期租约"
+    );
+    let intent = ProjectReviewSubmissionIntent {
+        job_id: job.id,
+        head_sha: job.head_sha,
+        event: ProjectReviewDecision::Approve,
+        body_hash: "never-sent".into(),
+        comment_count: 0,
+        created_at: stale_now,
+    };
+    assert!(
+        store
+            .record_project_review_submission_intent(caller, intent)
+            .await
+            .is_err()
+    );
+    let saved = store
+        .load_project_review_job(project.id, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            saved.status,
+            saved.submission_intent,
+            saved.submission_receipt
+        ),
+        (ProjectReviewJobStatus::Running, None, None)
+    );
+}

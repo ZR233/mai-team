@@ -1260,8 +1260,11 @@ impl projects::review::worker::ProjectReviewWorkerOps for Arc<AgentRuntime> {
     }
 
     fn review_shutdown_requested(&self) -> bool {
-        self.review_shutdown_requested
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.is_review_shutdown_requested()
+    }
+
+    fn review_worker_token(&self) -> tokio_util::sync::CancellationToken {
+        self.review_shutdown_token.child_token()
     }
 
     async fn save_claimed_project_review_job(

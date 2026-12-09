@@ -20,7 +20,11 @@ pub(crate) trait ProjectLifecycleOps: Send + Sync {
         &self,
         project: ProjectSummary,
         request: UpdateProjectRequest,
-    ) -> impl Future<Output = Result<ProjectSummary>> + Send;
+    ) -> impl Future<Output = Result<mai_store::ProjectSettingsPatch>> + Send;
+    fn revoke_project_review_jobs(
+        &self,
+        project_id: ProjectId,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn delete_project_from_store(
         &self,
         project_id: ProjectId,
@@ -352,20 +356,21 @@ pub(crate) async fn update_project(
 ) -> Result<ProjectSummary> {
     let project = project(state, project_id).await?;
     let _settings_guard = project.settings_lock.lock().await;
-    let disable_requested = request.auto_review_enabled == Some(false);
-    let updated = {
+    let (updated, review_disabled) = {
         let mut summary = project.summary.write().await;
         let saved = ops.patch_project_settings(summary.clone(), request).await?;
-        *summary = saved.clone();
+        *summary = saved.summary.clone();
         ops.publish_project_event(MaiProductEventKind::ProjectUpdated {
-            project: saved.clone(),
+            project: saved.summary.clone(),
         })
         .await;
-        saved
+        (saved.summary, saved.review_disabled)
     };
     project.review_notify.notify_one();
-    if disable_requested {
+    if review_disabled {
         ops.stop_project_review_loop(project_id).await;
+        // 停用后仍应在明确只读的路径核对先前已经获准的提交。
+        ops.start_project_review_loop_if_ready(project_id).await?;
     } else if updated.auto_review_enabled {
         ops.start_project_review_loop_if_ready(project_id).await?;
     }
@@ -390,7 +395,8 @@ pub(crate) async fn delete_project(
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await?
+                .summary;
             let mut next = summary.clone();
             next.status = ProjectStatus::Deleting;
             next.updated_at = now();
@@ -402,6 +408,7 @@ pub(crate) async fn delete_project(
             .await;
         }
     }
+    ops.revoke_project_review_jobs(project_id).await?;
     ops.stop_project_review_loop(project_id).await;
     let root_agents = project_agents(state, project_id)
         .await
@@ -489,9 +496,11 @@ pub(crate) async fn cancel_project(
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await?
+                .summary;
         }
     }
+    ops.revoke_project_review_jobs(project_id).await?;
     ops.stop_project_review_loop(project_id).await;
     for agent in project_agents(state, project_id).await {
         let _ = ops.cancel_project_agent(agent.id).await;

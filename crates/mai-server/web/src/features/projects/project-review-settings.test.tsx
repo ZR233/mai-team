@@ -88,8 +88,28 @@ describe("project review settings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save review settings" }))
 
     await waitFor(() => expect(patches).toEqual([
-      { auto_review_enabled: false, max_concurrent_reviews: 8, reviewer_extra_prompt: null },
+      { auto_review_enabled: false, max_concurrent_reviews: 8, reviewer_extra_prompt: "" },
     ]))
+  })
+
+  it("已有非空提示词清空后保存 payload 为空字符串，远端刷新后 dirty 归零", async () => {
+    const patches = stubPatch()
+    const { rerender } = renderSettings(fixtureProject({ max_concurrent_reviews: 1, reviewer_extra_prompt: "old guidance" }))
+
+    await userEvent.clear(screen.getByLabelText("Reviewer instructions"))
+    const save = screen.getByRole("button", { name: "Save review settings" })
+    expect(save).toBeEnabled()
+    await userEvent.click(save)
+
+    // 清空已有提示词必须发送空字符串；null 会被后端当缺省而无法清空。
+    await waitFor(() => expect(patches).toEqual([
+      { auto_review_enabled: true, max_concurrent_reviews: 1, reviewer_extra_prompt: "" },
+    ]))
+    // 模拟 refresh 后远端已读回空值：无改动状态恢复，未保存小字消失。
+    rerender(<ProjectReviewSettings key="project-1" project={fixtureProject({ max_concurrent_reviews: 1, reviewer_extra_prompt: null })} refresh={async () => undefined} />)
+    expect(screen.getByLabelText("Reviewer instructions")).toHaveValue("")
+    expect(screen.getByRole("button", { name: "Save review settings" })).toBeDisabled()
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument()
   })
 
   it("无改动时不允许保存", async () => {

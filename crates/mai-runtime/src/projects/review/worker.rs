@@ -142,6 +142,9 @@ pub(crate) trait ProjectReviewWorkerOps: Clone + Send + Sync + 'static {
     fn review_shutdown_requested(&self) -> bool {
         false
     }
+    fn review_worker_token(&self) -> CancellationToken {
+        CancellationToken::new()
+    }
 
     fn save_claimed_project_review_job(
         &self,
@@ -349,7 +352,7 @@ pub(crate) async fn start_project_review_loop_if_ready(
         }
         return Ok(());
     }
-    let cancellation_token = CancellationToken::new();
+    let cancellation_token = ops.review_worker_token();
     let context = ProjectReviewTaskContext {
         ops: ops.clone(),
         project_id,
@@ -383,7 +386,9 @@ pub(crate) async fn stop_project_review_loop(
         Ok(project) => project,
         Err(_) => return,
     };
-    drain_review_worker(&project).await;
+    if let Err(error) = drain_review_worker(&project).await {
+        tracing::error!(%project_id, %error, "停用后审查消费者未正常排空");
+    }
     project.review_pool.lock().await.clear();
     #[cfg(test)]
     {
@@ -396,17 +401,16 @@ pub(crate) async fn stop_project_review_loop(
     }
 }
 
-pub(crate) async fn shutdown_review_workers(projects: Vec<Arc<ProjectRecord>>) {
-    // 先通知全部项目，避免前一个项目排空时后一个项目仍在接收工作。
-    for project in &projects {
-        if let Some(worker) = project.review_worker.lock().await.as_ref() {
-            worker.cancellation_token.cancel();
-        }
-    }
-    futures::future::join_all(projects.iter().map(|project| drain_review_worker(project))).await;
+pub(crate) async fn shutdown_review_workers(projects: Vec<Arc<ProjectRecord>>) -> Result<()> {
+    // Runtime 的父 token 已同步通知全部项目；各项目的 JoinHandle 并行等待。
+    let results =
+        futures::future::join_all(projects.iter().map(|project| drain_review_worker(project)))
+            .await;
+    results.into_iter().collect::<Result<Vec<()>>>()?;
+    Ok(())
 }
 
-async fn drain_review_worker(project: &ProjectRecord) {
+async fn drain_review_worker(project: &ProjectRecord) -> Result<()> {
     let mut slot = project.review_worker.lock().await;
     if let Some(worker) = slot.as_mut() {
         worker.cancellation_token.cancel();
@@ -414,11 +418,13 @@ async fn drain_review_worker(project: &ProjectRecord) {
         if let Some(handle) = worker.relay_selector_abort_handle.take() {
             handle.abort();
         }
-        if let Err(error) = (&mut worker.pool_task).await {
-            tracing::error!(%error, "项目审查调度未正常退出");
-        }
+        let result = (&mut worker.pool_task).await;
         *slot = None;
+        result.map_err(|error| {
+            crate::RuntimeError::InvalidInput(format!("项目审查调度未正常退出：{error}"))
+        })?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -806,6 +812,13 @@ mod tests {
             status: ProjectReviewStatus,
             update: ReviewStateUpdate,
         ) -> crate::Result<ProjectSummary> {
+            let previous_outcome = self
+                .project
+                .summary
+                .read()
+                .await
+                .last_review_outcome
+                .clone();
             let next_review_after_secs = update
                 .next_review_at
                 .map(|next| (next - chrono::Utc::now()).num_seconds());
@@ -813,7 +826,7 @@ mod tests {
                 status: status.clone(),
                 next_review_at_set: update.next_review_at.is_some(),
                 next_review_after_secs,
-                outcome: update.outcome.clone(),
+                outcome: update.outcome.clone().or(previous_outcome),
                 error: update.error.clone(),
             });
             let mut summary = self.project.summary.write().await;
@@ -1453,6 +1466,7 @@ mod tests {
             super::shutdown_review_workers(vec![ops.project.clone()]),
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(ops.project.review_worker.lock().await.is_none());
         assert!(attempts.try_recv().is_err());
