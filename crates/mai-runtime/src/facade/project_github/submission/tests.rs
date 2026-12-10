@@ -389,7 +389,6 @@ async fn confirmed_validation_rejection_allows_corrected_retry_once() {
     .await
     .unwrap();
     let (project, caller, mut intent) = fixture(&store).await;
-    intent.comment_count = 1;
     let response = r#"{"message":"Invalid request.\n\nFor 'properties/comments', {} is not an array.","documentation_url":"https://docs.github.com/rest/pulls/reviews#create-a-review-for-a-pull-request","status":"422"}"#;
     let diagnostic =
         "gh: Invalid request.\n\nFor 'properties/comments', {} is not an array. (HTTP 422)\n";
@@ -538,4 +537,46 @@ async fn uncertain_response_keeps_intent_and_retries_only_reconciliation() {
     .await;
     assert!(second.is_err());
     assert_eq!(1, posts.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn inline_validation_keeps_its_dedicated_rejection_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MaiStore::open_with_config_path(
+        dir.path().join("db.sqlite"),
+        dir.path().join("config.toml"),
+    )
+    .await
+    .unwrap();
+    let (project, caller, mut intent) = fixture(&store).await;
+    intent.comment_count = 1;
+    let response =
+        r#"{"message":"Validation Failed","errors":["Line could not be resolved"],"status":"422"}"#;
+    let result = dispatch_review_submission(
+        &store,
+        caller,
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            Ok(ExecOutput {
+                status: 1,
+                stdout: response.into(),
+                stderr: "gh: Validation Failed (HTTP 422)\n".into(),
+            })
+        },
+        |_| async { panic!("确定拒绝不应对账") },
+    )
+    .await;
+    assert!(result.is_err());
+    let job = store
+        .load_project_review_job(project.id, intent.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.submission_intent, None);
+    assert_eq!(
+        job.failure.unwrap().code.as_deref(),
+        Some("invalid_inline_position")
+    );
 }

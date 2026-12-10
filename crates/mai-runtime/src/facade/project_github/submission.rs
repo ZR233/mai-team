@@ -3,6 +3,7 @@ use std::future::Future;
 use mai_docker::ExecOutput;
 use mai_store::{MaiStore, ProjectReviewSubmissionAdmission, ReviewSubmissionCaller};
 
+use super::validation::{github_review_comments_rejection, github_review_validation_failure};
 use super::*;
 
 /// 只有持久化 Send 可以轮询写请求；对账分支仅调用只读 transport。
@@ -54,21 +55,21 @@ where
     };
     if output.status != 0 {
         let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), secret);
-        if github_review_comments_rejection(&output.stdout, &output.stderr) {
-            store
-                .record_project_review_submission_rejection(
-                    intent,
-                    github_review_validation_failure(message.clone()),
-                    now(),
-                )
-                .await?;
-        } else if github_inline_position_is_invalid(&output.stdout, &output.stderr)
+        if github_inline_position_is_invalid(&output.stdout, &output.stderr)
             && intent.comment_count > 0
         {
             store
                 .record_project_review_submission_rejection(
                     intent,
                     invalid_inline_position_failure(message.clone()),
+                    now(),
+                )
+                .await?;
+        } else if github_review_comments_rejection(&output.stdout, &output.stderr) {
+            store
+                .record_project_review_submission_rejection(
+                    intent,
+                    github_review_validation_failure(message.clone()),
                     now(),
                 )
                 .await?;
