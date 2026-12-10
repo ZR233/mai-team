@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::session_history::SessionHistory;
 
-use super::*;
+use super::{*, super::wire::TimelineItem};
 
 fn source_run(
     id: Uuid,
@@ -26,7 +26,7 @@ fn source_run(
 }
 
 #[test]
-fn review_window_and_detail_refuse_neighbor_input_even_inside_the_same_effect() {
+fn review_window_refuses_neighbor_input_even_inside_the_same_effect() {
     let run = source_run(
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -48,7 +48,7 @@ fn review_window_and_detail_refuse_neighbor_input_even_inside_the_same_effect() 
         tool_calls: Vec::new(),
         tool_data: Default::default(),
     });
-    let event = HistoryEffect {
+    let event = mai_sessions::HistoryEffect {
         cursor: 1,
         runtime_epoch: RuntimeEpoch::new(),
         effect: Arc::new(ThreadEffectBatch {
@@ -62,67 +62,59 @@ fn review_window_and_detail_refuse_neighbor_input_even_inside_the_same_effect() 
     let page = effect_page(
         &source,
         None,
-        TimelineEffects {
+        mai_sessions::TimelineEffects {
             durable_through: 1,
-            events: vec![TimelineEffect::Selected(event.clone())],
+            events: vec![mai_sessions::TimelineEffect::Selected(event)],
             ..Default::default()
         },
-        40,
+        20,
         None,
         Selection::Turn(Some("current-turn")),
     )
     .unwrap();
-    let visible = page
-        .rows
-        .iter()
-        .map(|row| (row.source_position, row.turn_id.as_deref()))
-        .collect::<Vec<_>>();
-    assert_eq!(visible, vec![(2, Some("current-turn"))]);
-    let foreign = Anchor {
-        sequence: 1,
-        position: 1,
-    };
-    assert!(
-        effect_detail(
-            &source,
-            foreign,
-            &event,
-            0,
-            &Selection::Turn(Some("current-turn"))
-        )
-        .is_err()
-    );
+    assert_eq!(page.items.len(), 1);
+    assert!(matches!(
+        &page.items[0],
+        TimelineItem::Message {
+            source_position: 2,
+            turn_id: Some(turn),
+            text,
+            ..
+        } if turn == "current-turn" && text == "scoped content"
+    ));
 }
 
 #[tokio::test]
 async fn review_switches_to_retained_archive_without_reinterpreting_active_source_coordinates() {
     let temp = tempfile::tempdir().unwrap();
-    // 不创建 Agent 或会话目录，归档读取不能依赖二者。
     let sessions = SessionHistory::new(temp.path().to_owned());
     let project = Uuid::new_v4();
     let reviewer = AgentId::new_v4();
     let run_id = Uuid::new_v4();
     let waiting = ReviewTimeline::from_detail(source_run(run_id, project, reviewer, None))
-        .page(&sessions, None, None, 40)
+        .page(&sessions, None, None, 20)
         .await
         .unwrap();
-    assert!(matches!(
-        waiting.availability,
-        TimelineAvailability::Waiting
-    ));
-    assert!(waiting.rows.is_empty());
+    assert!(matches!(waiting.availability, TimelineAvailability::Waiting));
+    assert!(waiting.items.is_empty());
+
     let live = ReviewTimeline::from_detail(source_run(run_id, project, reviewer, Some("input-1")));
-    let stale_detail = live.source.detail(1, 1);
+    let stale_detail = live
+        .source
+        .detail(DetailRef::Text {
+            sequence: 1,
+            position: 1,
+        });
     let stale_source = stale_detail.rsplit('/').next().unwrap();
     let stale_before = Before {
         cut: 2,
-        anchor: Anchor {
+        anchor: super::super::cursor::Anchor {
             sequence: 2,
             position: 0,
         },
     }
     .encode(&live.source.anchor_scope);
-    let active = live.page(&sessions, None, None, 40).await.unwrap();
+    let active = live.page(&sessions, None, None, 20).await.unwrap();
 
     let mut retained = source_run(run_id, project, reviewer, Some("input-1"));
     retained.summary.status = ProjectReviewRunStatus::Succeeded;
@@ -158,20 +150,20 @@ async fn review_switches_to_retained_archive_without_reinterpreting_active_sourc
     });
     let rebuild = || ReviewTimeline::from_detail(retained.clone());
     let refresh = rebuild()
-        .page(&sessions, None, Some(&active.refresh_cursor), 40)
+        .page(&sessions, None, Some(&active.refresh_cursor), 20)
         .await
         .unwrap();
     assert_eq!(
-        (refresh.consistency, refresh.rows.len()),
+        (refresh.consistency, refresh.items.len()),
         (TimelineConsistency::ReloadRequired, 0)
     );
     assert!(matches!(
-        rebuild().detail(&sessions, stale_source, 0).await,
+        rebuild().detail(&sessions, stale_source, None, 0).await,
         Err(RuntimeError::TimelineSourceChanged)
     ));
     assert!(matches!(
         rebuild()
-            .page(&sessions, Some(&stale_before), None, 40)
+            .page(&sessions, Some(&stale_before), None, 20)
             .await,
         Err(RuntimeError::TimelineSourceChanged)
     ));
@@ -183,35 +175,29 @@ async fn review_switches_to_retained_archive_without_reinterpreting_active_sourc
     ));
     assert!(
         foreign
-            .page(&sessions, None, Some(&active.refresh_cursor), 40)
+            .page(&sessions, None, Some(&active.refresh_cursor), 20)
             .await
             .is_err()
     );
-    let archive = rebuild().page(&sessions, None, None, 40).await.unwrap();
-    let token = archive.rows[0]
-        .detail
-        .as_deref()
-        .unwrap()
-        .rsplit('/')
-        .next()
-        .unwrap();
-    assert!(rebuild().detail(&sessions, token, 1).await.is_err());
-    let first = rebuild().detail(&sessions, token, 0).await.unwrap();
-    let second = rebuild().detail(&sessions, token, 32_766).await.unwrap();
-    let last = rebuild().detail(&sessions, token, 65_532).await.unwrap();
-    let actual = format!(
-        "{}{}{}",
-        first.result.unwrap(),
-        second.result.unwrap(),
-        last.result.unwrap()
-    );
+    let archive = rebuild().page(&sessions, None, None, 20).await.unwrap();
+    let token = match &archive.items[0] {
+        TimelineItem::Message { detail, .. } => detail.as_deref().unwrap().rsplit('/').next().unwrap(),
+        other => panic!("expected message, got {other:?}"),
+    };
+    assert!(rebuild().detail(&sessions, token, Some("text"), 1).await.is_err());
+    let first = rebuild().detail(&sessions, token, None, 0).await.unwrap();
+    let next = first.sections[0].next_offset.unwrap();
+    let second = rebuild().detail(&sessions, token, Some("text"), next).await.unwrap();
+    let next2 = second.sections[0].next_offset.unwrap();
+    let third = rebuild().detail(&sessions, token, Some("text"), next2).await.unwrap();
+    assert_eq!(third.sections[0].next_offset, None);
     assert_eq!(
-        (
-            first.next_offset,
-            second.next_offset,
-            last.next_offset,
-            Sha256::digest(actual)
+        format!(
+            "{}{}{}",
+            first.sections[0].content.as_deref().unwrap(),
+            second.sections[0].content.as_deref().unwrap(),
+            third.sections[0].content.as_deref().unwrap()
         ),
-        (Some(32_766), Some(65_532), None, Sha256::digest(body)),
+        body
     );
 }

@@ -5,8 +5,10 @@ use crate::layout::{read_cursor, sqlite_cursor};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
 
-const MAX_METADATA_ROWS: usize = 128;
-const MAX_SELECTED_BYTES: usize = 512 * 1024;
+const MAX_METADATA_ROWS: usize = 512;
+const MAX_SELECTED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RANGE_ROWS: usize = 512;
+const MAX_RANGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DETAIL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -100,6 +102,63 @@ pub(crate) fn timeline_window(paths: &Paths, window: TimelineWindow) -> Result<T
     Ok(page)
 }
 
+pub(crate) fn timeline_range(
+    paths: &Paths,
+    cut: u64,
+    from_inclusive: u64,
+    to_inclusive: u64,
+) -> Result<TimelineEffects> {
+    if cut == 0 || from_inclusive == 0 || from_inclusive > to_inclusive || to_inclusive > cut {
+        return Err(invalid("时间线区间超出切面或非法"));
+    }
+    let Some(mut db) = FORMAT.read(&paths.archive())? else {
+        return Err(invalid("时间线切面不再可读"));
+    };
+    let tx = db.transaction()?;
+    let head = watermark(&tx)?;
+    if cut > head {
+        return Err(invalid("时间线切面不再可读"));
+    }
+    let mut page = TimelineEffects {
+        durable_through: cut,
+        ..Default::default()
+    };
+    let mut metadata = tx.prepare(
+        "SELECT cursor, length(effect) FROM events
+         WHERE cursor BETWEEN ?1 AND ?2 ORDER BY cursor ASC LIMIT ?3",
+    )?;
+    let mut payload = prepare_effect(&tx)?;
+    let mut rows = metadata.query(params![
+        sqlite_cursor(from_inclusive)?,
+        sqlite_cursor(to_inclusive)?,
+        MAX_RANGE_ROWS as i64
+    ])?;
+    let mut expected = from_inclusive;
+    while let Some(row) = rows.next()? {
+        page.metadata_rows += 1;
+        let cursor = read_cursor(row.get(0)?)?;
+        let len =
+            usize::try_from(row.get::<_, i64>(1)?).map_err(|_| invalid("无效的 effect 字节数"))?;
+        if cursor != expected {
+            return Err(invalid("时间线归档游标不连续"));
+        }
+        expected += 1;
+        if len > MAX_RANGE_BYTES {
+            page.events.push(TimelineEffect::Deferred { cursor });
+        } else if len <= MAX_RANGE_BYTES - page.selected_bytes {
+            page.events.push(TimelineEffect::Selected(read_effect(
+                &mut payload,
+                paths,
+                cursor,
+            )?));
+            page.selected_bytes += len;
+        } else {
+            break;
+        }
+    }
+    Ok(page)
+}
+
 pub(crate) fn timeline_detail(paths: &Paths, cursor: u64) -> Result<TimelineDetailEffect> {
     let Some(mut db) = FORMAT.read(&paths.archive())? else {
         return Ok(TimelineDetailEffect::Missing);
@@ -171,17 +230,17 @@ mod tests {
         let tx = db.transaction().unwrap();
         let epoch = RuntimeEpoch::new().to_string();
         let mut medium_len = 0;
-        for sequence in 1_i64..=160 {
+        for sequence in 1_i64..=560 {
             // 这条故意不是 JSON；若首包整条 decode，就会报错而不是生成占位。
-            if sequence == 160 {
+            if sequence == 560 {
                 tx.execute(
-                    "INSERT INTO events VALUES (?1, ?2, ?1, zeroblob(524289), X'00')",
+                    "INSERT INTO events VALUES (?1, ?2, ?1, zeroblob(4194305), X'00')",
                     params![sequence, epoch],
                 )
                 .unwrap();
                 continue;
             }
-            let context = (157..=159)
+            let context = (557..=559)
                 .contains(&sequence)
                 .then(|| ContextChange::Append {
                     revision: sequence as u64,
@@ -190,7 +249,7 @@ mod tests {
                         turn_id: Some("single-long-turn".to_owned()),
                         source: any_agent::context::ContextSource::Assistant,
                         content: vec![ContextContent::Text {
-                            text: Arc::from("x".repeat(190 * 1024)),
+                            text: Arc::from("x".repeat(1500 * 1024)),
                         }],
                         tool_calls: Vec::new(),
                         tool_data: Default::default(),
@@ -204,7 +263,7 @@ mod tests {
                 ..Default::default()
             };
             let payload = serde_json::to_vec(&effect).unwrap();
-            if sequence == 159 {
+            if sequence == 559 {
                 medium_len = payload.len();
             }
             tx.execute(
@@ -217,19 +276,19 @@ mod tests {
         let tail = timeline_window(&paths, TimelineWindow::Latest).unwrap();
         assert_eq!(
             (tail.durable_through, tail.metadata_rows, tail.events.len()),
-            (160, 4, 3)
+            (560, 4, 3)
         );
         assert!(matches!(
             tail.events[0],
-            TimelineEffect::Deferred { cursor: 160 }
+            TimelineEffect::Deferred { cursor: 560 }
         ));
         assert_eq!(tail.selected_bytes, 2 * medium_len);
         assert!(tail.selected_bytes <= MAX_SELECTED_BYTES);
         let next = timeline_window(
             &paths,
             TimelineWindow::AtCut {
-                cut: 160,
-                upper_inclusive: 157,
+                cut: 560,
+                upper_inclusive: 557,
             },
         )
         .unwrap();
@@ -241,20 +300,32 @@ mod tests {
                     TimelineEffect::Deferred { cursor } => panic!("unexpected deferred {cursor}"),
                 })
                 .collect::<Vec<_>>(),
-            (30..=157).rev().collect::<Vec<_>>(),
+            (46..=557).rev().collect::<Vec<_>>(),
         );
         assert_eq!(
             (next.durable_through, next.metadata_rows),
-            (160, MAX_METADATA_ROWS)
+            (560, MAX_METADATA_ROWS)
         );
-        assert!(matches!(timeline_detail(&paths, 157).unwrap(),
-            TimelineDetailEffect::Selected(effect) if effect.cursor == 157));
+        let range = timeline_range(&paths, 560, 10, 14).unwrap();
+        assert_eq!(
+            range
+                .events
+                .iter()
+                .map(|event| match event {
+                    TimelineEffect::Selected(effect) => effect.cursor,
+                    TimelineEffect::Deferred { cursor } => panic!("unexpected deferred {cursor}"),
+                })
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12, 13, 14],
+        );
+        assert!(matches!(timeline_detail(&paths, 557).unwrap(),
+            TimelineDetailEffect::Selected(effect) if effect.cursor == 557));
         assert!(
             timeline_window(
                 &paths,
                 TimelineWindow::AtCut {
-                    cut: 161,
-                    upper_inclusive: 160
+                    cut: 561,
+                    upper_inclusive: 560
                 }
             )
             .is_err()

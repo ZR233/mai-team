@@ -281,6 +281,21 @@ pub(crate) fn project_runtime(
             None
         }
     }));
+    // Lua `run_code` 内嵌调用的 `skill_view` 记录在已完成的 `state.tasks` 中，一并汇总。
+    active_skills.extend(state.tasks.values().filter_map(|task| {
+        if task.tool_id != "skill_view" || task.status != any_agent::thread::task::TaskStatus::Succeeded {
+            return None;
+        }
+        let args = task.invocation.as_ref()?.arguments.content();
+        let decoded = serde_json::from_str::<serde_json::Value>(args).ok()?;
+        decoded
+            .get("name")
+            .or_else(|| decoded.get("skill"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }));
     let usage = project_usage_snapshot(summary, updated_at);
     Ok(ThreadRuntimeSnapshot {
         live_usage: None,

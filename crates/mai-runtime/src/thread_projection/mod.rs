@@ -25,10 +25,11 @@ mod model_text;
 mod snapshot;
 mod sse;
 pub(crate) mod timeline;
-mod tool_presentation;
+pub(crate) mod tool_presentation;
 mod turns;
 
 pub(crate) use artifacts::{artifact_receipt, command_artifacts};
+pub(crate) use effect_items::delivery_text;
 pub(crate) use history::{
     project_active_turn_items_from_effects, project_completed_turn,
     project_turn_history_from_effects, turn_terminal_sequence,

@@ -89,6 +89,17 @@ impl SessionReadLease {
             .await
     }
 
+    /// 按工作组边界升序读取固定宿主切面内的有界区间。
+    pub async fn timeline_range(
+        &self,
+        cut: u64,
+        from_inclusive: u64,
+        to_inclusive: u64,
+    ) -> Result<TimelineEffects> {
+        self.run(move |paths| archive::timeline_range(paths, cut, from_inclusive, to_inclusive))
+            .await
+    }
+
     /// 读取持久化的输入与轮次归属，包括尚未终结的轮次。
     pub async fn turn_for_input(&self, input_id: &str) -> Result<Option<String>> {
         let input_id = input_id.to_owned();

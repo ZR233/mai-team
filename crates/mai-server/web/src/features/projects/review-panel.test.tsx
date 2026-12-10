@@ -474,7 +474,7 @@ function jsonResponse(body: unknown, status = 200) {
 
 function attemptTimelinePage(availability: "ready" | "unavailable") {
   return jsonResponse({
-    availability, rows: [], durable_through: 0, refresh_cursor: "fixture-attempt-refresh",
+    availability, items: [], durable_through: 0, refresh_cursor: "fixture-attempt-refresh",
     continuation: { kind: "end" }, consistency: "mergeable",
     coverage: { metadata_rows: 0, selected_bytes: 0, response_bytes: 0, scanned_through: null, scanned_from: null },
   })

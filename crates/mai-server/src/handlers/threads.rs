@@ -61,7 +61,15 @@ pub(crate) struct TimelineQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct TimelineGroupQuery {
+    pub(super) cursor: Option<usize>,
+    pub(super) limit: Option<usize>,
+    pub(super) failures_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct TimelineDetailQuery {
+    pub(super) section: Option<String>,
     pub(super) offset: Option<usize>,
 }
 
@@ -77,7 +85,26 @@ pub(crate) async fn list_thread_timeline(
                 &thread_id,
                 query.before.as_deref(),
                 query.after.as_deref(),
-                query.limit.unwrap_or(40),
+                query.limit.unwrap_or(20),
+            )
+            .await?,
+    ))
+}
+
+pub(crate) async fn list_thread_timeline_group(
+    State(state): State<Arc<AppState>>,
+    Path((thread_id, group_ref)): Path<(String, String)>,
+    Query(query): Query<TimelineGroupQuery>,
+) -> Result<Json<mai_runtime::TimelineWorkGroupPage>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .thread_timeline_group(
+                &thread_id,
+                &group_ref,
+                query.cursor.unwrap_or(0),
+                query.limit.unwrap_or(32),
+                query.failures_only.unwrap_or(false),
             )
             .await?,
     ))
@@ -91,7 +118,12 @@ pub(crate) async fn get_timeline_detail(
     Ok(Json(
         state
             .runtime
-            .thread_timeline_detail(&thread_id, &source, query.offset.unwrap_or(0))
+            .thread_timeline_detail(
+                &thread_id,
+                &source,
+                query.section.as_deref(),
+                query.offset.unwrap_or(0),
+            )
             .await?,
     ))
 }

@@ -139,6 +139,10 @@ pub struct ThreadActivity {
     /// 摘要是否因长度上限被截断。
     #[serde(default)]
     pub summary_truncated: bool,
+    /// `responding` 阶段的实时流式正文预览（有界 UTF-8 片段，不含内部推理）。
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streamed_text: Option<String>,
     #[serde(default)]
     pub tools: ThreadActivityTools,
 }

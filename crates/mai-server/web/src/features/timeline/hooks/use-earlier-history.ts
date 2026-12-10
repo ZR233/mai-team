@@ -7,10 +7,14 @@ const MAX_AUTO_PAGES = 3
 const WHEEL_GESTURE_GAP_MS = 180
 const TOUCH_SLOP_PX = 12
 
-/** 只观察 Virtuoso 自有滚动轴。一次接近顶部最多补少量页，空页也计入预算。 */
-export function useEarlierHistory({
-  nextBefore, loadEarlier, loadingOlder, olderError, viewKey,
-}: ReturnType<typeof useTimelineWindow>, unavailable: boolean) {
+/**
+ * 借鉴 Anywork 满屏补载语义：只观察 Virtuoso 滚动轴；
+ * 视口未填满或用户主动接近顶部时按有限预算自动续页，超预算后等待明确向上意图或按钮触发。
+ */
+export function useEarlierHistory(
+  { nextBefore, loadEarlier, loadingOlder, olderError, viewKey }: ReturnType<typeof useTimelineWindow>,
+  unavailable: boolean,
+) {
   const [scroller, setScroller] = useState<HTMLElement | null>(null)
   const [nearTop, setNearTop] = useState(false)
   const [measurement, setMeasurement] = useState(0)
@@ -28,7 +32,6 @@ export function useEarlierHistory({
     const onScroll = () => {
       const top = scroller.scrollTop
       if (top > TOP_THRESHOLD_PX) {
-        // 普通滚动（包括 Virtuoso 调整锚点）不能重开已经用完的批次。
         if (burst.current.used < MAX_AUTO_PAGES) burst.current.used = 0
         setNearTop(false)
       } else if (top < previousTop) {
@@ -71,7 +74,6 @@ export function useEarlierHistory({
       const fitsViewport = scrollHeight <= clientHeight + 1
       const current = burst.current
       if (current.used >= MAX_AUTO_PAGES) {
-        // 即使短列表完全滚不动，也允许真实的向上意图在顶部继续。
         current.canContinue = true
         setLimited(true)
         return
@@ -87,7 +89,6 @@ export function useEarlierHistory({
   return { scrollerRef, onMeasured, limited }
 }
 
-/** 在同一滚动容器监听边界处不产生 scroll 的输入，不拦截浏览器默认滚动。 */
 function observeEarlierIntent(scroller: HTMLElement, continueEarlier: () => boolean) {
   let lastWheel = -Infinity
   let wheelUsed = false
@@ -98,7 +99,6 @@ function observeEarlierIntent(scroller: HTMLElement, continueEarlier: () => bool
     if (event.deltaY >= 0 || -event.deltaY <= Math.abs(event.deltaX)) return
     if (event.timeStamp - lastWheel > WHEEL_GESTURE_GAP_MS) wheelUsed = false
     lastWheel = event.timeStamp
-    // 同一串滚轮事件（包括触控板惯性）最多重开一次。
     if (!wheelUsed && continueEarlier()) wheelUsed = true
   }
   const onTouchStart = (event: TouchEvent) => {
@@ -111,9 +111,10 @@ function observeEarlierIntent(scroller: HTMLElement, continueEarlier: () => bool
       return
     }
     const touch = event.touches[0]
-    // 手指向下拖动，内容向更早的位置滚动。
     const dy = touch.clientY - touchStart.clientY
-    if (dy >= TOUCH_SLOP_PX && dy > Math.abs(touch.clientX - touchStart.clientX) && continueEarlier()) touchStart = undefined
+    if (dy >= TOUCH_SLOP_PX && dy > Math.abs(touch.clientX - touchStart.clientX) && continueEarlier()) {
+      touchStart = undefined
+    }
   }
   const endTouch = () => { touchStart = undefined }
   const onKeyDown = (event: KeyboardEvent) => {

@@ -1,10 +1,17 @@
-//! 产品时间线协议；来源序号只用于合并片段，不是 SSE 重连凭据。
+//! 产品时间线 L1 / L2 / L3 协议。
+//!
+//! - L1（[`TimelinePage`]）：以 `Boundary`（用户消息、阶段性文本、最终回复、系统变更）为主线，
+//!   连续工具活动自动封组为单条 [`TimelineItem::WorkGroup`] 摘要。
+//! - L2（[`TimelineWorkGroupPage`]）：点击展开工作组时按组边界分页读取成员，支持仅看失败筛选。
+//! - L3（[`TimelineDetail`]）：点开单成员或截断正文时按语义分区返回详情，大内容按 32 KiB 窗口翻页。
 
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 pub struct TimelinePage {
-    pub rows: Vec<TimelineRow>,
+    pub items: Vec<TimelineItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_skills: Vec<String>,
     pub continuation: TimelineContinuation,
     pub consistency: TimelineConsistency,
     pub durable_through: u64,
@@ -13,7 +20,7 @@ pub struct TimelinePage {
     pub coverage: TimelineCoverage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineAvailability {
     Ready,
@@ -46,49 +53,143 @@ pub struct TimelineCoverage {
     pub scanned_from: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct TimelineDetail {
-    pub rows: Vec<TimelineRow>,
-    pub result: Option<String>,
-    pub next_offset: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TimelineRow {
-    pub key: String,
-    pub source_sequence: u64,
-    pub source_position: usize,
-    pub item_id: Option<String>,
-    /// 仅用于显示 identity 消歧，不是持久游标。
-    pub identity_scope: Option<String>,
-    pub turn_id: Option<String>,
-    pub committed_at: Option<i64>,
-    pub detail: Option<String>,
-    #[serde(flatten)]
-    pub content: Content,
-}
-
+/// L1 主阅读线条目：优先直出正文边界，连续执行步骤折叠为工作组摘要。
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Content {
-    Text {
+pub enum TimelineItem {
+    Message {
+        key: String,
+        source_sequence: u64,
+        source_position: usize,
+        item_id: Option<String>,
+        turn_id: Option<String>,
+        committed_at: Option<i64>,
         channel: Channel,
         text: String,
         truncated: bool,
+        detail: Option<String>,
     },
-    Tool {
-        call_id: String,
-        name: Option<String>,
-        parent_call_id: Option<String>,
-        parent_known: bool,
-        status: ToolStatus,
+    WorkGroup {
+        key: String,
+        from_sequence: u64,
+        to_sequence: u64,
+        turn_id: Option<String>,
+        identity_scope: Option<String>,
+        started_at: Option<i64>,
+        finished_at: Option<i64>,
+        duration_ms: Option<u64>,
+        step_count: usize,
+        running_count: usize,
+        failed_count: usize,
+        highlights: Vec<WorkGroupHighlight>,
+        preview: Option<String>,
+        members_url: String,
     },
-    Gap {
+    Notice {
+        key: String,
+        source_sequence: u64,
+        source_position: usize,
+        committed_at: Option<i64>,
         reason: Gap,
+        detail: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkGroupHighlight {
+    pub category: ToolCategory,
+    pub label: String,
+    pub count: usize,
+}
+
+/// L2 工作组成员分页响应。
+#[derive(Debug, Serialize)]
+pub struct TimelineWorkGroupPage {
+    pub members: Vec<WorkGroupMember>,
+    pub total_count: usize,
+    pub failed_count: usize,
+    pub next_cursor: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkGroupMember {
+    pub key: String,
+    pub call_id: String,
+    pub tool_id: String,
+    pub title: String,
+    pub category: ToolCategory,
+    pub summary: String,
+    pub status: ToolStatus,
+    pub parent_call_id: Option<String>,
+    pub exit_code: Option<i32>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub detail: Option<String>,
+    pub children: Vec<WorkGroupMember>,
+}
+
+/// L3 单成员或超长正文的结构化详情响应。
+#[derive(Debug, Serialize)]
+pub struct TimelineDetail {
+    pub title: Option<String>,
+    pub sections: Vec<DetailSection>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DetailSection {
+    pub id: String,
+    pub kind: DetailSectionKind,
+    pub label: String,
+    pub language: Option<String>,
+    pub content: Option<String>,
+    pub fields: Vec<DetailField>,
+    pub stats: Option<DiffStats>,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+    pub total_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailSectionKind {
+    Markdown,
+    Code,
+    Diff,
+    Terminal,
+    Error,
+    Fields,
+    Text,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct DetailField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DiffStats {
+    pub files: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    Terminal,
+    Program,
+    Patch,
+    Search,
+    Git,
+    Note,
+    Skill,
+    Mcp,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Channel {
     User,
@@ -96,7 +197,7 @@ pub enum Channel {
     Final,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     Running,
@@ -106,7 +207,13 @@ pub enum ToolStatus {
     Interrupted,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+impl ToolStatus {
+    pub(crate) fn is_problem(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Interrupted)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gap {
     DeferredEffect,

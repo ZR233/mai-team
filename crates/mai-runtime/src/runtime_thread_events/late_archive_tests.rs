@@ -248,22 +248,27 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
         .await
         .unwrap();
     assert!(page.durable_through >= watermark);
-    use crate::runtime_thread_timeline::{Channel, Content};
+    use crate::runtime_thread_timeline::{Channel, TimelineItem};
     assert_eq!(
-        page.rows
+        page.items
             .iter()
-            .filter_map(|row| match &row.content {
-                Content::Text {
+            .filter_map(|item| match item {
+                TimelineItem::Message {
                     channel: Channel::Commentary,
                     text,
                     ..
                 } => Some(("commentary", text.as_str())),
-                Content::Text {
+                TimelineItem::Message {
                     channel: Channel::Final,
                     text,
                     ..
                 } => Some(("final", text.as_str())),
-                _ => None,
+                TimelineItem::Message {
+                    channel: Channel::User,
+                    ..
+                }
+                | TimelineItem::WorkGroup { .. }
+                | TimelineItem::Notice { .. } => None,
             })
             .collect::<Vec<_>>(),
         [("commentary", "先查看可用工具"), ("final", "最后回复")],

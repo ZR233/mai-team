@@ -92,8 +92,13 @@ function parseProductMessage<T>(data: string): T | undefined {
 }
 
 function invalidateProductQueries(queryClient: QueryClient) {
-  // 产品事件没有逐条可用的变更范围；Thread 历史由独立的订阅和查询协调。
-  void queryClient.invalidateQueries({ predicate: ({ queryKey }) => queryKey[0] !== "threads" })
+  // 产品事件没有逐条可用的变更范围；Thread 与时间线历史由独立的订阅和查询协调。
+  void queryClient.invalidateQueries({
+    predicate: ({ queryKey }) => {
+      const head = String(queryKey[0] ?? "")
+      return head !== "threads" && !head.startsWith("thread-") && !head.startsWith("timeline-")
+    },
+  })
 }
 
 export function applyProductEvent(queryClient: QueryClient, event: ProductEventEnvelope) {

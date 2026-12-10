@@ -1,14 +1,29 @@
-//! 按持久 Review Run 归属选取会话或已保留的轮次投影。
+//! 按持久 Review Run 归属选取会话或已保留的轮次投影，统一提供 L1 / L2 / L3 能力。
+
 use mai_protocol::{
     AgentId, ProjectId, ProjectReviewRunDetail, ProjectReviewRunStatus, ThreadItem,
     ThreadItemState, ThreadTextChannel, ThreadToolState, ThreadTurnHistory, TimelineRole,
 };
-use mai_sessions::{TimelineDetailEffect, TimelineWindow};
+use mai_sessions::TimelineWindow;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::*;
-use crate::Uuid;
+use super::{
+    Selection, Source,
+    cursor::{Before, DetailRef, GroupRef, Refresh},
+    detail::build_archive_detail,
+    effect_detail, effect_group, effect_page,
+    grouping::{RawFragment, assemble_page, assemble_work_group},
+    measure_page, validate_l1_request, validate_l2_request,
+    wire::{
+        Channel, TimelineAvailability, TimelineConsistency, TimelineCoverage, TimelineDetail,
+        TimelinePage, TimelineWorkGroupPage, ToolStatus,
+    },
+};
+use crate::{
+    AgentRuntime, Result, RuntimeError, Uuid,
+    thread_projection::{timeline::INLINE_TEXT_BYTES, tool_presentation::describe_tool},
+};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -26,7 +41,9 @@ pub(crate) struct ReviewTimeline {
 
 enum ReviewData {
     Waiting,
-    Live { identity: crate::projects::review::identity::ReviewTurnIdentity },
+    Live {
+        identity: crate::projects::review::identity::ReviewTurnIdentity,
+    },
     Archived(ThreadTurnHistory),
     Unavailable,
 }
@@ -38,7 +55,6 @@ impl ReviewTimeline {
             run.status,
             ProjectReviewRunStatus::Syncing | ProjectReviewRunStatus::Running
         ) {
-            // 续跑轮没有受理输入，live 绑定必须沿用 Run 的真实身份（输入或 SDK turn）。
             return match (
                 run.reviewer_agent_id,
                 crate::projects::review::identity::ReviewTurnIdentity::from_run(run),
@@ -73,7 +89,9 @@ impl ReviewTimeline {
                 ReviewData::Unavailable,
             ),
             ReviewTimelineBinding::Live { signal_thread_id } => {
-                let identity = crate::projects::review::identity::ReviewTurnIdentity::from_run(run).expect("绑定已检查");
+                let identity =
+                    crate::projects::review::identity::ReviewTurnIdentity::from_run(run)
+                        .expect("绑定已检查");
                 let digest = Sha256::digest(format!("{signal_thread_id}:{}", identity.key()));
                 (
                     signal_thread_id,
@@ -120,7 +138,7 @@ impl ReviewTimeline {
         after: Option<&str>,
         limit: usize,
     ) -> Result<TimelinePage> {
-        validate_request(before, after, limit)?;
+        validate_l1_request(before, after, limit)?;
         let source = &self.source;
         let before = before
             .map(|token| {
@@ -151,10 +169,7 @@ impl ReviewTimeline {
             ReviewData::Live { identity } => {
                 let reader = history.read(source.id).await?;
                 let events = reader.timeline_window(window).await?;
-                let turn = match &identity {
-                    crate::projects::review::identity::ReviewTurnIdentity::Input(input) => reader.turn_for_input(input).await?,
-                    crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => Some(turn_id.clone()),
-                };
+                let turn = resolve_review_turn(&reader, &identity).await?;
                 effect_page(
                     source,
                     before,
@@ -186,49 +201,134 @@ impl ReviewTimeline {
         }
     }
 
+    async fn group(
+        self,
+        history: &crate::session_history::SessionHistory,
+        token: &str,
+        cursor: usize,
+        limit: usize,
+        failures_only: bool,
+    ) -> Result<TimelineWorkGroupPage> {
+        validate_l2_request(limit)?;
+        self.check_anchor_generation(token)?;
+        let group_ref = GroupRef::parse(&self.source.anchor_scope, token)?;
+        match self.data {
+            ReviewData::Live { identity } => {
+                let reader = history.read(self.source.id).await?;
+                let events = reader
+                    .timeline_range(group_ref.cut, group_ref.from_sequence, group_ref.to_sequence)
+                    .await?;
+                let turn = resolve_review_turn(&reader, &identity).await?;
+                Ok(effect_group(
+                    &self.source,
+                    group_ref,
+                    events,
+                    Selection::Turn(turn.as_deref()),
+                    cursor,
+                    limit,
+                    failures_only,
+                ))
+            }
+            ReviewData::Archived(archive) => {
+                let latest = archive.items.len() as u64;
+                if group_ref.cut != latest {
+                    return Err(RuntimeError::TimelineSourceChanged);
+                }
+                let events = (group_ref.from_sequence..=group_ref.to_sequence).map(|sequence| {
+                    let frag = archive_fragment(
+                        &archive,
+                        &archive.items[(sequence - 1) as usize],
+                        sequence,
+                    );
+                    (sequence, vec![frag])
+                });
+                Ok(assemble_work_group(
+                    &self.source,
+                    group_ref,
+                    events,
+                    cursor,
+                    limit,
+                    failures_only,
+                ))
+            }
+            ReviewData::Waiting | ReviewData::Unavailable => Ok(TimelineWorkGroupPage {
+                members: Vec::new(),
+                total_count: 0,
+                failed_count: 0,
+                next_cursor: None,
+            }),
+        }
+    }
+
     async fn detail(
         self,
         history: &crate::session_history::SessionHistory,
         token: &str,
+        section: Option<&str>,
         offset: usize,
     ) -> Result<TimelineDetail> {
         self.check_anchor_generation(token)?;
-        let anchor = Anchor::parse_detail(&self.source.anchor_scope, token)?;
+        let detail_ref = DetailRef::parse(&self.source.anchor_scope, token)?;
         match self.data {
-            ReviewData::Live { identity } if anchor.position > 0 => {
+            ReviewData::Live { identity } => {
                 let reader = history.read(self.source.id).await?;
-                let effect = reader.timeline_detail(anchor.sequence).await?;
-                let turn = match &identity {
-                    crate::projects::review::identity::ReviewTurnIdentity::Input(input) => reader.turn_for_input(input).await?,
-                    crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => Some(turn_id.clone()),
+                let turn = resolve_review_turn(&reader, &identity).await?;
+                effect_detail(
+                    &reader,
+                    detail_ref,
+                    &Selection::Turn(turn.as_deref()),
+                    section,
+                    offset,
+                )
+                .await
+            }
+            ReviewData::Archived(archive) => {
+                let seq = match detail_ref {
+                    DetailRef::Text { sequence, .. } => sequence,
+                    DetailRef::Tool {
+                        start_sequence,
+                        end_sequence,
+                        ..
+                    } => {
+                        if end_sequence > 0 {
+                            end_sequence
+                        } else {
+                            start_sequence
+                        }
+                    }
+                    DetailRef::Deferred { sequence } => sequence,
                 };
-                if let TimelineDetailEffect::Selected(event) = effect {
-                    return effect_detail(
-                        &self.source,
-                        anchor,
-                        &event,
-                        offset,
-                        &Selection::Turn(turn.as_deref()),
-                    );
-                }
-            }
-            ReviewData::Archived(archive) if anchor.position == 1 => {
-                if let Some(item) = archive.items.get((anchor.sequence - 1) as usize)
-                    && let Some(text) = archive_text(&archive, item)
+                if let Some(item) = archive.items.get((seq - 1) as usize)
+                    && item.turn_id == archive.turn.id
+                    && item.thread_id == archive.turn.thread_id
+                    && item.timeline_role != Some(TimelineRole::Hidden)
                 {
-                    return text_detail(text, offset);
+                    return build_archive_detail(item, section, offset);
                 }
+                Ok(TimelineDetail {
+                    title: None,
+                    sections: Vec::new(),
+                })
             }
-            ReviewData::Waiting
-            | ReviewData::Unavailable
-            | ReviewData::Live { .. }
-            | ReviewData::Archived(_) => {}
+            ReviewData::Waiting | ReviewData::Unavailable => Ok(TimelineDetail {
+                title: None,
+                sections: Vec::new(),
+            }),
         }
-        Ok(TimelineDetail {
-            rows: Vec::new(),
-            result: None,
-            next_offset: None,
-        })
+    }
+}
+
+async fn resolve_review_turn(
+    reader: &mai_sessions::SessionReadLease,
+    identity: &crate::projects::review::identity::ReviewTurnIdentity,
+) -> Result<Option<String>> {
+    match identity {
+        crate::projects::review::identity::ReviewTurnIdentity::Input(input) => {
+            Ok(reader.turn_for_input(input).await?)
+        }
+        crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
+            Ok(Some(turn_id.clone()))
+        }
     }
 }
 
@@ -252,15 +352,36 @@ impl AgentRuntime {
             .await
     }
 
+    pub async fn review_timeline_group(
+        &self,
+        project_id: ProjectId,
+        run_id: Uuid,
+        group_token: &str,
+        cursor: usize,
+        limit: usize,
+        failures_only: bool,
+    ) -> Result<TimelineWorkGroupPage> {
+        ReviewTimeline::from_detail(self.get_project_review_run(project_id, run_id).await?)
+            .group(
+                &self.session_history,
+                group_token,
+                cursor,
+                limit,
+                failures_only,
+            )
+            .await
+    }
+
     pub async fn review_timeline_detail(
         &self,
         project_id: ProjectId,
         run_id: Uuid,
         source: &str,
+        section: Option<&str>,
         offset: usize,
     ) -> Result<TimelineDetail> {
         ReviewTimeline::from_detail(self.get_project_review_run(project_id, run_id).await?)
-            .detail(&self.session_history, source, offset)
+            .detail(&self.session_history, source, section, offset)
             .await
     }
 }
@@ -281,24 +402,22 @@ fn archive_page(
         } if cut == latest => (cut, upper_inclusive),
         TimelineWindow::AtCut { .. } => return Err(RuntimeError::TimelineSourceChanged),
     };
-    // 这里限制投影行，JSON 快照本身已完整读取，不等同于物理分页。
-    let events = (1..=upper).rev().take(128).map(|sequence| {
-        let row = archive_row(
-            source,
-            archive,
-            &archive.items[(sequence - 1) as usize],
-            sequence,
-        );
-        (sequence, vec![row])
+    let events = (1..=upper).rev().take(256).map(|sequence| {
+        let frag = archive_fragment(archive, &archive.items[(sequence - 1) as usize], sequence);
+        (sequence, vec![frag])
     });
     let coverage = TimelineCoverage {
-        metadata_rows: upper.min(128) as usize,
+        metadata_rows: upper.min(256) as usize,
         ..Default::default()
     };
     assemble_page(source, before, cut, coverage, limit, after, events)
 }
 
-fn archive_text<'a>(archive: &ThreadTurnHistory, item: &'a ThreadItem) -> Option<&'a str> {
+fn archive_fragment(
+    archive: &ThreadTurnHistory,
+    item: &ThreadItem,
+    sequence: u64,
+) -> Option<RawFragment> {
     if item.turn_id != archive.turn.id
         || item.thread_id != archive.turn.thread_id
         || item.timeline_role == Some(TimelineRole::Hidden)
@@ -306,8 +425,69 @@ fn archive_text<'a>(archive: &ThreadTurnHistory, item: &'a ThreadItem) -> Option
         return None;
     }
     match &item.state {
-        ThreadItemState::Text(text) => Some(&text.text),
-        ThreadItemState::Tool(tool) => tool.terminal_output().map(|output| output.result()),
+        ThreadItemState::Text(text) => {
+            let end = text
+                .text
+                .floor_char_boundary(text.text.len().min(INLINE_TEXT_BYTES));
+            let truncated = end < text.text.len();
+            Some(RawFragment::Message {
+                key: format!("{sequence}.1"),
+                source_sequence: sequence,
+                source_position: 1,
+                item_id: Some(item.id.clone()),
+                turn_id: Some(item.turn_id.clone()),
+                committed_at: Some(item.updated_at),
+                channel: match text.channel {
+                    ThreadTextChannel::User | ThreadTextChannel::ParentAgent => Channel::User,
+                    ThreadTextChannel::Commentary => Channel::Commentary,
+                    ThreadTextChannel::Final => Channel::Final,
+                },
+                text: text.text[..end].to_owned(),
+                truncated,
+                has_detail: truncated,
+            })
+        }
+        ThreadItemState::Tool(tool) => {
+            let call = tool.invocation();
+            let args = call.arguments();
+            let meta = describe_tool(&call.name, args);
+            let exit_code = tool.terminal_output().and_then(|o| o.exit_code);
+            Some(RawFragment::Tool {
+                source_sequence: sequence,
+                source_position: 1,
+                call_id: call.tool_call_id.clone(),
+                tool_id: call.name.clone(),
+                title: meta.title,
+                category: meta.category,
+                summary: call
+                    .summary
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(meta.summary),
+                turn_id: Some(item.turn_id.clone()),
+                identity_scope: None,
+                parent_call_id: call.parent_tool_call_id.clone(),
+                parent_known: true,
+                status: match tool.state() {
+                    ThreadToolState::Succeeded(_) => ToolStatus::Succeeded,
+                    ThreadToolState::Failed(_) | ThreadToolState::Denied(_) => ToolStatus::Failed,
+                    ThreadToolState::Interrupted(_) => ToolStatus::Interrupted,
+                    ThreadToolState::Cancelled(_) => ToolStatus::Cancelled,
+                    ThreadToolState::Queued(_)
+                    | ThreadToolState::Cancelling(_)
+                    | ThreadToolState::Started(_)
+                    | ThreadToolState::Streaming(_)
+                    | ThreadToolState::AwaitingApproval(_)
+                    | ThreadToolState::Approved(_)
+                    | ThreadToolState::Running(_) => ToolStatus::Running,
+                },
+                exit_code,
+                started_at: Some(item.created_at),
+                committed_at: Some(item.updated_at),
+                has_arguments: !args.is_empty(),
+                has_delivery: tool.terminal_output().is_some(),
+            })
+        }
         ThreadItemState::Raw(_)
         | ThreadItemState::Thinking(_)
         | ThreadItemState::Agent(_)
@@ -317,84 +497,6 @@ fn archive_text<'a>(archive: &ThreadTurnHistory, item: &'a ThreadItem) -> Option
         | ThreadItemState::File(_)
         | ThreadItemState::ContextCompaction(_) => None,
     }
-}
-
-fn archive_row(
-    source: &Source,
-    archive: &ThreadTurnHistory,
-    item: &ThreadItem,
-    sequence: u64,
-) -> Option<TimelineRow> {
-    if item.turn_id != archive.turn.id
-        || item.thread_id != archive.turn.thread_id
-        || item.timeline_role == Some(TimelineRole::Hidden)
-    {
-        return None;
-    }
-    let (content, has_detail) = match &item.state {
-        ThreadItemState::Text(text) => {
-            let end = text.text.floor_char_boundary(text.text.len().min(1536));
-            let truncated = end < text.text.len();
-            (
-                Content::Text {
-                    channel: match text.channel {
-                        ThreadTextChannel::User | ThreadTextChannel::ParentAgent => Channel::User,
-                        ThreadTextChannel::Commentary => Channel::Commentary,
-                        ThreadTextChannel::Final => Channel::Final,
-                    },
-                    text: text.text[..end].to_owned(),
-                    truncated,
-                },
-                truncated,
-            )
-        }
-        ThreadItemState::Tool(tool) => {
-            let call = tool.invocation();
-            (
-                Content::Tool {
-                    call_id: call.tool_call_id.clone(),
-                    name: Some(call.name.clone()),
-                    parent_call_id: call.parent_tool_call_id.clone(),
-                    parent_known: true,
-                    status: match tool.state() {
-                        ThreadToolState::Succeeded(_) => ToolStatus::Succeeded,
-                        ThreadToolState::Failed(_) | ThreadToolState::Denied(_) => {
-                            ToolStatus::Failed
-                        }
-                        ThreadToolState::Interrupted(_) => ToolStatus::Interrupted,
-                        ThreadToolState::Cancelled(_) => ToolStatus::Cancelled,
-                        ThreadToolState::Queued(_)
-                        | ThreadToolState::Cancelling(_)
-                        | ThreadToolState::Started(_)
-                        | ThreadToolState::Streaming(_)
-                        | ThreadToolState::AwaitingApproval(_)
-                        | ThreadToolState::Approved(_)
-                        | ThreadToolState::Running(_) => ToolStatus::Running,
-                    },
-                },
-                tool.terminal_output().is_some(),
-            )
-        }
-        ThreadItemState::Raw(_)
-        | ThreadItemState::Thinking(_)
-        | ThreadItemState::Agent(_)
-        | ThreadItemState::Turn(_)
-        | ThreadItemState::Inference(_)
-        | ThreadItemState::Skill(_)
-        | ThreadItemState::File(_)
-        | ThreadItemState::ContextCompaction(_) => return None,
-    };
-    Some(TimelineRow {
-        key: format!("{sequence}.1"),
-        source_sequence: sequence,
-        source_position: 1,
-        item_id: Some(item.id.clone()),
-        identity_scope: None,
-        turn_id: Some(item.turn_id.clone()),
-        committed_at: Some(item.updated_at),
-        detail: has_detail.then(|| source.detail(sequence, 1)),
-        content,
-    })
 }
 
 #[cfg(test)]
