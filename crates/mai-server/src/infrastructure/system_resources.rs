@@ -205,15 +205,18 @@ mod tests {
     fn assert_note_recovery_contract(contents: &str) {
         for clause in [
             "notStarted: true",
-            "No files were modified before failure.",
+            "invalid_argument",
+            "revision_mismatch",
+            "stale_cursor",
+            "patch_failed",
             "每项操作最多三次修正重试",
             "副作用未知、重试耗尽或最终对账失败",
-            "nextLine == nil or nextLine == json.null",
-            "正整数且大于本次 startLine",
+            "以最新工具声明为准",
         ] {
             assert!(contents.contains(clause), "missing clause: {clause}");
         }
-        assert!(!contents.contains("版本对账任一环节失败，直接返回失败"));
+        assert!(!contents.contains("No files were modified before failure."));
+        assert!(!contents.contains("nextLine == nil or nextLine == json.null"));
     }
 
     #[test]
