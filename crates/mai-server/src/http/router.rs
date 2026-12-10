@@ -170,6 +170,10 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
             get(handlers::threads::list_thread_timeline),
         )
         .route(
+            "/threads/{thread_id}/timeline/groups/{group_ref}",
+            get(handlers::threads::list_thread_timeline_group),
+        )
+        .route(
             "/threads/{thread_id}/timeline/details/{source}",
             get(handlers::threads::get_timeline_detail),
         )
@@ -256,6 +260,10 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/projects/{id}/review-runs/{run_id}/timeline",
             get(handlers::projects::list_review_timeline),
+        )
+        .route(
+            "/projects/{id}/review-runs/{run_id}/timeline/groups/{group_ref}",
+            get(handlers::projects::list_review_timeline_group),
         )
         .route(
             "/projects/{id}/review-runs/{run_id}/timeline/details/{source}",

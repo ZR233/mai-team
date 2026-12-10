@@ -55,8 +55,10 @@ mod runtime_task_traits;
 mod runtime_thread_events;
 mod runtime_thread_timeline;
 pub use runtime_thread_timeline::{
-    ReviewTimelineBinding, TimelineConsistency, TimelineContinuation, TimelineCoverage,
-    TimelineDetail, TimelinePage, TimelineRow,
+    DetailField, DetailSection, DetailSectionKind, DiffStats, ReviewTimelineBinding,
+    TimelineAvailability, TimelineConsistency, TimelineContinuation, TimelineCoverage,
+    TimelineDetail, TimelineItem, TimelinePage, TimelineWorkGroupPage, WorkGroupHighlight,
+    WorkGroupMember,
 };
 mod runtime_tool_settings;
 mod runtime_workspace;

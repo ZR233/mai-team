@@ -136,7 +136,27 @@ pub(crate) async fn list_review_timeline(
                 run_id,
                 query.before.as_deref(),
                 query.after.as_deref(),
-                query.limit.unwrap_or(40),
+                query.limit.unwrap_or(20),
+            )
+            .await?,
+    ))
+}
+
+pub(crate) async fn list_review_timeline_group(
+    State(state): State<Arc<AppState>>,
+    Path((id, run_id, group_ref)): Path<(ProjectId, uuid::Uuid, String)>,
+    Query(query): Query<super::threads::TimelineGroupQuery>,
+) -> Result<Json<mai_runtime::TimelineWorkGroupPage>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .review_timeline_group(
+                id,
+                run_id,
+                &group_ref,
+                query.cursor.unwrap_or(0),
+                query.limit.unwrap_or(32),
+                query.failures_only.unwrap_or(false),
             )
             .await?,
     ))
@@ -150,7 +170,13 @@ pub(crate) async fn get_review_timeline_detail(
     Ok(Json(
         state
             .runtime
-            .review_timeline_detail(id, run_id, &source, query.offset.unwrap_or(0))
+            .review_timeline_detail(
+                id,
+                run_id,
+                &source,
+                query.section.as_deref(),
+                query.offset.unwrap_or(0),
+            )
             .await?,
     ))
 }

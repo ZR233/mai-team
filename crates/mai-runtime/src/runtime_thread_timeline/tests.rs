@@ -10,23 +10,27 @@ use any_agent::{
 };
 use mai_sessions::HistoryEffect;
 use pretty_assertions::assert_eq;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::*;
+use super::{
+    cursor::{Before, DetailRef, GroupRef},
+    detail::{build_text_detail, build_tool_detail},
+    *,
+};
 
-fn event(sequence: u64, effect: ThreadEffectBatch) -> TimelineEffect {
+fn event_with_epoch(sequence: u64, epoch: RuntimeEpoch, effect: ThreadEffectBatch) -> TimelineEffect {
     TimelineEffect::Selected(HistoryEffect {
         cursor: sequence,
-        runtime_epoch: RuntimeEpoch::new(),
+        runtime_epoch: epoch,
         effect: Arc::new(effect),
     })
 }
 
-fn record(id: &str, body: &str, calls: Vec<ModelToolCall>) -> ContextRecord {
+fn text_record(id: &str, source: ContextSource, body: &str, calls: Vec<ModelToolCall>) -> ContextRecord {
     ContextRecord {
         id: id.into(),
-        turn_id: Some("long-turn".into()),
-        source: ContextSource::Assistant,
+        turn_id: Some("turn-1".into()),
+        source,
         content: vec![ContextContent::Text {
             text: Arc::from(body),
         }],
@@ -35,75 +39,86 @@ fn record(id: &str, body: &str, calls: Vec<ModelToolCall>) -> ContextRecord {
     }
 }
 
-fn visible(page: &TimelinePage) -> Vec<Value> {
-    page.rows
-        .iter()
-        .map(|row| serde_json::to_value(row).unwrap())
-        .collect()
-}
-
 #[test]
-fn timeline_rows_keep_call_identity_parent_and_status_across_unpaired_pages() {
+fn l1_groups_consecutive_tools_between_boundaries_and_prioritizes_commentary() {
     let id = AgentId::new_v4();
-    let open = || {
-        event(
-            1,
-            ThreadEffectBatch {
-                context: Some(ContextChange::Append {
-                    revision: 1,
-                    records: vec![record(
-                        "talk",
-                        "checking",
-                        vec![ModelToolCall {
-                            call_id: "child".into(),
+    let source = Source::thread(id);
+    let epoch = RuntimeEpoch::new();
+
+    let e1_user = event_with_epoch(
+        1,
+        epoch,
+        ThreadEffectBatch {
+            committed_at: 100,
+            context: Some(ContextChange::Append {
+                revision: 1,
+                records: vec![text_record("u1", ContextSource::User, "排查失败原因", vec![])].into(),
+            }),
+            ..Default::default()
+        },
+    );
+    let e2_commentary_and_call = event_with_epoch(
+        2,
+        epoch,
+        ThreadEffectBatch {
+            committed_at: 101,
+            context: Some(ContextChange::Append {
+                revision: 2,
+                records: vec![text_record(
+                    "c1",
+                    ContextSource::Assistant,
+                    "我先查看日志并运行测试。",
+                    vec![
+                        ModelToolCall {
+                            call_id: "call-1".into(),
                             tool_id: "exec".into(),
-                            arguments: OpaquePayload::text("{}"),
+                            arguments: OpaquePayload::text(r#"{"command":"cargo test -p mai-runtime"}"#),
                             presentation_contract: None,
                             rejection: None,
-                        }],
-                    )]
-                    .into(),
-                }),
-                ..Default::default()
-            },
-        )
-    };
-    let task =
-        || {
-            event(
-                2,
-                ThreadEffectBatch {
-                    tasks: vec![serde_json::from_value::<TaskRecord>(json!({
-            "id": "task", "callId": "child", "toolId": "exec", "turnId": "long-turn",
-            "revision": 1, "status": "running", "parentCallId": "parent"
-        })).unwrap()]
-                    .into(),
-                    ..Default::default()
-                },
-            )
-        };
-    let terminal = event(
+                        },
+                        ModelToolCall {
+                            call_id: "call-2".into(),
+                            tool_id: "apply_patch".into(),
+                            arguments: OpaquePayload::text(
+                                r#"{"patch":"*** Update File: crates/mai-runtime/src/lib.rs\n@@\n-old\n+new"}"#,
+                            ),
+                            presentation_contract: None,
+                            rejection: None,
+                        },
+                    ],
+                )]
+                .into(),
+            }),
+            ..Default::default()
+        },
+    );
+    let e3_deliveries = event_with_epoch(
         3,
+        epoch,
         ThreadEffectBatch {
+            committed_at: 106,
             deliveries: vec![
                 ToolDelivery {
-                    target: ToolDeliveryTarget::Nested {
-                        parent_call_id: "parent".into(),
-                    },
-                    call_id: "child".into(),
+                    target: ToolDeliveryTarget::CallResult,
+                    call_id: "call-1".into(),
                     tool_id: "exec".into(),
                     delivered_context: Vec::new(),
-                    output: any_agent::tool::ToolOutput::text("complete".to_owned()),
+                    output: any_agent::tool::ToolOutput::json(json!({
+                        "stdout": "test result: ok",
+                        "stderr": "",
+                        "exitCode": 0
+                    })),
                     outcome: ToolOutcome::Succeeded,
                     cancellation_cause: None,
                 },
                 ToolDelivery {
                     target: ToolDeliveryTarget::CallResult,
-                    call_id: "report".into(),
-                    tool_id: crate::turn::tool_sets::TOOL_FINISH_TURN.into(),
-                    // 显式构造可信的 EndTurn 归档样例，不代表当前 FinishTurn::execute 的回执形状。
-                    output: any_agent::tool::ToolOutput::text("done".into()).ending_turn(),
+                    call_id: "call-2".into(),
+                    tool_id: "apply_patch".into(),
                     delivered_context: Vec::new(),
+                    output: any_agent::tool::ToolOutput::json(json!({
+                        "changedFiles": ["crates/mai-runtime/src/lib.rs"]
+                    })),
                     outcome: ToolOutcome::Succeeded,
                     cancellation_cause: None,
                 },
@@ -112,341 +127,352 @@ fn timeline_rows_keep_call_identity_parent_and_status_across_unpaired_pages() {
             ..Default::default()
         },
     );
-    let tail = build_page(
-        id,
-        None,
-        TimelineEffects {
-            durable_through: 3,
-            events: vec![terminal, task(), open()],
-            ..Default::default()
-        },
-        3,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        visible(&tail)
-            .iter()
-            .map(|row| (&row["key"], &row["kind"], &row["turn_id"]))
-            .collect::<Vec<_>>(),
-        vec![
-            (&json!("3.1"), &json!("tool"), &Value::Null),
-            (&json!("3.2"), &json!("text"), &Value::Null),
-            (&json!("3.3"), &json!("tool"), &Value::Null)
-        ],
-    );
-    let tail = visible(&tail);
-    assert_eq!(
-        [
-            &tail[0]["item_id"],
-            &tail[0]["parent_call_id"],
-            &tail[0]["status"],
-            &tail[1]["channel"],
-            &tail[1]["text"]
-        ],
-        [
-            &json!("tool:5:child"),
-            &json!("parent"),
-            &json!("succeeded"),
-            &json!("final"),
-            &json!("done")
-        ],
-    );
-    let older = build_page(
-        id,
-        Some(Before {
-            cut: 3,
-            anchor: Anchor {
-                sequence: 3,
-                position: 0,
-            },
-        }),
-        TimelineEffects {
-            durable_through: 3,
-            events: vec![task(), open()],
-            ..Default::default()
-        },
-        5,
-        None,
-    )
-    .unwrap();
-    let older = visible(&older);
-    assert_eq!(
-        [
-            &older[0]["channel"],
-            &older[2]["item_id"],
-            &older[2]["turn_id"],
-            &older[2]["parent_call_id"],
-            &older[2]["status"]
-        ],
-        [
-            &json!("commentary"),
-            &json!("tool:5:child"),
-            &json!("long-turn"),
-            &json!("parent"),
-            &json!("running")
-        ],
-    );
-}
-
-#[test]
-fn timeline_wire_bound_resumes_intra_effect_after_escaping_and_flags_context_replacement() {
-    let id = AgentId::new_v4();
-    let effect = || {
-        event(
-            1,
-            ThreadEffectBatch {
-                context: Some(ContextChange::Append {
-                    revision: 1,
-                    records: (1..=81)
-                        .map(|i| record(&i.to_string(), &"\u{0001}".repeat(2500), Vec::new()))
-                        .collect::<Vec<_>>()
-                        .into(),
-                }),
-                ..Default::default()
-            },
-        )
-    };
-    let other = event(
-        2,
+    let e4_final = event_with_epoch(
+        4,
+        epoch,
         ThreadEffectBatch {
-            context: Some(ContextChange::Replace(ContextSnapshot::default())),
-            ..Default::default()
-        },
-    );
-    let first = build_page(
-        id,
-        None,
-        TimelineEffects {
-            durable_through: 3,
-            events: vec![TimelineEffect::Deferred { cursor: 3 }, other, effect()],
-            ..Default::default()
-        },
-        80,
-        None,
-    )
-    .unwrap();
-    assert_eq!(first.consistency, TimelineConsistency::ReloadRequired);
-    assert_eq!(
-        &visible(&first).last().unwrap()["reason"],
-        &json!("deferred_effect")
-    );
-    assert_eq!(json_len(&first).unwrap(), first.coverage.response_bytes);
-    assert!(first.coverage.response_bytes <= MAX_WIRE_BYTES);
-    let mut seen = first
-        .rows
-        .into_iter()
-        .rev()
-        .filter(|row| row.source_sequence == 1)
-        .map(|row| row.source_position)
-        .collect::<Vec<_>>();
-    let mut next = first.continuation;
-    for _ in 0..4 {
-        let TimelineContinuation::Earlier { before: token } = next else {
-            break;
-        };
-        let before = Before::parse(&id.to_string(), &token).unwrap();
-        assert!(Before::parse(&AgentId::new_v4().to_string(), &token).is_err());
-        let older = build_page(
-            id,
-            Some(before),
-            TimelineEffects {
-                durable_through: 3,
-                events: vec![effect()],
-                ..Default::default()
-            },
-            80,
-            None,
-        )
-        .unwrap();
-        assert_eq!(json_len(&older).unwrap(), older.coverage.response_bytes);
-        assert!(older.coverage.response_bytes <= MAX_WIRE_BYTES);
-        seen.extend(older.rows.into_iter().rev().map(|row| row.source_position));
-        next = older.continuation;
-    }
-    assert_eq!(
-        (next, seen),
-        (
-            TimelineContinuation::End,
-            (1..=81).rev().collect::<Vec<_>>()
-        )
-    );
-}
-
-#[test]
-fn timeline_empty_visible_window_still_advances() {
-    let id = AgentId::new_v4();
-    let page = build_page(
-        id,
-        None,
-        TimelineEffects {
-            durable_through: 400,
-            metadata_rows: 128,
-            events: (273..=400)
-                .rev()
-                .map(|seq| event(seq, Default::default()))
-                .collect(),
-            ..Default::default()
-        },
-        40,
-        None,
-    )
-    .unwrap();
-    let TimelineContinuation::Earlier { before } = page.continuation else {
-        panic!("稀疏页必须能继续读取");
-    };
-    let before = Before::parse(&id.to_string(), &before).unwrap();
-    assert_eq!(
-        (
-            page.rows.len(),
-            page.coverage.scanned_from,
-            before.anchor.sequence,
-            before.anchor.position
-        ),
-        (0, Some(273), 273, 0)
-    );
-}
-
-#[test]
-fn timeline_detail_recovers_only_safe_display_text_and_pages_full_utf8_tool_result() {
-    let id = AgentId::new_v4();
-    let text = "甲\u{0001}".repeat(20_000);
-    let mut private = record("not-for-display", "private runtime marker", Vec::new());
-    private.source = ContextSource::Runtime {
-        source_id: "internal".into(),
-    };
-    let TimelineEffect::Selected(event) = event(
-        9,
-        ThreadEffectBatch {
+            committed_at: 110,
             context: Some(ContextChange::Append {
-                revision: 9,
-                records: vec![private, record("safe", "public message", Vec::new())].into(),
+                revision: 3,
+                records: vec![text_record("f1", ContextSource::Assistant, "问题已修复完成。", vec![])].into(),
             }),
-            deliveries: vec![ToolDelivery {
-                target: ToolDeliveryTarget::CallResult,
-                call_id: "output".into(),
-                tool_id: "exec".into(),
-                output: any_agent::tool::ToolOutput::text("unused fallback".to_owned()),
-                delivered_context: vec![ContextContent::Text {
-                    text: Arc::from(text.as_str()),
-                }],
-                outcome: ToolOutcome::Succeeded,
-                cancellation_cause: None,
-            }]
+            ..Default::default()
+        },
+    );
+
+    let page = effect_page(
+        &source,
+        None,
+        TimelineEffects {
+            durable_through: 4,
+            events: vec![e4_final, e3_deliveries, e2_commentary_and_call, e1_user],
+            ..Default::default()
+        },
+        20,
+        None,
+        Selection::All,
+    )
+    .unwrap();
+
+    // 4 个 L1 条目：User -> Commentary -> WorkGroup(2步合并) -> Final
+    assert_eq!(page.items.len(), 4);
+    assert!(matches!(
+        &page.items[0],
+        TimelineItem::Message { channel: Channel::User, text, .. } if text == "排查失败原因"
+    ));
+    assert!(matches!(
+        &page.items[1],
+        TimelineItem::Message { channel: Channel::Commentary, text, .. } if text == "我先查看日志并运行测试。"
+    ));
+    match &page.items[2] {
+        TimelineItem::WorkGroup {
+            step_count,
+            running_count,
+            failed_count,
+            duration_ms,
+            from_sequence,
+            to_sequence,
+            members_url,
+            ..
+        } => {
+            assert_eq!((*step_count, *running_count, *failed_count), (2, 0, 0));
+            assert_eq!(*duration_ms, Some(5000));
+            assert_eq!((*from_sequence, *to_sequence), (2, 3));
+            assert!(members_url.contains("/timeline/groups/v2."));
+        }
+        other => panic!("expected work_group, got {other:?}"),
+    }
+    assert!(matches!(
+        &page.items[3],
+        TimelineItem::Message { channel: Channel::Final, text, .. } if text == "问题已修复完成。"
+    ));
+    assert_eq!(page.continuation, TimelineContinuation::End);
+}
+
+#[test]
+fn l2_work_group_merges_parent_child_tree_and_supports_failures_only_pagination() {
+    let id = AgentId::new_v4();
+    let source = Source::thread(id);
+    let epoch = RuntimeEpoch::new();
+
+    let e1 = event_with_epoch(
+        1,
+        epoch,
+        ThreadEffectBatch {
+            committed_at: 200,
+            tasks: vec![
+                serde_json::from_value::<TaskRecord>(json!({
+                    "id": "t1", "callId": "prog-1", "toolId": "run_code", "turnId": "turn-1",
+                    "revision": 1, "status": "running", "startedAtMs": 200_000,
+                    "invocation": { "callId": "prog-1", "toolId": "run_code", "arguments": { "format": "text", "version": 1, "content": "{\"code\":\"local x = exec('ls')\"}" } }
+                })).unwrap(),
+                serde_json::from_value::<TaskRecord>(json!({
+                    "id": "t2", "callId": "exec-child", "toolId": "exec", "turnId": "turn-1",
+                    "revision": 1, "status": "running", "parentCallId": "prog-1", "startedAtMs": 201_000,
+                    "invocation": { "callId": "exec-child", "toolId": "exec", "arguments": { "format": "text", "version": 1, "content": "{\"command\":\"ls -la\"}" } }
+                })).unwrap(),
+                serde_json::from_value::<TaskRecord>(json!({
+                    "id": "t3", "callId": "exec-ok", "toolId": "exec", "turnId": "turn-1",
+                    "revision": 1, "status": "running", "startedAtMs": 202_000,
+                    "invocation": { "callId": "exec-ok", "toolId": "exec", "arguments": { "format": "text", "version": 1, "content": "{\"command\":\"echo ok\"}" } }
+                })).unwrap(),
+            ]
             .into(),
             ..Default::default()
         },
-    ) else {
-        panic!("预期为已选择的 effect")
-    };
-    let expanded = build_detail(
-        id,
-        Anchor {
-            sequence: 9,
-            position: 0,
-        },
-        &event,
-        0,
-    )
-    .unwrap();
-    assert_eq!(
-        (
-            expanded
-                .rows
-                .iter()
-                .map(|row| row.key.as_str())
-                .collect::<Vec<_>>(),
-            expanded.result,
-            expanded.next_offset
-        ),
-        (vec!["9.1", "9.2"], None, None),
     );
-    let tool = expanded.rows[1].detail.as_deref().unwrap();
-    let source = tool.rsplit('/').next().unwrap();
-    assert!(Anchor::parse_detail(&AgentId::new_v4().to_string(), source).is_err());
-    let anchor = Anchor::parse_detail(&id.to_string(), source).unwrap();
-    assert!(build_detail(id, anchor, &event, 1).is_err());
-    let mut offset = 0;
-    let mut result = String::new();
-    for _ in 0..3 {
-        let detail = build_detail(id, anchor, &event, offset).unwrap();
-        assert!(json_len(&detail).unwrap() <= MAX_WIRE_BYTES);
-        result.push_str(&detail.result.unwrap());
-        let Some(next) = detail.next_offset else {
-            break;
-        };
-        assert!(next > offset);
-        offset = next;
-    }
-    assert_eq!(result, text);
+    let e2 = event_with_epoch(
+        2,
+        epoch,
+        ThreadEffectBatch {
+            committed_at: 205,
+            deliveries: vec![
+                ToolDelivery {
+                    target: ToolDeliveryTarget::Nested {
+                        parent_call_id: "prog-1".into(),
+                    },
+                    call_id: "exec-child".into(),
+                    tool_id: "exec".into(),
+                    delivered_context: Vec::new(),
+                    output: any_agent::tool::ToolOutput::json(json!({
+                        "stderr": "permission denied",
+                        "exitCode": 1
+                    })),
+                    outcome: ToolOutcome::Failed(Arc::new(
+                        any_agent::tool::opaque::ToolError::new(std::io::Error::other("exit 1")),
+                    )),
+                    cancellation_cause: None,
+                },
+                ToolDelivery {
+                    target: ToolDeliveryTarget::CallResult,
+                    call_id: "prog-1".into(),
+                    tool_id: "run_code".into(),
+                    delivered_context: Vec::new(),
+                    output: any_agent::tool::ToolOutput::text("done".into()),
+                    outcome: ToolOutcome::Succeeded,
+                    cancellation_cause: None,
+                },
+                ToolDelivery {
+                    target: ToolDeliveryTarget::CallResult,
+                    call_id: "exec-ok".into(),
+                    tool_id: "exec".into(),
+                    delivered_context: Vec::new(),
+                    output: any_agent::tool::ToolOutput::json(json!({ "stdout": "ok", "exitCode": 0 })),
+                    outcome: ToolOutcome::Succeeded,
+                    cancellation_cause: None,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        },
+    );
+
+    let group_ref = GroupRef {
+        cut: 2,
+        from_sequence: 1,
+        from_position: 0,
+        to_sequence: 2,
+        to_position: 0,
+    };
+
+    let all = effect_group(
+        &source,
+        group_ref,
+        TimelineEffects {
+            durable_through: 2,
+            events: vec![e1, e2],
+            ..Default::default()
+        },
+        Selection::All,
+        0,
+        1,
+        false,
+    );
+    assert_eq!((all.total_count, all.failed_count, all.next_cursor), (3, 1, Some(1)));
+    assert_eq!(all.members.len(), 1);
+    assert_eq!(all.members[0].call_id, "prog-1");
+    assert_eq!(all.members[0].children.len(), 1);
+    assert_eq!(all.members[0].children[0].call_id, "exec-child");
+    assert_eq!(all.members[0].children[0].exit_code, Some(1));
+    assert!(all.members[0].children[0].detail.is_some());
 }
 
 #[test]
-fn timeline_refresh_classifies_consumed_range_including_sparse_and_partial_effects() {
-    use TimelineConsistency::{Mergeable, ReloadRequired};
-
+fn l1_pagination_resumes_intra_effect_and_flags_context_replacement() {
     let id = AgentId::new_v4();
-    for (label, cut, after, expected) in [
-        ("empty", 0, 0, Mergeable),
-        ("unchanged", 5, 5, Mergeable),
-        ("regressed", 0, 1, ReloadRequired),
-        ("sparse adjacent", 5, 4, Mergeable),
-        ("sparse gap", 5, 3, ReloadRequired),
-    ] {
-        let events = (cut > 0)
-            .then(|| event(cut, Default::default()))
-            .into_iter()
-            .collect();
-        let page = build_page(
-            id,
-            None,
-            TimelineEffects {
-                durable_through: cut,
-                events,
-                ..Default::default()
-            },
-            1,
-            Some(after),
-        )
-        .unwrap();
-        let rows = visible(&page);
-        assert_eq!((page.consistency, rows), (expected, vec![]), "{label}");
-    }
+    let source = Source::thread(id);
+    let epoch = RuntimeEpoch::new();
 
-    for (after, limit, expected, first_position) in [
-        (4, 1, ReloadRequired, 2),
-        (5, 1, Mergeable, 2),
-        (4, 2, Mergeable, 1),
-    ] {
-        let latest = event(
-            5,
+    let e1 = || {
+        event_with_epoch(
+            1,
+            epoch,
             ThreadEffectBatch {
+                committed_at: 10,
                 context: Some(ContextChange::Append {
-                    revision: 5,
+                    revision: 1,
                     records: vec![
-                        record("first", "one", vec![]),
-                        record("second", "two", vec![]),
+                        text_record("m1", ContextSource::User, "第一条", vec![]),
+                        text_record("m2", ContextSource::Assistant, "第二条", vec![]),
                     ]
                     .into(),
                 }),
                 ..Default::default()
             },
-        );
-        let page = build_page(
-            id,
-            None,
-            TimelineEffects {
-                durable_through: 5,
-                events: vec![latest],
+        )
+    };
+    let e2 = || {
+        event_with_epoch(
+            2,
+            epoch,
+            ThreadEffectBatch {
+                committed_at: 20,
+                context: Some(ContextChange::Replace(ContextSnapshot::default())),
                 ..Default::default()
             },
-            limit,
-            Some(after),
         )
-        .unwrap();
-        assert_eq!(
-            (page.consistency, page.rows[0].source_position),
-            (expected, first_position)
-        );
+    };
+
+    let initial = effect_page(
+        &source,
+        None,
+        TimelineEffects {
+            durable_through: 2,
+            events: vec![e2(), e1()],
+            ..Default::default()
+        },
+        2,
+        None,
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(initial.consistency, TimelineConsistency::Mergeable);
+
+    let page1 = effect_page(
+        &source,
+        None,
+        TimelineEffects {
+            durable_through: 2,
+            events: vec![e2(), e1()],
+            ..Default::default()
+        },
+        2,
+        Some(1),
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(page1.consistency, TimelineConsistency::ReloadRequired);
+    assert_eq!(page1.items.len(), 2);
+    let TimelineContinuation::Earlier { before } = page1.continuation else {
+        panic!("expected earlier continuation");
+    };
+    let parsed = Before::parse(&source.anchor_scope, &before).unwrap();
+    let page2 = effect_page(
+        &source,
+        Some(parsed),
+        TimelineEffects {
+            durable_through: 2,
+            events: vec![e1()],
+            ..Default::default()
+        },
+        2,
+        None,
+        Selection::All,
+    )
+    .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    assert!(matches!(
+        &page2.items[0],
+        TimelineItem::Message { text, .. } if text == "第一条"
+    ));
+    assert_eq!(page2.continuation, TimelineContinuation::End);
+}
+
+#[test]
+fn l3_structured_tool_and_text_detail_support_diff_stats_and_section_paging() {
+    let delivery = ToolDelivery {
+        target: ToolDeliveryTarget::CallResult,
+        call_id: "c1".into(),
+        tool_id: "exec".into(),
+        delivered_context: Vec::new(),
+        output: any_agent::tool::ToolOutput::json(json!({
+            "stdout": "line\n".repeat(10_000),
+            "stderr": "warning: unused",
+            "exitCode": 0,
+            "execution": { "domain": "workspace", "cwd": "/repo" }
+        })),
+        outcome: ToolOutcome::Succeeded,
+        cancellation_cause: None,
+    };
+    let detail = build_tool_detail(
+        "exec",
+        Some(r#"{"command":"cargo check"}"#),
+        Some(&delivery),
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(detail.title.as_deref(), Some("运行命令"));
+    let stdout = detail.sections.iter().find(|s| s.id == "stdout").unwrap();
+    assert!(stdout.truncated);
+    let next = stdout.next_offset.unwrap();
+    let page2 = build_tool_detail(
+        "exec",
+        Some(r#"{"command":"cargo check"}"#),
+        Some(&delivery),
+        Some("stdout"),
+        next,
+    )
+    .unwrap();
+    assert_eq!(page2.sections.len(), 1);
+    assert_eq!(page2.sections[0].id, "stdout");
+
+    let patch_detail = build_tool_detail(
+        "apply_patch",
+        Some(r#"{"patch":"*** Domain: workspace\n*** Update File: a.rs\n@@\n-old\n+new1\n+new2"}"#),
+        None,
+        None,
+        0,
+    )
+    .unwrap();
+    let diff = patch_detail.sections.iter().find(|s| s.id == "diff").unwrap();
+    assert_eq!(
+        diff.stats,
+        Some(DiffStats {
+            files: 1,
+            additions: 2,
+            deletions: 1
+        })
+    );
+
+    let long_cn = "中文内容".repeat(5000);
+    let first = build_text_detail(None, &long_cn, None, 0).unwrap();
+    let offset = first.sections[0].next_offset.unwrap();
+    let second = build_text_detail(None, &long_cn, Some("text"), offset).unwrap();
+    assert_eq!(
+        format!(
+            "{}{}",
+            first.sections[0].content.as_deref().unwrap(),
+            second.sections[0].content.as_deref().unwrap()
+        ),
+        long_cn
+    );
+    assert!(build_text_detail(None, &long_cn, Some("text"), 1).is_err());
+
+    let token = DetailRef::Tool {
+        start_sequence: 10,
+        start_position: 2,
+        end_sequence: 12,
+        end_position: 1,
     }
+    .encode("scope-a");
+    assert_eq!(
+        DetailRef::parse("scope-a", &token).unwrap(),
+        DetailRef::Tool {
+            start_sequence: 10,
+            start_position: 2,
+            end_sequence: 12,
+            end_position: 1,
+        }
+    );
 }

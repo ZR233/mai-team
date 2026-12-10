@@ -66,6 +66,7 @@ pub(super) fn project(state: &ThreadSnapshot, turn: &Turn) -> ThreadActivity {
     active.sort_by_key(|tool| tool.ordinal);
 
     let latest_started = active.last().cloned();
+    let mut streamed_text = None;
     let (kind, summary, summary_truncated) =
         if matches!(state.input_execution, InputExecution::Interrupting { .. }) {
             (ThreadActivityKind::Stopping, "正在停止".to_owned(), false)
@@ -109,6 +110,7 @@ pub(super) fn project(state: &ThreadSnapshot, turn: &Turn) -> ThreadActivity {
             // 不向活动摘要另行传送模型内部推理正文。
             let (summary, truncated) = if kind == ThreadActivityKind::Responding {
                 let text = part.text();
+                streamed_text = bounded_streamed_text(&text);
                 tool_presentation::single_line(
                     text.lines()
                         .rev()
@@ -151,6 +153,7 @@ pub(super) fn project(state: &ThreadSnapshot, turn: &Turn) -> ThreadActivity {
         kind,
         summary,
         summary_truncated,
+        streamed_text,
         tools: ThreadActivityTools {
             count,
             background: if kind == ThreadActivityKind::RunningTool {
@@ -162,4 +165,16 @@ pub(super) fn project(state: &ThreadSnapshot, turn: &Turn) -> ThreadActivity {
             latest_started,
         },
     }
+}
+
+fn bounded_streamed_text(text: &str) -> Option<String> {
+    const MAX_STREAMED_BYTES: usize = 6 * 1024;
+    if text.trim().is_empty() {
+        return None;
+    }
+    if text.len() <= MAX_STREAMED_BYTES {
+        return Some(text.to_owned());
+    }
+    let start = text.ceil_char_boundary(text.len() - MAX_STREAMED_BYTES);
+    Some(format!("…\n{}", &text[start..]))
 }

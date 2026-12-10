@@ -9,16 +9,14 @@ use any_agent::{
         journal::ContextChange, task::TaskStatus,
     },
 };
-use mai_protocol::AgentId;
-use mai_sessions::HistoryEffect;
 
-use crate::runtime_thread_timeline::{Channel, Content, Gap, TimelineRow, ToolStatus, detail_path};
+use crate::runtime_thread_timeline::{Channel, ToolStatus};
 
-use super::effect_items::{
-    completion_item_id, completion_text, context_text, delivery_text, response_text_id,
-    tool_item_id,
-};
+use super::effect_items::{completion_item_id, completion_text, context_text, response_text_id};
 use super::model_text::{assistant_has_explicit_final, commentary, has_explicit_final};
+
+/// 单条正文在 L1 主时间线中的内联字节上限（16 KiB），超长才折入 L3 按需分片读取。
+pub(crate) const INLINE_TEXT_BYTES: usize = 16 * 1024;
 
 pub(crate) enum Fragment<'a> {
     Text {
@@ -33,6 +31,8 @@ pub(crate) enum Fragment<'a> {
         turn: Option<&'a str>,
         parent: Parent<'a>,
         status: ToolStatus,
+        arguments: Option<&'a str>,
+        started_at: Option<i64>,
         delivery: Option<&'a ToolDelivery>,
     },
     ContextChanged,
@@ -97,12 +97,15 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
                 if let Some(turn) = turn {
                     turns.insert(call.call_id.as_str(), turn);
                 }
+                let args = call.arguments.content();
                 parts.push(Fragment::Tool {
                     call: &call.call_id,
                     name: &call.tool_id,
                     turn,
                     parent: Parent::Unknown,
                     status: ToolStatus::Running,
+                    arguments: (!args.is_empty()).then_some(args),
+                    started_at: Some(effect.committed_at),
                     delivery: None,
                 });
             }
@@ -129,12 +132,15 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
                 {
                     continue;
                 }
+                let args = call.arguments.content();
                 parts.push(Fragment::Tool {
                     call: &call.call_id,
                     name: &call.tool_id,
                     turn: Some(&attempt.turn_id),
                     parent: Parent::Unknown,
                     status,
+                    arguments: (!args.is_empty()).then_some(args),
+                    started_at: Some(effect.committed_at),
                     delivery: None,
                 });
             }
@@ -168,6 +174,15 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
             TaskStatus::Cancelled => ToolStatus::Cancelled,
             TaskStatus::Interrupted => ToolStatus::Interrupted,
         };
+        let args = task
+            .invocation
+            .as_ref()
+            .map(|call| call.arguments.content())
+            .filter(|args| !args.is_empty());
+        let started_at = task
+            .started_at_ms
+            .and_then(|ms| i64::try_from(ms / 1000).ok())
+            .or(Some(effect.committed_at));
         parts.push(Fragment::Tool {
             call: &task.call_id,
             name: &task.tool_id,
@@ -177,6 +192,8 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
                 .as_deref()
                 .map_or(Parent::Root, Parent::Known),
             status,
+            arguments: args,
+            started_at,
             delivery: None,
         });
     }
@@ -212,6 +229,8 @@ pub(crate) fn fragments(effect: &ThreadEffectBatch) -> Vec<Fragment<'_>> {
             turn,
             parent,
             status,
+            arguments: None,
+            started_at: None,
             delivery: Some(delivery),
         });
     }
@@ -237,95 +256,20 @@ impl Fragment<'_> {
         }
     }
 
-    pub(crate) fn row(
-        &self,
-        thread: AgentId,
-        event: &HistoryEffect,
-        position: usize,
-    ) -> TimelineRow {
-        let sequence = event.cursor;
-        let (item_id, turn_id, detail, content) = match self {
-            Self::Text {
-                id,
-                turn,
-                channel,
-                text,
-            } => {
-                let (text, truncated) = text.preview();
-                (
-                    Some(id.clone()),
-                    *turn,
-                    truncated.then(|| detail_path(thread, sequence, position)),
-                    Content::Text {
-                        channel: *channel,
-                        text,
-                        truncated,
-                    },
-                )
-            }
-            Self::Tool {
-                call,
-                name,
-                turn,
-                parent,
-                status,
-                delivery,
-            } => (
-                Some(tool_item_id(call)),
-                *turn,
-                delivery.map(|_| detail_path(thread, sequence, position)),
-                Content::Tool {
-                    call_id: (*call).to_owned(),
-                    name: Some((*name).to_owned()),
-                    parent_call_id: match parent {
-                        Parent::Known(call) => Some((*call).to_owned()),
-                        Parent::Unknown | Parent::Root => None,
-                    },
-                    parent_known: !matches!(parent, Parent::Unknown),
-                    status: *status,
-                },
-            ),
-            Self::ContextChanged => (
-                None,
-                None,
-                None,
-                Content::Gap {
-                    reason: Gap::ContextChanged,
-                },
-            ),
-        };
-        TimelineRow {
-            key: format!("{sequence}.{position}"),
-            source_sequence: sequence,
-            source_position: position,
-            item_id,
-            identity_scope: Some(event.runtime_epoch.to_string()),
-            turn_id: turn_id.map(str::to_owned),
-            committed_at: Some(event.effect.committed_at),
-            detail,
-            content,
-        }
-    }
-
-    pub(crate) fn detail_text(&self) -> Option<String> {
+    pub(crate) fn full_text(&self) -> Option<String> {
         match self {
-            Self::Text { text, .. } => Some(match text {
-                Text::Context(content) => context_text(content),
-                Text::Report(text) => (*text).to_owned(),
-                Text::Member(text) => text.clone(),
-            }),
-            Self::Tool { delivery, .. } => delivery.map(delivery_text),
-            Self::ContextChanged => None,
+            Self::Text { text, .. } => Some(text.full()),
+            Self::Tool { .. } | Self::ContextChanged => None,
         }
     }
 }
 
 impl Text<'_> {
-    fn preview(&self) -> (String, bool) {
-        const PREVIEW_BYTES: usize = 1536;
+    pub(crate) fn preview(&self) -> (String, bool) {
         let mut result = String::new();
         let mut append = |text: &str| {
-            let end = text.floor_char_boundary((PREVIEW_BYTES - result.len()).min(text.len()));
+            let remaining = INLINE_TEXT_BYTES.saturating_sub(result.len());
+            let end = text.floor_char_boundary(remaining.min(text.len()));
             result.push_str(&text[..end]);
             end < text.len()
         };
@@ -340,5 +284,13 @@ impl Text<'_> {
             }),
         };
         (result, truncated)
+    }
+
+    pub(crate) fn full(&self) -> String {
+        match self {
+            Self::Context(content) => context_text(content),
+            Self::Report(text) => (*text).to_owned(),
+            Self::Member(text) => text.clone(),
+        }
     }
 }

@@ -181,7 +181,7 @@ fn tool_output(
     ThreadToolOutput::new(delivery_text(delivery), attachments, artifacts, exit_code)
 }
 
-pub(super) fn delivery_text(delivery: &ToolDelivery) -> String {
+pub(crate) fn delivery_text(delivery: &ToolDelivery) -> String {
     let delivered = context_text(&delivery.delivered_context);
     if delivered.is_empty() {
         delivery.output.data().map_or_else(String::new, |data| {

@@ -182,7 +182,11 @@ summary: string,
 /**
  * 摘要是否因长度上限被截断。
  */
-summaryTruncated: boolean, tools: ThreadActivityTools, };
+summaryTruncated: boolean,
+/**
+ * `responding` 阶段的实时流式正文预览（有界 UTF-8 片段，不含内部推理）。
+ */
+streamedText?: string, tools: ThreadActivityTools, };
 
 export type ThreadActivityArguments = "commandLine" | "opaque" | "streaming" | "unavailable";
 
