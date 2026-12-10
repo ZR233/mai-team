@@ -977,4 +977,20 @@ mod tests {
             review_last_error: None,
         }
     }
+    #[test]
+    fn system_prompt_explains_safe_note_recovery_and_nullable_cursor() {
+        let ops = fake_reviewer_ops(PreparationFailure::Create);
+        let prompt = super::super::project_reviewer_system_prompt(&ops.context);
+        for clause in [
+            "notStarted: true",
+            "No files were modified before failure.",
+            "每项操作最多三次修正重试",
+            "副作用未知、重试耗尽或最终对账失败",
+            "nextLine == nil or nextLine == json.null",
+            "正整数且大于本次 startLine",
+        ] {
+            assert!(prompt.contains(clause), "missing clause: {clause}");
+        }
+        assert!(!prompt.contains("或遇到版本冲突、调用已开始后的实际失败"));
+    }
 }

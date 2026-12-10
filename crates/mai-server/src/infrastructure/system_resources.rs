@@ -202,6 +202,20 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    fn assert_note_recovery_contract(contents: &str) {
+        for clause in [
+            "notStarted: true",
+            "No files were modified before failure.",
+            "每项操作最多三次修正重试",
+            "副作用未知、重试耗尽或最终对账失败",
+            "nextLine == nil or nextLine == json.null",
+            "正整数且大于本次 startLine",
+        ] {
+            assert!(contents.contains(clause), "missing clause: {clause}");
+        }
+        assert!(!contents.contains("版本对账任一环节失败，直接返回失败"));
+    }
+
     #[test]
     fn embedded_system_skills_release_to_target_dir() {
         let dir = tempdir().expect("tempdir");
@@ -219,7 +233,9 @@ mod tests {
         assert!(contents.contains("`write_session_note` 且传入 `expectedRevision: 0`"));
         assert!(contents.contains("初始化笔记时仅写入不可变元数据"));
         assert!(contents.contains("不要添加进度勾选框"));
-        assert!(contents.contains("将一个完整的 Markdown 记录块追加到虚拟路径 `session-note.md` 末尾"));
+        assert!(
+            contents.contains("将一个完整的 Markdown 记录块追加到虚拟路径 `session-note.md` 末尾")
+        );
         assert!(contents.contains("`apply_session_note_patch`"));
         for field in [
             "- Status:",
@@ -276,15 +292,13 @@ mod tests {
         assert!(reviewer_contents.contains("`apply_session_note_patch`"));
         assert!(reviewer_contents.contains("`search_session_note`"));
         assert!(reviewer_contents.contains("`read_session_note`"));
+        assert_note_recovery_contract(&reviewer_contents);
         assert!(reviewer_contents.contains("一次逻辑终审请求"));
         assert!(reviewer_contents.contains("精确当前 Job 标记"));
         assert!(
-            reviewer_contents
-                .contains("每次 `exec` 调用都必须保持 `cwd` 为 `/workspace/repo`")
+            reviewer_contents.contains("每次 `exec` 调用都必须保持 `cwd` 为 `/workspace/repo`")
         );
-        assert!(
-            reviewer_contents.contains("绝不能作为本 Job 的 `review_submitted` 结果上报")
-        );
+        assert!(reviewer_contents.contains("绝不能作为本 Job 的 `review_submitted` 结果上报"));
         assert!(!reviewer_contents.contains("POSIX `sh`"));
         assert!(!reviewer_contents.contains("`bash -lc`"));
         assert!(!reviewer_contents.contains("/tmp/mai-review-findings.md"));
@@ -320,6 +334,7 @@ mod tests {
         let contents = fs::read_to_string(skill_path).expect("skill contents");
         assert!(contents.contains("系统选择器（system selector）负责在本技能启动前选定目标 PR"));
         assert!(!contents.contains("select-pr --prs"));
+        assert_note_recovery_contract(&contents);
     }
 
     #[test]

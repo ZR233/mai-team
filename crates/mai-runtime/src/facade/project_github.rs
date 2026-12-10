@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 mod submission;
+mod validation;
 
 use crate::shell_quote_word;
 use chrono::{DateTime, Utc};
@@ -174,6 +175,7 @@ impl AgentRuntime {
                         "review submission body must be a JSON object".to_string(),
                     )
                 })?;
+            validation::validate_review_comments(body_object)?;
             body_object.insert(
                 "commit_id".to_string(),
                 Value::String(context.target.head_sha.clone()),

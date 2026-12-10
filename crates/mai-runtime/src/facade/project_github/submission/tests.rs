@@ -378,3 +378,205 @@ async fn review_post_is_fenced_and_late_github_results_remain_durable() {
         assert_eq!(1, posts.load(Ordering::Relaxed));
     }
 }
+
+#[tokio::test]
+async fn confirmed_validation_rejection_allows_corrected_retry_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MaiStore::open_with_config_path(
+        dir.path().join("db.sqlite"),
+        dir.path().join("config.toml"),
+    )
+    .await
+    .unwrap();
+    let (project, caller, mut intent) = fixture(&store).await;
+    let response = r#"{"message":"Invalid request.\n\nFor 'properties/comments', {} is not an array.","documentation_url":"https://docs.github.com/rest/pulls/reviews#create-a-review-for-a-pull-request","status":"422"}"#;
+    let diagnostic =
+        "gh: Invalid request.\n\nFor 'properties/comments', {} is not an array. (HTTP 422)\n";
+    let first_posts = AtomicUsize::new(0);
+    let first = dispatch_review_submission(
+        &store,
+        caller.clone(),
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            first_posts.fetch_add(1, Ordering::Relaxed);
+            Ok(ExecOutput {
+                status: 1,
+                stdout: response.into(),
+                stderr: diagnostic.into(),
+            })
+        },
+        |_| async { panic!("首次请求不应对账") },
+    )
+    .await;
+    assert!(first.is_err());
+    assert_eq!(1, first_posts.load(Ordering::Relaxed));
+    let rejected = store
+        .load_project_review_job(project.id, intent.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            rejected.status,
+            rejected.submission_intent,
+            rejected.submission_receipt
+        ),
+        (ProjectReviewJobStatus::Running, None, None)
+    );
+    assert_eq!(
+        rejected.failure.unwrap().code.as_deref(),
+        Some("github_review_validation_failed")
+    );
+
+    intent.body_hash = "corrected-body".into();
+    let accepted = json!({
+        "id": 456, "commit_id": intent.head_sha, "state": "APPROVED",
+        "submitted_at": Utc::now().to_rfc3339(), "body": review_job_marker(intent.job_id),
+    })
+    .to_string();
+    let second_posts = AtomicUsize::new(0);
+    let result = dispatch_review_submission(
+        &store,
+        caller.clone(),
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            second_posts.fetch_add(1, Ordering::Relaxed);
+            Ok(ExecOutput {
+                status: 0,
+                stdout: accepted,
+                stderr: String::new(),
+            })
+        },
+        |_| async { panic!("首次修正提交不应对账") },
+    )
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(1, second_posts.load(Ordering::Relaxed));
+    let confirmed = store
+        .load_project_review_job(project.id, intent.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.status, ProjectReviewJobStatus::Succeeded);
+
+    let replay_posts = AtomicUsize::new(0);
+    let replay = dispatch_review_submission(
+        &store,
+        caller,
+        intent,
+        "fixture-token",
+        || true,
+        async {
+            replay_posts.fetch_add(1, Ordering::Relaxed);
+            panic!("已有回执不得再次发送")
+        },
+        |_| async { panic!("已有回执不应对账") },
+    )
+    .await;
+    assert!(replay.is_ok());
+    assert_eq!(0, replay_posts.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn uncertain_response_keeps_intent_and_retries_only_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MaiStore::open_with_config_path(
+        dir.path().join("db.sqlite"),
+        dir.path().join("config.toml"),
+    )
+    .await
+    .unwrap();
+    let (project, caller, intent) = fixture(&store).await;
+    let posts = AtomicUsize::new(0);
+    let first = dispatch_review_submission(
+        &store,
+        caller.clone(),
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            posts.fetch_add(1, Ordering::Relaxed);
+            Ok(ExecOutput {
+                status: 1,
+                stdout: "not json".into(),
+                stderr: "gh: HTTP 500".into(),
+            })
+        },
+        |_| async { panic!("首次请求不应对账") },
+    )
+    .await;
+    assert!(first.is_err());
+    assert_eq!(1, posts.load(Ordering::Relaxed));
+    let pending = store
+        .load_project_review_job(project.id, intent.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, ProjectReviewJobStatus::Reconciling);
+    assert_eq!(pending.submission_intent, Some(intent.clone()));
+
+    let second = dispatch_review_submission(
+        &store,
+        caller,
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            posts.fetch_add(1, Ordering::Relaxed);
+            panic!("未判明结果不得再次发送")
+        },
+        |seen| async move {
+            assert_eq!(seen, intent);
+            Ok(None)
+        },
+    )
+    .await;
+    assert!(second.is_err());
+    assert_eq!(1, posts.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn inline_validation_keeps_its_dedicated_rejection_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MaiStore::open_with_config_path(
+        dir.path().join("db.sqlite"),
+        dir.path().join("config.toml"),
+    )
+    .await
+    .unwrap();
+    let (project, caller, mut intent) = fixture(&store).await;
+    intent.comment_count = 1;
+    let response =
+        r#"{"message":"Validation Failed","errors":["Line could not be resolved"],"status":"422"}"#;
+    let result = dispatch_review_submission(
+        &store,
+        caller,
+        intent.clone(),
+        "fixture-token",
+        || true,
+        async {
+            Ok(ExecOutput {
+                status: 1,
+                stdout: response.into(),
+                stderr: "gh: Validation Failed (HTTP 422)\n".into(),
+            })
+        },
+        |_| async { panic!("确定拒绝不应对账") },
+    )
+    .await;
+    assert!(result.is_err());
+    let job = store
+        .load_project_review_job(project.id, intent.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.submission_intent, None);
+    assert_eq!(
+        job.failure.unwrap().code.as_deref(),
+        Some("invalid_inline_position")
+    );
+}

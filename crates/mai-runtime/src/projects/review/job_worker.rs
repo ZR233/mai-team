@@ -1080,3 +1080,6 @@ mod tests {
 
 #[cfg(test)]
 mod shutdown_tests;
+
+#[cfg(test)]
+mod result_tests;
