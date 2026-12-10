@@ -254,7 +254,9 @@ mod tests {
             assert!(contents.contains(field), "missing finding field {field}");
         }
         assert!(contents.contains("绝不能替换或删除任何既有行"));
-        assert!(contents.contains("使用当前真实的 head 行"));
+        assert!(contents.contains(
+            "具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明"
+        ));
         assert!(contents.contains("绝不要维护进度清单"));
         assert!(contents.contains("绝不要原地修改旧记录块"));
         assert!(contents.contains("通读整份发现台账"));
