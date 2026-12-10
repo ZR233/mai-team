@@ -224,6 +224,8 @@ Job 因永久错误或重试窗口结束进入 `Failed` 后，后续 discovery �
 
 鉴权、权限、输入校验、目标不存在和 Thread 损坏立即永久失败。head 变化进入 `Superseded`。瞬态 GitHub、relay 和工作区错误可进入 Job 重试，但同样必须持久化为结构化失败。
 
+模型正常结束但报告业务 `failed` 时，Run 和 Job 均记录 `validation / reviewer_reported_failure` 结构化诊断，保留模型消息；缺少有效消息时使用固定说明。该诊断为永久失败，不改变五次预算、discovery 恢复和 CI 门禁政策。SDK 执行故障仍沿原错误分类处理，不能与业务失败混淆。
+
 ## Watchdog
 
 - 主代理和 Review Thread 使用 PL 的无限模型步数。Mai 不在预算耗尽后自动重发输入。
@@ -255,7 +257,9 @@ POST 成功后持久化 GitHub review ID、event、commit SHA、URL 和提交时
 
 Continuation 只允许把同时包含当前 Job 隐藏标记、且 commit SHA 等于固定 head 的 review 视为本 Job 已提交。其他 Job、其他 head 或无标记的历史 review 仅作为审查上下文，不能据此返回 `review_submitted`。
 
-GitHub 明确返回 `Line could not be resolved` 时，允许同一 SubmissionIntent 去掉 `comments` 后执行一次 body-only 恢复；正文、event 和 head 必须保持一致。除此之外，未解决 intent 不允许第二次 POST。
+Review 请求的 `comments` 若存在必须是数组（空数组也合法），错误类型在记录 intent 和发送前拒绝。Lua 调用方应省略空 comments 或使用 `json.array({})`，不能以 `{}` 代替空数组。
+
+能可靠确认 GitHub HTTP 422 校验拒绝、且 Review 未创建时，记录结构化拒绝并释放原 intent，允许同一有效 owner 修正请求后提交；这不属于“发送结果未知”。`Line could not be resolved` 仍保留专用诊断及一次 body-only 恢复约束：正文、event 和 head 必须保持一致。网络错误、5xx、无法可靠辨识的拒绝响应及缺少可信回执的成功响应仍进入对账，未解决 intent 不允许第二次 POST。
 
 GitHub 回执是成功的硬条件：已有回执时，即使最终模型 JSON 或 turn 收尾失败，Job 仍成功；模型声称 `review_submitted` 但没有持久化回执时，Job 以 `missing_submission_receipt` 永久失败。
 
