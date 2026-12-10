@@ -3,7 +3,7 @@
 use super::*;
 use crate::{HistoryQuery, SessionStores};
 use any_agent::{
-    Agent,
+    Agent, AgentState,
     context::{ContextContent, ResourceReference},
 };
 use pretty_assertions::assert_eq;
