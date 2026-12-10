@@ -19,6 +19,7 @@ use crate::turn::product_tools::{GithubApiExecution, GithubOutputKind};
 use crate::{AgentRuntime, Result, RuntimeError, github, projects, redact_secret, turn};
 
 const INVALID_INLINE_POSITION_CODE: &str = "invalid_inline_position";
+const GITHUB_REVIEW_VALIDATION_FAILED_CODE: &str = "github_review_validation_failed";
 
 fn github_receipt_execution(
     receipt: &ProjectReviewSubmissionReceipt,
@@ -174,6 +175,7 @@ impl AgentRuntime {
                         "review submission body must be a JSON object".to_string(),
                     )
                 })?;
+            validate_review_comments(body_object)?;
             body_object.insert(
                 "commit_id".to_string(),
                 Value::String(context.target.head_sha.clone()),
@@ -371,6 +373,46 @@ fn review_job_marker(job_id: Uuid) -> String {
     format!("<!-- mai-review-job:{job_id} -->")
 }
 
+fn validate_review_comments(body: &serde_json::Map<String, Value>) -> Result<()> {
+    if body
+        .get("comments")
+        .is_some_and(|comments| !comments.is_array())
+    {
+        return Err(RuntimeError::InvalidInput(
+            "review body.comments must be an array when present; omit it or use json.array({}) for an empty array".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn github_review_comments_rejection(response: &str, diagnostic: &str) -> bool {
+    let Ok(response) = serde_json::from_str::<Value>(response) else {
+        return false;
+    };
+    let status = response.get("status").and_then(Value::as_str);
+    let message = response.get("message").and_then(Value::as_str);
+    let exact_message = "Invalid request.\n\nFor 'properties/comments', {} is not an array.";
+    status == Some("422")
+        && message == Some(exact_message)
+        && diagnostic.lines().any(|line| {
+            line == "gh: Invalid request."
+                || line == ""
+                || line == "gh: For 'properties/comments', {} is not an array. (HTTP 422)"
+        })
+        && diagnostic.contains("gh: Invalid request.")
+        && diagnostic.contains("For 'properties/comments', {} is not an array. (HTTP 422)")
+}
+
+fn github_review_validation_failure(message: String) -> ProjectReviewFailure {
+    ProjectReviewFailure {
+        category: ProjectReviewFailureCategory::Github,
+        code: Some(GITHUB_REVIEW_VALIDATION_FAILED_CODE.to_string()),
+        http_status: Some(422),
+        message,
+        retry: mai_protocol::RetryDisposition::Permanent,
+    }
+}
+
 fn github_inline_position_is_invalid(response: &str, diagnostic: &str) -> bool {
     if !diagnostic
         .lines()
@@ -547,9 +589,57 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        INVALID_INLINE_POSITION_CODE, github_inline_position_is_invalid,
-        invalid_inline_position_failure, select_github_fields,
+        GITHUB_REVIEW_VALIDATION_FAILED_CODE, INVALID_INLINE_POSITION_CODE,
+        github_inline_position_is_invalid, github_review_comments_rejection,
+        github_review_validation_failure, invalid_inline_position_failure, select_github_fields,
+        validate_review_comments,
     };
+
+    #[test]
+    fn comments_must_be_arrays_when_present() {
+        for invalid in [json!({}), json!(null), json!("comments"), json!(7)] {
+            let body = serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(
+                json!({"comments": invalid}),
+            )
+            .unwrap();
+            assert!(validate_review_comments(&body).is_err());
+        }
+        for valid in [
+            json!({}),
+            json!({"comments": []}),
+            json!({"comments": [{"body":"x"}]}),
+        ] {
+            let body = serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(valid)
+                .unwrap();
+            assert!(validate_review_comments(&body).is_ok());
+        }
+    }
+
+    #[test]
+    fn review_comments_rejection_requires_matching_structured_github_422() {
+        let response = r#"{"message":"Invalid request.\n\nFor 'properties/comments', {} is not an array.","documentation_url":"https://docs.github.com/rest/pulls/reviews#create-a-review-for-a-pull-request","status":"422"}"#;
+        let diagnostic =
+            "gh: Invalid request.\n\nFor 'properties/comments', {} is not an array. (HTTP 422)\n";
+        assert!(github_review_comments_rejection(response, diagnostic));
+        let failure = github_review_validation_failure("reject".into());
+        assert_eq!(
+            failure.code.as_deref(),
+            Some(GITHUB_REVIEW_VALIDATION_FAILED_CODE)
+        );
+        assert_eq!(failure.http_status, Some(422));
+        assert!(!github_review_comments_rejection(
+            response,
+            "connection reset"
+        ));
+        assert!(!github_review_comments_rejection(
+            r#"{"message":"Invalid request.\n\nFor 'properties/comments', {} is not an array.","status":"4220"}"#,
+            diagnostic
+        ));
+        assert!(!github_review_comments_rejection(
+            r#"{"message":"something properties/comments is not an array","status":"422"}"#,
+            diagnostic
+        ));
+    }
 
     #[test]
     fn github_field_projection_keeps_requested_and_protocol_metadata() {

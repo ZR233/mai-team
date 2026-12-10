@@ -54,7 +54,15 @@ where
     };
     if output.status != 0 {
         let message = redact_secret(&format!("{}{}", output.stdout, output.stderr), secret);
-        if github_inline_position_is_invalid(&output.stdout, &output.stderr)
+        if github_review_comments_rejection(&output.stdout, &output.stderr) {
+            store
+                .record_project_review_submission_rejection(
+                    intent,
+                    github_review_validation_failure(message.clone()),
+                    now(),
+                )
+                .await?;
+        } else if github_inline_position_is_invalid(&output.stdout, &output.stderr)
             && intent.comment_count > 0
         {
             store
