@@ -1,5 +1,8 @@
 //! 注册 Native 控制；交互、笔记和结果报告作为角色授权的 Program 工具。
 
+#[cfg(test)]
+mod session_note_tests;
+
 use any_agent::{
     TypedTool,
     binding::{

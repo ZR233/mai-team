@@ -2454,7 +2454,7 @@ dependencies = [
  "pl-tool-skill",
  "pretty_assertions",
  "reqwest",
- "rmcp 3.12.0",
+ "rmcp",
  "rusqlite",
  "schemars 1.2.3",
  "serde",
@@ -3340,7 +3340,7 @@ dependencies = [
  "http",
  "libc",
  "pl-patch",
- "process-wrap",
+ "process-wrap 10.0.2",
  "procfs",
  "reqwest",
  "serde",
@@ -3400,9 +3400,9 @@ dependencies = [
  "pl-tool-search",
  "pl-tool-session-note",
  "pl-tool-skill",
- "process-wrap",
+ "process-wrap 10.0.2",
  "reqwest",
- "rmcp 3.12.1",
+ "rmcp",
  "schemars 1.2.3",
  "secrecy",
  "serde",
@@ -3510,7 +3510,7 @@ dependencies = [
  "pl-agent-tool",
  "pl-output",
  "pl-tool-media-support",
- "rmcp 3.12.1",
+ "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3739,6 +3739,19 @@ dependencies = [
  "nix 0.31.3",
  "tokio",
  "tracing",
+ "windows",
+]
+
+[[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "futures",
+ "indexmap 2.14.0",
+ "nix 0.32.0",
+ "tokio",
  "windows",
 ]
 
@@ -4077,36 +4090,6 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "futures",
- "http",
- "indexmap 2.14.0",
- "jiff 1.1.0",
- "libc",
- "percent-encoding",
- "pin-project-lite",
- "process-wrap",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sse-stream 0.2.6",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "unicode-general-category",
- "unicode-normalization",
-]
-
-[[package]]
-name = "rmcp"
 version = "3.12.1"
 source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29#14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29"
 dependencies = [
@@ -4121,6 +4104,7 @@ dependencies = [
  "oauth2",
  "percent-encoding",
  "pin-project-lite",
+ "process-wrap 11.0.0",
  "reqwest",
  "schemars 1.2.3",
  "serde",
