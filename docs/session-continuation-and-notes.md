@@ -11,6 +11,8 @@
 - 上游 PR #844 已关闭 #843，session-note 的低层输入、分页、补丁及结构化诊断改由 SDK 单源契约负责；Mai 不复制工具实现，也不为旧 pin 保留双分支。
 - SDK 新事件观察用于原子状态和唤醒，不替代 Mai 的历史/网页订阅、durable 终态屏障与业务恢复准入；只有职责等价且经过验证的重复接入才可删除。
 - 产品 schema 41、billing-v2 和接续回执约束保持不变。禁止删除、重置或伪造生产 marker、账本和历史审查身份。Current/journal 源码零 diff 仅是静态依据，实际旧数据开库与恢复仍需验证。
+- MCP 的共享公开类型与上游统一使用 `rust-sdk` revision `14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29`，保留宿主传输 features，不在 crates.io 与 Git 两份同名类型之间建立转换兜底。
+- 旧 v3 离线候选转换只省略历史 effect 中已退役的 `stepPreemptions: []` 空集合；非空、null 或畸形值仍按无损校验拒绝，未知字段同样不得丢弃。缺少 opaque `version` 返回校验错误而非 panic。源 Current、archive、资源及索引身份的保留约束不变；这不代表获准在正式数据上执行旧格式迁移。
 
 ## 一、职责与事实源
 
