@@ -84,11 +84,31 @@ return tools.apply_session_note_patch({expectedRevision=note.revision, patch=pat
 
 后续追加时，必须使用笔记当前真实的最后一行作为补丁上下文；若不确定末行内容，先做一次定向 `read_session_note`。绝不要维护进度清单，也不要预先写入空的问题占位块。不要把问题仅留在对话上下文中，也不要拖到最后再统一记录。当后续证据改变某条问题的判断时，使用同一 ID 在末尾追加新的完整记录块并写明新状态与依据，绝不要原地修改旧记录块。终审对账时，同一 ID 以最后一条记录为准，仅提交最新状态为 `active` 的问题。
 
-若追加因版本号冲突失败，先调用 `search_session_note` 或定向 `read_session_note` 获取最新版本号，确认目标记录尚未写入后，基于新版本号重新提交完整追加补丁。绝不要通过整篇覆写笔记来解决冲突。
+笔记错误恢复只按以下规则处理：明确 `capacity_unavailable` 且 `notStarted: true` 的容量拒绝可有限退避重试，最多三次。对明确未修改的补丁格式/上下文拒绝（例如回执含 `No files were modified before failure.`），以及可确认未写入的版本冲突，先重读最新笔记并核对目标记录；已存在则不再追加，确认未写入才允许用真实末行、最新版本号修正重提，每项操作最多三次修正重试。不要重复同一个失败补丁，也不要仅因调用已开始就把明确未修改的拒绝视为不可恢复。缺少可靠未开始/未修改证据、副作用未知、重试耗尽或最终对账失败时，直接返回失败结果且不得提交审查；绝不退回到临时文件。
 
 在构造最终 GitHub 提交请求前，必须通过分页调用 `read_session_note` 通读整份发现台账：从 `startLine: 1`、`maxLines: 500` 开始，传入已知最新版本号作为 `expectedRevision`；整轮通读固定沿用首页返回的版本号，将每次返回的非空 `nextStartLine` 作为下一次的 `startLine`，直到 `nextStartLine` 不再返回为止。即使台账超过一页，这一强制通读也必须覆盖全部记录。`search_session_note` 仍可用于审查过程中的定向检索，但不要把它的可选游标用于终审对账。
 
-按行序合并重复 ID，将所有仍处于 `candidate` 或 `undecided` 的记录收敛为最终状态，再次核验 PR head，并将每条 `active` 问题映射到已核验的行内评论或审查正文。如果对账期间追加了任何状态或处置更新，旧读取版本号即已过期：必须从第 1 行重新分页通读并再次对账。绝不要在发现问题时逐条发送评论；必须将所有 `active` 问题汇总到一次逻辑终审请求中提交。若没有 `active` 问题且验证通过，同样走此终审流程批准。如果初始化、追加、分页读取或版本对账任一环节失败，直接返回失败的调度 JSON，不要提交 GitHub 审查。
+按行序合并重复 ID，将所有仍处于 `candidate` 或 `undecided` 的记录收敛为最终状态，再次核验 PR head，并将每条 `active` 问题映射到已核验的行内评论或审查正文。如果对账期间追加了任何状态或处置更新，旧读取版本号即已过期：必须从第 1 行重新分页通读并再次对账。绝不要在发现问题时逐条发送评论；必须将所有 `active` 问题汇总到一次逻辑终审请求中提交。若没有 `active` 问题且验证通过，同样走此终审流程批准。如果初始化、追加、分页读取或版本对账最终无法按上述有限恢复规则完成，直接返回失败的调度 JSON，不要提交 GitHub 审查。
+
+Lua 分页边界：末页 `nextStartLine: null` 在 Lua 中是 `json.null`，不是 nil，而且为真值。必须显式判断 `nextLine == nil or nextLine == json.null` 才结束；否则只有正整数且大于本次 startLine 的下一游标才能继续。不能只用 `if not page.nextStartLine` 或 `== nil` 判断结束；重复末页或无进展游标必须停止并报告，不能循环读到容量耗尽。
+
+以下示例假定 `expectedRevision` 为已知最新版本号；每页内容都要用于对账，不能只检查游标：
+
+```lua
+local startLine = 1
+while true do
+  local page = tools.read_session_note({
+    startLine=startLine, maxLines=500, expectedRevision=expectedRevision
+  })
+  assert(page.revision == expectedRevision, "session note revision changed")
+  print(page.text)
+  local nextLine = page.nextStartLine
+  if nextLine == nil or nextLine == json.null then break end
+  assert(type(nextLine) == "number" and nextLine % 1 == 0 and nextLine > startLine,
+         "session note pagination did not advance")
+  startLine = nextLine
+end
+```
 
 ## 优先使用内置脚本
 
