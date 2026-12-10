@@ -3,6 +3,7 @@ use std::future::Future;
 use mai_docker::ExecOutput;
 use mai_store::{MaiStore, ProjectReviewSubmissionAdmission, ReviewSubmissionCaller};
 
+use super::validation::{github_review_validation_failure, github_review_validation_rejection};
 use super::*;
 
 /// 只有持久化 Send 可以轮询写请求；对账分支仅调用只读 transport。
@@ -61,6 +62,14 @@ where
                 .record_project_review_submission_rejection(
                     intent,
                     invalid_inline_position_failure(message.clone()),
+                    now(),
+                )
+                .await?;
+        } else if github_review_validation_rejection(&output.stdout, &output.stderr) {
+            store
+                .record_project_review_submission_rejection(
+                    intent,
+                    github_review_validation_failure(message.clone()),
                     now(),
                 )
                 .await?;
