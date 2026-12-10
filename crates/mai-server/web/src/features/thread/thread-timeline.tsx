@@ -26,10 +26,12 @@ export function WorkspaceTimeline({
   threadId,
   store,
   onRegisterRefresh,
+  onLoadedSkillsChange,
 }: {
   threadId: string
   store: ThreadStore
   onRegisterRefresh?: (refresh: () => void) => void
+  onLoadedSkillsChange?: (skills: readonly string[]) => void
 }) {
   const snapshot = useStore(store, (state) => state.snapshot)
   const subscribe = useCallback(
@@ -53,6 +55,7 @@ export function WorkspaceTimeline({
       activeTurnId={activeTurn?.id}
       observation={snapshot?.observation}
       onRegisterRefresh={onRegisterRefresh}
+      onLoadedSkillsChange={onLoadedSkillsChange}
       activity={live ? <LiveActivityDock turn={activeTurn} status={status} activity={activity} /> : undefined}
     />
   )

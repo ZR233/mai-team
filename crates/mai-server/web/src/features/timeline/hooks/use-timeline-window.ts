@@ -13,6 +13,7 @@ export class EarlierCursorError extends Error {}
 export interface TimelineWindowState {
   availability?: TimelinePage["availability"]
   items: TimelineItem[]
+  loadedSkills: string[]
   viewKey: number
   nextBefore: string | null
   durableThrough: number | null
@@ -26,12 +27,26 @@ export interface TimelineWindowState {
 
 const EMPTY_WINDOW: TimelineWindowState = {
   items: [],
+  loadedSkills: [],
   viewKey: 0,
   nextBefore: null,
   durableThrough: null,
   pending: true,
   loadingOlder: false,
   reloadSuggested: false,
+}
+
+function mergeSkills(current: readonly string[], incoming?: readonly string[]) {
+  if (!incoming || incoming.length === 0) return current as string[]
+  const merged = new Set(current)
+  let changed = false
+  for (const name of incoming) {
+    if (!merged.has(name)) {
+      merged.add(name)
+      changed = true
+    }
+  }
+  return changed ? [...merged].sort() : (current as string[])
 }
 
 function applyTail(current: TimelineWindowState, page: TimelinePage, reset: boolean): TimelineWindowState {
@@ -47,6 +62,7 @@ function applyTail(current: TimelineWindowState, page: TimelinePage, reset: bool
     olderError: reset ? undefined : current.olderError,
     olderResult: reset ? undefined : current.olderResult,
     items: mergeTimelineItems(reset ? [] : current.items, page.items, "tail"),
+    loadedSkills: mergeSkills(reset ? [] : current.loadedSkills, page.loaded_skills),
     nextBefore:
       reset || current.durableThrough === null
         ? (page.continuation.kind === "earlier" ? page.continuation.before : null)
@@ -174,6 +190,7 @@ export function useTimelineWindow(path: string, subscribe?: SubscribeTimeline, s
           return {
             ...current,
             items: merged,
+            loadedSkills: mergeSkills(current.loadedSkills, page.loaded_skills),
             nextBefore: next,
             loadingOlder: false,
             olderResult: merged.length > current.items.length ? "loaded" : "empty",

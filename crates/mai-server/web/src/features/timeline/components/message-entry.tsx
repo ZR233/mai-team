@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, CornerDownRight, Sparkles } from "lucide-react"
+import { ChevronDown, ChevronUp } from "lucide-react"
 
 import {
   Message,
@@ -25,10 +25,10 @@ interface MessageEntryProps {
 }
 
 /**
- * 主阅读流正文条目：
- * - `final`（最终回复）：最高视觉权重，开放文档级排版 + 底部直达复制操作；
- * - `commentary`（阶段性文本输出）：一等公民高可读正文 + 柔和钴蓝阶段叙事轴，一眼把握阶段成果；
- * - `user`（用户输入）：右对齐浅蓝灰气泡，超长输入默认智能折叠并支持一键展开与复制。
+ * 主阅读流正文条目（无冗余角色/阶段标签，时间收纳至悬停微操栏）：
+ * - `final`（最终回复）：开放文档级排版，最高视觉权重，底部保留轻量复制按钮，悬停淡入时间；
+ * - `commentary`（阶段性文本输出）：主前景色高可读正文 + 左侧柔和细竖轨区分层次，操作与时间悬停显现；
+ * - `user`（用户输入）：右对齐紧凑气泡，超长输入自动折叠，悬停于右下角淡入时间与复制。
  */
 export function MessageEntry({ timelinePath, item }: MessageEntryProps) {
   const timestamp = formatTimestamp(item.committed_at)
@@ -56,9 +56,14 @@ function UserMessageView({
   const [fullOpen, setFullOpen] = useTimelineRowState<boolean>(`msg:detail:${item.key}`, false)
 
   return (
-    <Message from="user" data-timeline-entry="message" data-channel="user" aria-label="用户消息">
+    <Message from="user" data-timeline-entry="message" data-channel="user" aria-label="用户消息" className="gap-1">
       <MessageContent className="relative">
-        <div className={cn("min-w-0", isLong && !expanded && "max-h-44 overflow-hidden [mask-image:linear-gradient(180deg,black_68%,transparent_100%)]")}>
+        <div
+          className={cn(
+            "min-w-0",
+            isLong && !expanded && "max-h-40 overflow-hidden [mask-image:linear-gradient(180deg,black_68%,transparent_100%)]",
+          )}
+        >
           <MessageResponse variant="default">{item.text}</MessageResponse>
         </div>
         {isLong && (
@@ -84,12 +89,12 @@ function UserMessageView({
         />
       )}
 
-      <div className="flex items-center justify-end gap-1.5 pe-1">
-        {timestamp && <span className="text-[11px] text-muted-foreground/75 tabular-nums">{timestamp}</span>}
-        <MessageActions>
-          <MessageCopyButton text={item.text} label="复制消息" />
-        </MessageActions>
-      </div>
+      <MessageActions className="h-5 justify-end gap-1.5 pe-1">
+        {timestamp && (
+          <time className="text-[11px] text-muted-foreground/80 tabular-nums">{timestamp}</time>
+        )}
+        <MessageCopyButton text={item.text} label="复制消息" className="size-6" />
+      </MessageActions>
     </Message>
   )
 }
@@ -111,21 +116,8 @@ function CommentaryMessageView({
       data-timeline-entry="message"
       data-channel="commentary"
       aria-label="阶段性输出"
-      className="relative ps-3.5 before:absolute before:inset-y-1 before:start-0 before:w-[2.5px] before:rounded-full before:bg-primary/45"
+      className="relative gap-1 ps-3.5 before:absolute before:inset-y-0.5 before:start-0 before:w-[2px] before:rounded-full before:bg-primary/35"
     >
-      <div className="flex w-full items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1.5 text-xs">
-          <CornerDownRight className="size-3.5 text-primary/75" aria-hidden="true" />
-          <span className="font-medium text-primary/90">阶段进展</span>
-          {timestamp && (
-            <span className="text-[11px] text-muted-foreground/75 tabular-nums">{timestamp}</span>
-          )}
-        </div>
-        <MessageActions>
-          <MessageCopyButton text={item.text} label="复制阶段进展" />
-        </MessageActions>
-      </div>
-
       <MessageContent>
         <MessageResponse variant="commentary">{item.text}</MessageResponse>
       </MessageContent>
@@ -138,6 +130,13 @@ function CommentaryMessageView({
           onOpenChange={setFullOpen}
         />
       )}
+
+      <MessageActions className="h-5 gap-1.5">
+        <MessageCopyButton text={item.text} label="复制内容" className="size-6" />
+        {timestamp && (
+          <time className="text-[11px] text-muted-foreground/80 tabular-nums">{timestamp}</time>
+        )}
+      </MessageActions>
     </Message>
   )
 }
@@ -159,19 +158,9 @@ function FinalMessageView({
       data-timeline-entry="message"
       data-channel="final"
       aria-label="助手回复"
-      className="pt-1"
+      className="gap-1.5"
     >
-      <header className="flex w-full items-center gap-2 text-xs">
-        <span className="flex size-5 items-center justify-center rounded-md bg-primary/10 text-primary">
-          <Sparkles className="size-3" aria-hidden="true" />
-        </span>
-        <span className="font-semibold text-foreground">Mai Team</span>
-        {timestamp && (
-          <span className="text-[11px] text-muted-foreground/75 tabular-nums">{timestamp}</span>
-        )}
-      </header>
-
-      <MessageContent className="pt-0.5">
+      <MessageContent>
         <MessageResponse variant="response">{item.text}</MessageResponse>
       </MessageContent>
 
@@ -184,8 +173,13 @@ function FinalMessageView({
         />
       )}
 
-      <div className="flex items-center gap-1 pt-0.5">
-        <MessageCopyButton text={item.text} label="复制回复" className="opacity-70 hover:opacity-100" />
+      <div className="flex h-6 items-center gap-2">
+        <MessageCopyButton text={item.text} label="复制回复" className="size-6 opacity-60 hover:opacity-100" />
+        {timestamp && (
+          <time className="text-[11px] text-muted-foreground/80 tabular-nums opacity-0 transition-opacity duration-150 group-hover/message:opacity-100 group-focus-within/message:opacity-100">
+            {timestamp}
+          </time>
+        )}
       </div>
     </Message>
   )

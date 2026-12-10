@@ -65,6 +65,7 @@ export type TimelineItem = TimelineMessageItem | TimelineWorkGroupItem | Timelin
 
 export interface TimelinePage {
   items: TimelineItem[]
+  loaded_skills?: string[]
   continuation: { kind: "earlier"; before: string } | { kind: "end" }
   consistency: "mergeable" | "reload_required"
   durable_through: number

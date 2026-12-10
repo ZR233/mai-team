@@ -392,7 +392,14 @@ fn raw_fragments_for_effect(
                     started_at,
                     delivery,
                 } => {
-                    let meta = describe_tool(name, arguments.unwrap_or(""));
+                    let mut meta = describe_tool(name, arguments.unwrap_or(""));
+                    if name == "skill_view"
+                        && let Some(viewed) = delivery
+                            .and_then(|d| d.output.data())
+                            .and_then(crate::skills::viewed_skill_name)
+                    {
+                        meta.summary = viewed.to_owned();
+                    }
                     let exit_code = delivery
                         .and_then(|d| d.output.data())
                         .and_then(|v| v.get("exitCode").or_else(|| v.get("code")))

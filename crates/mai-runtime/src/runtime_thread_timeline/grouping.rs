@@ -264,6 +264,7 @@ pub(super) fn assemble_page(
     }
     let mut page = TimelinePage {
         items: Vec::new(),
+        loaded_skills: Vec::new(),
         continuation: TimelineContinuation::End,
         consistency: TimelineConsistency::Mergeable,
         durable_through: cut,
@@ -271,6 +272,7 @@ pub(super) fn assemble_page(
         coverage,
         availability: TimelineAvailability::Ready,
     };
+    let mut loaded_skills = std::collections::BTreeSet::new();
     let mut anchor = before.map(|before| before.anchor);
     let mut wire_bytes = 0;
     let mut context_changed = false;
@@ -301,6 +303,7 @@ pub(super) fn assemble_page(
                     source_sequence,
                     source_position,
                     call_id,
+                    tool_id,
                     category,
                     summary,
                     turn_id,
@@ -311,6 +314,14 @@ pub(super) fn assemble_page(
                     has_arguments,
                     ..
                 } => {
+                    if tool_id == "skill_view"
+                        && status != ToolStatus::Failed
+                        && status != ToolStatus::Cancelled
+                        && !summary.is_empty()
+                        && summary != "读取技能"
+                    {
+                        loaded_skills.insert(summary.clone());
+                    }
                     let needs_flush = pending.as_ref().is_some_and(|group| {
                         !group.compatible(turn_id.as_deref(), identity_scope.as_deref())
                     });
@@ -421,6 +432,7 @@ pub(super) fn assemble_page(
     }
 
     page.items.reverse();
+    page.loaded_skills = loaded_skills.into_iter().collect();
     page.consistency = refresh::classify(after, cut, anchor, context_changed);
     if let Some(anchor) = anchor.filter(|anchor| anchor.sequence > 1 || anchor.position > 1) {
         page.continuation = TimelineContinuation::Earlier {

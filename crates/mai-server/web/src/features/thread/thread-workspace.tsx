@@ -1,19 +1,20 @@
-import { useCallback, useRef } from "react"
+import { useCallback, useMemo, useRef, useState } from "react"
 import { useStore } from "zustand"
 import { useShallow } from "zustand/react/shallow"
 
 import type { AgentDetail } from "@/api/product-types"
-import { ConnectionStatus, StatusBadge } from "@/components/status"
+import { StatusBadge } from "@/components/status"
 import { WorkspaceHeader, type WorkspaceCrumb } from "@/components/workspace-header"
 import { useThreadStore } from "@/events/use-thread-events"
 import { agentCanRunThread, agentPresentationStatus } from "@/features/agents/agent-lifecycle"
 import { AgentModelDialog } from "@/features/agents/agent-model-dialog"
 
 import { ThreadComposer } from "./thread-composer"
-import { contextPercent, formatContextSummary, ThreadSessionPopover } from "./thread-session-popover"
+import { ThreadSessionPopover } from "./thread-session-popover"
+import { ThreadStatusStrip } from "./thread-status-strip"
 import { WorkspaceTimeline } from "./thread-timeline"
 
-const NO_ACTIVE_SKILLS: readonly string[] = []
+const EMPTY_LIST: readonly string[] = []
 
 interface ThreadWorkspaceProps {
   agent: AgentDetail
@@ -41,6 +42,7 @@ function ThreadWorkspaceSession({
   const threadId = agent.id
   const store = useThreadStore(threadId)
   const refreshTimelineRef = useRef<(() => void) | null>(null)
+  const [timelineSkills, setTimelineSkills] = useState<readonly string[]>(EMPTY_LIST)
   const registerRefresh = useCallback((refresh: () => void) => {
     refreshTimelineRef.current = refresh
   }, [])
@@ -50,7 +52,9 @@ function ThreadWorkspaceSession({
     useShallow(({ snapshot, connection, connectionMessage }) => ({
       activeTurnId: snapshot?.activeTurn?.id ?? null,
       activityKind: snapshot?.activity?.kind,
+      observation: snapshot?.observation,
       runtime: snapshot?.runtime,
+      storage: snapshot?.storage,
       threadStatus: snapshot?.thread.status,
       connection,
       connectionMessage,
@@ -59,15 +63,17 @@ function ThreadWorkspaceSession({
 
   const { activeTurnId } = live
   const canRun = agentCanRunThread(agent, live.threadStatus)
-  const activeSkills = live.runtime?.activeSkills ?? NO_ACTIVE_SKILLS
+  const activeSkills = useMemo(
+    () => [...new Set([...(live.runtime?.activeSkills ?? EMPTY_LIST), ...timelineSkills])].sort(),
+    [live.runtime?.activeSkills, timelineSkills],
+  )
+  const activeMcpServers = live.runtime?.activeMcpServers ?? EMPTY_LIST
   const presentationStatus = agentPresentationStatus(
     agent,
     live.threadStatus ? { status: live.threadStatus, activityKind: live.activityKind } : undefined,
   )
   const totalTokens = live.runtime?.usage.totalTokens ?? agent.usage.totalTokens
   const modelName = live.runtime?.usage.model || agent.model
-  const ctxSummary = formatContextSummary(live.runtime?.usage.latestContextTokens, live.runtime?.usage.contextWindow)
-  const ctxPct = contextPercent(live.runtime?.usage.latestContextTokens, live.runtime?.usage.contextWindow)
 
   const sessionPopover = (
     <ThreadSessionPopover
@@ -75,24 +81,11 @@ function ThreadWorkspaceSession({
       connectionMessage={live.connectionMessage}
       model={modelName}
       totalTokens={totalTokens}
-      latestContextTokens={live.runtime?.usage.latestContextTokens}
-      contextWindow={live.runtime?.usage.contextWindow}
+      usage={live.runtime?.usage}
       activeSkills={activeSkills}
+      activeMcpServers={activeMcpServers}
       onRefresh={() => refreshTimelineRef.current?.()}
     />
-  )
-
-  const statusHint = (
-    <div className="flex min-w-0 items-center gap-2 text-[11.5px] text-muted-foreground">
-      {live.connection !== "live" && (
-        <ConnectionStatus status={live.connection} message={live.connectionMessage} />
-      )}
-      {ctxSummary && (
-        <span className="hidden font-mono text-[11px] text-muted-foreground/80 tabular-nums sm:inline">
-          上下文 {ctxSummary} ({ctxPct}%)
-        </span>
-      )}
-    </div>
   )
 
   return (
@@ -129,7 +122,22 @@ function ThreadWorkspaceSession({
         </header>
       )}
 
-      <WorkspaceTimeline threadId={threadId} store={store} onRegisterRefresh={registerRefresh} />
+      <ThreadStatusStrip
+        connection={live.connection}
+        connectionMessage={live.connectionMessage}
+        observation={live.observation}
+        runtime={live.runtime}
+        activeSkills={activeSkills}
+        storage={live.storage}
+        fallbackTotalTokens={agent.usage.totalTokens}
+      />
+
+      <WorkspaceTimeline
+        threadId={threadId}
+        store={store}
+        onRegisterRefresh={registerRefresh}
+        onLoadedSkillsChange={setTimelineSkills}
+      />
 
       <ThreadComposer
         threadId={threadId}
@@ -137,7 +145,6 @@ function ThreadWorkspaceSession({
         canSend={canRun}
         onSend={onSend}
         stop={activeTurnId && onStop ? () => onStop(activeTurnId) : undefined}
-        statusHint={statusHint}
       />
     </section>
   )

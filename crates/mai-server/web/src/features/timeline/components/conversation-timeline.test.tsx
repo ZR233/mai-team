@@ -57,10 +57,12 @@ describe("会话时间线核心视觉与 L1/L2/L3 按需展开", () => {
       </>,
     )
 
-    expect(screen.getByText("阶段进展")).toBeVisible()
-    expect(screen.getByText("已完成根因定位，正在应用补丁并运行回归测试。")).toBeVisible()
-    expect(screen.getByText("Mai Team")).toBeVisible()
-    expect(screen.getByText("全部修复已通过测试。")).toBeVisible()
+    expect(screen.getByRole("article", { name: "阶段性输出" })).toHaveTextContent(
+      "已完成根因定位，正在应用补丁并运行回归测试。",
+    )
+    expect(screen.queryByText("阶段进展")).not.toBeInTheDocument()
+    expect(screen.getByRole("article", { name: "助手回复" })).toHaveTextContent("全部修复已通过测试。")
+    expect(screen.queryByText("Mai Team")).not.toBeInTheDocument()
   })
 
   it("工作组默认折叠零请求，点击后按需拉取 L2 成员并展开 L3 结构化详情", async () => {

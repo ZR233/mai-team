@@ -10,6 +10,8 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct TimelinePage {
     pub items: Vec<TimelineItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_skills: Vec<String>,
     pub continuation: TimelineContinuation,
     pub consistency: TimelineConsistency,
     pub durable_through: u64,

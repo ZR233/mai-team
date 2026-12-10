@@ -76,6 +76,11 @@ test("Thread timeline 在全部视口可用，阶段性输出优先、L1/L2/L3 �
   await expect(page.getByRole("feed", { name: "会话时间线" })).toBeVisible()
   await expect(page.getByRole("article", { name: "阶段性输出" })).toContainText("Checked the runtime boundary")
   await expect(page.getByRole("article", { name: "助手回复" })).toContainText("Alpha message")
+  // 丰富状态栏直接外显已加载技能与上下文信息
+  const statusStrip = page.getByLabel("会话运行状态")
+  await expect(statusStrip).toContainText("project-review")
+  await expect(statusStrip).toContainText("rust-code-quality")
+  await expect(statusStrip).toContainText("1.2K / 128.0K")
 
   await page.getByRole("button", { name: "会话详情" }).click()
   const popover = page.getByRole("dialog")

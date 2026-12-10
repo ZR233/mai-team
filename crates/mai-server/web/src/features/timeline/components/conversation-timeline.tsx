@@ -58,6 +58,8 @@ export interface ConversationTimelineProps {
   compact?: boolean
   /** 将刷新函数暴露给外部顶栏（如会话信息菜单）。 */
   onRegisterRefresh?: (refresh: () => void) => void
+  /** 将时间线中已观测到的加载技能回传给会话状态栏。 */
+  onLoadedSkillsChange?: (skills: readonly string[]) => void
 }
 
 /**
@@ -75,6 +77,7 @@ export function ConversationTimeline({
   observation,
   compact = false,
   onRegisterRefresh,
+  onLoadedSkillsChange,
 }: ConversationTimelineProps) {
   const path = timelinePath(source)
   const timeline = useTimelineWindow(path, subscribe, sourceVersion)
@@ -93,10 +96,13 @@ export function ConversationTimeline({
     return timeline.items
   }, [timeline.items, timeline.nextBefore])
 
-  const { retryTail } = timeline
+  const { retryTail, loadedSkills } = timeline
   useEffect(() => {
     onRegisterRefresh?.(retryTail)
   }, [onRegisterRefresh, retryTail])
+  useEffect(() => {
+    onLoadedSkillsChange?.(loadedSkills)
+  }, [onLoadedSkillsChange, loadedSkills])
 
   const topHeader = useMemo(() => {
     if (unavailable || timeline.reloadSuggested) return null
