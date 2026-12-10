@@ -205,15 +205,18 @@ mod tests {
     fn assert_note_recovery_contract(contents: &str) {
         for clause in [
             "notStarted: true",
-            "No files were modified before failure.",
+            "invalid_argument",
+            "revision_mismatch",
+            "stale_cursor",
+            "patch_failed",
             "每项操作最多三次修正重试",
             "副作用未知、重试耗尽或最终对账失败",
-            "nextLine == nil or nextLine == json.null",
-            "正整数且大于本次 startLine",
+            "以最新工具声明为准",
         ] {
             assert!(contents.contains(clause), "missing clause: {clause}");
         }
-        assert!(!contents.contains("版本对账任一环节失败，直接返回失败"));
+        assert!(!contents.contains("No files were modified before failure."));
+        assert!(!contents.contains("nextLine == nil or nextLine == json.null"));
     }
 
     #[test]
@@ -251,7 +254,11 @@ mod tests {
             assert!(contents.contains(field), "missing finding field {field}");
         }
         assert!(contents.contains("绝不能替换或删除任何既有行"));
-        assert!(contents.contains("使用当前真实的 head 行"));
+        assert!(contents.contains("先检查 `outputArtifacts`"));
+        assert!(contents.contains("不能直接解码或保存为完整 JSON"));
+        assert!(contents.contains(
+            "具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明"
+        ));
         assert!(contents.contains("绝不要维护进度清单"));
         assert!(contents.contains("绝不要原地修改旧记录块"));
         assert!(contents.contains("通读整份发现台账"));

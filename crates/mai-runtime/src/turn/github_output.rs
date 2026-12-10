@@ -70,6 +70,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn large_json_retains_exact_full_response_but_preview_is_not_decodable_json() {
+        let value = serde_json::json!({"patch": "中文\n".repeat(30000)});
+        let full = serde_json::to_string(&value).unwrap();
+        let result = GithubApiExecution::new(full.clone(), GithubOutputKind::Json);
+        pretty_assertions::assert_eq!(
+            (&result.full_output, result.artifact_name),
+            (&full, "github-api-response.json")
+        );
+        pretty_assertions::assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.full_output).unwrap(),
+            value
+        );
+        assert!(result.model_output.len() <= 64 * 1024);
+        assert!(result.model_output.ends_with(TRUNCATED));
+        assert!(serde_json::from_str::<serde_json::Value>(&result.model_output).is_err());
+    }
+
+    #[test]
     fn large_unicode_log_keeps_exact_evidence_and_bounded_model_output() {
         let log = "中文用例 PASSED\n".repeat(5000);
         let result = GithubApiExecution::new(log.clone(), GithubOutputKind::ActionsLog);

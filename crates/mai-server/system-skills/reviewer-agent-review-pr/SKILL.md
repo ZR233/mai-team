@@ -43,78 +43,23 @@ metadata:
 - Proposed review text: 计划提交给该问题的完整审查文案
 ```
 
-每次追加都通过一次完整补丁调用附在笔记末尾。仅追加补丁只能在当前真实的末行之后新增内容，绝不能替换或删除任何既有行。首次追加应遵循如下形式，使用当前真实的 head 行和完整字段：
+每次追加只能在笔记末尾新增完整记录，绝不能替换或删除任何既有行。具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明，本技能只规定台账的内容和只追加约束。
 
-```text
-*** Begin Patch
-*** Update File: session-note.md
-@@
- - Head SHA: <reviewed-head-sha>
-+
-+## F-001
-+- Status: candidate
-+...
-*** End Patch
-```
+绝不要维护进度清单，也不要预先写入空的问题占位块。不要把问题仅留在对话上下文中，也不要拖到最后再统一记录。当后续证据改变某条问题的判断时，使用同一 ID 在末尾追加新的完整记录块并写明新状态与依据，绝不要原地修改旧记录块。终审对账时，同一 ID 以最后一条记录为准，仅提交最新状态为 `active` 的问题。
 
-先通过 `discover_tools` 查看笔记工具的精确参数结构。首次追加的最小 Lua 调用形态如下（请用真实 head 与事实内容替换占位符）：
-
-```lua
-local note = tools.read_session_note({startLine=1, maxLines=500})
-local patch = [=[
-*** Begin Patch
-*** Update File: session-note.md
-@@
- - Head SHA: <reviewed-head-sha>
-+
-+## F-001
-+- Status: candidate
-+- Severity: undecided
-+- File: path/to/file.rs
-+- Lines: 42
-+- Inline disposition: not checked
-+- Problem: <问题说明>
-+- Impact and evidence: <影响与证据>
-+- Suggested fix: <修改建议>
-+- Proposed review text: <拟提交审查正文>
-*** End Patch
-]=]
-return tools.apply_session_note_patch({expectedRevision=note.revision, patch=patch})
-```
-
-后续追加时，必须使用笔记当前真实的最后一行作为补丁上下文；若不确定末行内容，先做一次定向 `read_session_note`。绝不要维护进度清单，也不要预先写入空的问题占位块。不要把问题仅留在对话上下文中，也不要拖到最后再统一记录。当后续证据改变某条问题的判断时，使用同一 ID 在末尾追加新的完整记录块并写明新状态与依据，绝不要原地修改旧记录块。终审对账时，同一 ID 以最后一条记录为准，仅提交最新状态为 `active` 的问题。
-
-笔记错误恢复只按以下规则处理：明确 `capacity_unavailable` 且 `notStarted: true` 的容量拒绝可有限退避重试，最多三次。对明确未修改的补丁格式/上下文拒绝（例如回执含 `No files were modified before failure.`），以及可确认未写入的版本冲突，先重读最新笔记并核对目标记录；已存在则不再追加，确认未写入才允许用真实末行、最新版本号修正重提，每项操作最多三次修正重试。不要重复同一个失败补丁，也不要仅因调用已开始就把明确未修改的拒绝视为不可恢复。缺少可靠未开始/未修改证据、副作用未知、重试耗尽或最终对账失败时，直接返回失败结果且不得提交审查；绝不退回到临时文件。
+笔记恢复以工具的结构化诊断和恢复建议为准，不匹配英文错误句子。对确定拒绝 `invalid_argument`、`revision_mismatch`、`stale_cursor`、`patch_failed`，先重读并核对目标记录；已存在则不再追加，确认未写入才按最新 revision 修正重提，每项操作最多三次修正重试。`stale_cursor` 从无游标重新检索，终审版本冲突则从首页重新通读。`unchanged` 是幂等成功，不是写入失败。明确 `capacity_unavailable` 且 `notStarted: true` 的容量拒绝最多三次有限退避。以上恢复仅适用于笔记工具的确定拒绝，不能类推其他有副作用的工具；执行或持久化失败、副作用未知、重试耗尽或最终对账失败时，直接返回失败结果且不得提交审查；绝不退回到临时文件。
 
 在构造最终 GitHub 提交请求前，必须通过分页调用 `read_session_note` 通读整份发现台账：从 `startLine: 1`、`maxLines: 500` 开始，传入已知最新版本号作为 `expectedRevision`；整轮通读固定沿用首页返回的版本号，将每次返回的非空 `nextStartLine` 作为下一次的 `startLine`，直到 `nextStartLine` 不再返回为止。即使台账超过一页，这一强制通读也必须覆盖全部记录。`search_session_note` 仍可用于审查过程中的定向检索，但不要把它的可选游标用于终审对账。
 
 按行序合并重复 ID，将所有仍处于 `candidate` 或 `undecided` 的记录收敛为最终状态，再次核验 PR head，并将每条 `active` 问题映射到已核验的行内评论或审查正文。如果对账期间追加了任何状态或处置更新，旧读取版本号即已过期：必须从第 1 行重新分页通读并再次对账。绝不要在发现问题时逐条发送评论；必须将所有 `active` 问题汇总到一次逻辑终审请求中提交。若没有 `active` 问题且验证通过，同样走此终审流程批准。如果初始化、追加、分页读取或版本对账最终无法按上述有限恢复规则完成，直接返回失败的调度 JSON，不要提交 GitHub 审查。
 
-Lua 分页边界：末页 `nextStartLine: null` 在 Lua 中是 `json.null`，不是 nil，而且为真值。必须显式判断 `nextLine == nil or nextLine == json.null` 才结束；否则只有正整数且大于本次 startLine 的下一游标才能继续。不能只用 `if not page.nextStartLine` 或 `== nil` 判断结束；重复末页或无进展游标必须停止并报告，不能循环读到容量耗尽。
-
-以下示例假定 `expectedRevision` 为已知最新版本号；每页内容都要用于对账，不能只检查游标：
-
-```lua
-local startLine = 1
-while true do
-  local page = tools.read_session_note({
-    startLine=startLine, maxLines=500, expectedRevision=expectedRevision
-  })
-  assert(page.revision == expectedRevision, "session note revision changed")
-  print(page.text)
-  local nextLine = page.nextStartLine
-  if nextLine == nil or nextLine == json.null then break end
-  assert(type(nextLine) == "number" and nextLine % 1 == 0 and nextLine > startLine,
-         "session note pagination did not advance")
-  startLine = nextLine
-end
-```
+笔记工具的参数、分页结束和补丁格式以最新工具声明为准；不要复制旧 SDK 的低层约定。
 
 ## 优先使用内置脚本
 
 在做出代码审查判断之前，优先使用 Mai 运行时物化在 `/tmp/.mai-team/skills/system/reviewer-agent-review-pr/scripts/review_pr_helper.py` 的辅助脚本完成确定性本地步骤。该脚本无第三方依赖，也不访问网络。
 
-重要提示：将 `github_api_request` 返回的变更文件 JSON 原样保存并直接交给辅助脚本，不要在调用脚本前手工裁剪文件列表、GraphQL `nodes`/`edges` 或响应外层结构。
+重要提示：将 `github_api_request` 返回的变更文件 JSON 原样保存并直接交给辅助脚本，不要在调用脚本前手工裁剪文件列表、GraphQL `nodes`/`edges` 或响应外层结构。先检查 `outputArtifacts`；存在附件时，`output` 只是截断预览，不能直接解码或保存为完整 JSON。按最新工具声明读取完整附件字节，拼接完成后才解析并交给脚本；分页请求须取得全部页，不把单页或文本预览当完整文件列表。
 
 在 Mai 中直接使用物化后的绝对路径：
 

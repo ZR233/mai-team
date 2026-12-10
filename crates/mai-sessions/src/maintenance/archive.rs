@@ -77,6 +77,15 @@ pub(super) fn convert(
             let mut view: Value = super::json::parse(&row.get::<_, Vec<u8>>(4)?)?;
             resources.rewrite(&mut effect)?;
             resources.rewrite(&mut view)?;
+            // 退役的抢占事件集合只有确定为空时才可省略；非空或畸形值仍由无损检查拒绝。
+            if let Some(fields) = effect.as_object_mut()
+                && fields
+                    .get("stepPreemptions")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                fields.remove("stepPreemptions");
+            }
             if let Some(turn) = effect.get_mut("turn") {
                 normalize_turn(turn);
             }

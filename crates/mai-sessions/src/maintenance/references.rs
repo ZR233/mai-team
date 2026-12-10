@@ -39,7 +39,7 @@ impl Resources<'_> {
                 // 只保留已证明的文本和 JSON 参数封装。嵌套资源格式必须另行实现专属转换器。
                 if fields.contains_key("format") && fields.contains_key("content") {
                     ensure(fields.len() == 3, "未知 opaque envelope 字段")?;
-                    let version = fields["version"].as_u64();
+                    let version = fields.get("version").and_then(Value::as_u64);
                     let format = fields["format"]
                         .as_str()
                         .ok_or_else(|| invalid("opaque format 无效"))?;

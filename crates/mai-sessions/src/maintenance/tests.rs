@@ -3,7 +3,7 @@
 use super::*;
 use crate::{HistoryQuery, SessionStores};
 use any_agent::{
-    Agent,
+    Agent, AgentState,
     context::{ContextContent, ResourceReference},
 };
 use pretty_assertions::assert_eq;
@@ -250,6 +250,43 @@ async fn real_v3_candidate_preserves_content_history_keys_indexes_and_original_b
             .turn_id,
         "fixture-turn"
     );
+}
+
+#[test]
+fn nonempty_or_malformed_legacy_preemptions_never_publish_a_candidate() {
+    for preemptions in [json!([{"must": "retain"}]), Value::Null, json!({})] {
+        let root = tempfile::tempdir().unwrap();
+        let request = fixture(root.path());
+        let current = request.source_agent.join("current-v3.json");
+        let archive = request.source_agent.join("archive-v1.sqlite3");
+        {
+            let db = Connection::open(&archive).unwrap();
+            db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            let bytes: Vec<u8> = db
+                .query_row("SELECT effect FROM events WHERE cursor=1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let mut effect: Value = serde_json::from_slice(&bytes).unwrap();
+            effect["stepPreemptions"] = preemptions;
+            db.execute(
+                "UPDATE events SET effect=?1 WHERE cursor=1",
+                [serde_json::to_vec(&effect).unwrap()],
+            )
+            .unwrap();
+        }
+        let before = (fs::read(&current).unwrap(), fs::read(&archive).unwrap());
+        let error = prepare_v3_candidate(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("/stepPreemptions"),
+            "必须拒绝丢弃旧抢占事实，而非在无关校验失败：{error}"
+        );
+        assert_eq!(
+            (fs::read(&current).unwrap(), fs::read(&archive).unwrap()),
+            before
+        );
+        assert!(!request.output.exists());
+    }
 }
 
 #[test]
