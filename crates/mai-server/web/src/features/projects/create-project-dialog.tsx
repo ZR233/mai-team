@@ -31,6 +31,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { ReferenceBindingsEditor } from "@/features/references/reference-bindings-editor"
 import { defaultReferenceLimits, validateBindings } from "@/features/references/reference-form"
+import { MAX_CONCURRENT_REVIEWS, MIN_CONCURRENT_REVIEWS, parseConcurrentReviews } from "@/features/projects/project-review-settings"
 
 type SourceMode = "git_account" | "github_app"
 
@@ -53,6 +54,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
   const [branch, setBranch] = useState("")
   const [image, setImage] = useState("")
   const [autoReview, setAutoReview] = useState(false)
+  const [maxConcurrent, setMaxConcurrent] = useState("1")
   const [reviewerPrompt, setReviewerPrompt] = useState("")
   const [referenceBindings, setReferenceBindings] = useState<ProjectReferenceBinding[]>([])
 
@@ -91,6 +93,8 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
   const create = useMutation({
     mutationFn: () => {
       if (!selected) throw new Error("Select a repository first.")
+      const maxConcurrentReviews = parseConcurrentReviews(maxConcurrent)
+      if (maxConcurrentReviews === null) throw new Error(`Max concurrent reviews must be an integer between ${MIN_CONCURRENT_REVIEWS} and ${MAX_CONCURRENT_REVIEWS}.`)
       const [owner, repo] = selected.full_name.split("/", 2)
       return api<{ project: ProjectSummary }>("/projects", {
         method: "POST",
@@ -105,6 +109,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
           branch: branch.trim() || selected.default_branch || null,
           docker_image: image.trim() || null,
           auto_review_enabled: autoReview,
+          max_concurrent_reviews: maxConcurrentReviews,
           reviewer_extra_prompt: reviewerPrompt.trim() || null,
           reference_bindings: referenceBindings.map((binding) => ({
             id: binding.id,
@@ -153,7 +158,8 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
       <FieldGroup>
         <ProjectField label="Find repository"><div className="flex gap-2"><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="owner/repository" /><Button variant="outline" size="icon" onClick={() => void repositories.refetch()} aria-label="Refresh repositories"><RefreshCw data-icon="inline-start" /></Button></div></ProjectField>
         <div className="max-h-64 divide-y overflow-auto rounded-lg border">{visibleRepositories.map((repository) => <button type="button" key={repository.id} onClick={() => chooseRepository(repository)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-muted"><span className="min-w-0 flex-1"><strong className="block truncate text-sm">{repository.full_name}</strong><small className="text-xs text-muted-foreground">{repository.default_branch || "main"}{repository.private ? " · private" : ""}</small></span>{repository.full_name === repositoryName && <Check className="size-4" />}</button>)}{repositories.isLoading && <div className="flex items-center justify-center gap-2 p-5 text-xs text-muted-foreground"><Spinner /> Loading repositories…</div>}{!repositories.isLoading && !visibleRepositories.length && <div className="p-5 text-center text-xs text-muted-foreground">No repositories found.</div>}</div>
-        <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Automatic review</FieldTitle></FieldContent><Switch aria-label="Enable automatic review" checked={autoReview} onCheckedChange={setAutoReview} /></Field>
+        <Field orientation="horizontal" className="rounded-lg border p-3"><FieldContent><FieldTitle>Automatic review</FieldTitle><p className="text-xs text-muted-foreground">Scan open pull requests and queue reviews on schedule.</p></FieldContent><Switch aria-label="Enable automatic review" checked={autoReview} onCheckedChange={setAutoReview} /></Field>
+        <ProjectField label="Max concurrent reviews"><Input aria-label="Max concurrent reviews" inputMode="numeric" value={maxConcurrent} onChange={(event) => setMaxConcurrent(event.target.value)} /><p className="text-xs text-muted-foreground">Simultaneous review jobs, {MIN_CONCURRENT_REVIEWS}–{MAX_CONCURRENT_REVIEWS}. Default 1; higher limits occupy more model and Docker resources.</p>{parseConcurrentReviews(maxConcurrent) === null && <p className="text-xs text-destructive">{`Enter a whole number from ${MIN_CONCURRENT_REVIEWS} to ${MAX_CONCURRENT_REVIEWS}.`}</p>}</ProjectField>
         <ProjectField label="Reviewer instructions"><Textarea value={reviewerPrompt} onChange={(event) => setReviewerPrompt(event.target.value)} placeholder="Optional project-specific review focus" /></ProjectField>
       </FieldGroup>
     </div>}
@@ -177,7 +183,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: {
           onChange={setReferenceBindings}
         />}
     </section>
-    <DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={!selected || create.isPending || !referenceValidation.valid || (mode === "github_app" && !selectedInstallation?.events.includes("pull_request"))} onClick={() => create.mutate()}>{create.isPending && <Spinner data-icon="inline-start" />} {create.isPending ? "Creating…" : "Create project"}</Button></DialogFooter>
+    <DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={!selected || create.isPending || !referenceValidation.valid || parseConcurrentReviews(maxConcurrent) === null || (mode === "github_app" && !selectedInstallation?.events.includes("pull_request"))} onClick={() => create.mutate()}>{create.isPending && <Spinner data-icon="inline-start" />} {create.isPending ? "Creating…" : "Create project"}</Button></DialogFooter>
   </DialogContent></Dialog>
 }
 

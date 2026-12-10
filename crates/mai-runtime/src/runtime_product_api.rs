@@ -888,27 +888,8 @@ impl AgentRuntime {
                 })
                 .await;
         }
-        if let Some(job) = self
-            .deps
-            .store
-            .load_active_project_review_job(project_id)
-            .await?
-        {
-            self.set_project_review_state(
-                project_id,
-                projects::review::job::project_review_status_for_job(true, Some(&job)),
-                projects::review::state::ReviewStateUpdate {
-                    current_reviewer_agent_id: job.reviewer_agent_id.map_or(
-                        projects::review::state::ReviewerAgentUpdate::Keep,
-                        projects::review::state::ReviewerAgentUpdate::Set,
-                    ),
-                    next_review_at: job.next_attempt_at,
-                    error: job.failure.as_ref().map(|failure| failure.message.clone()),
-                    ..Default::default()
-                },
-            )
+        self.refresh_project_review_projection(project_id, None)
             .await?;
-        }
         project.review_notify.notify_one();
         if start_worker && let Err(err) = self.start_project_review_loop_if_ready(project_id).await
         {

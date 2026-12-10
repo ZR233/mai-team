@@ -13,11 +13,28 @@ impl AgentRuntime {
         thread_host::wait_for_fatal().await
     }
 
-    /// 先停止 PR discovery，再关闭全部驻留 Thread 并排空会话持久化 writer。
+    /// 在信号分支同步关闭新的本地 Review 领取和 GitHub 提交。
+    pub fn begin_review_shutdown(&self) {
+        self.review_shutdown_token.cancel();
+    }
+
+    pub(crate) fn is_review_shutdown_requested(&self) -> bool {
+        self.review_shutdown_token.is_cancelled()
+    }
+
+    /// 等待全部本地审查消费者及其心跳退出；可与 HTTP 和 relay 排空并行。
+    pub async fn drain_review_workers(&self) -> Result<()> {
+        self.begin_review_shutdown();
+        let projects = self.state.projects.read().await.values().cloned().collect();
+        projects::review::worker::shutdown_review_workers(projects).await
+    }
+
+    /// 停止审查准入并排空消费者，再关闭驻留 Thread、排空会话持久化 writer。
     ///
     /// Thread 关闭失败或 writer 停止失败都会保留对应 owner/句柄并返回错误，调用方可以重试同一
     /// `shutdown`，不会丢失释放责任。
     pub async fn shutdown(&self) -> Result<()> {
+        self.drain_review_workers().await?;
         self.review_discovery_scheduler.shutdown().await?;
         self.review_ci_watch_scheduler.shutdown().await?;
 
@@ -205,6 +222,8 @@ impl AgentRuntime {
             mai_config: Arc::clone(&mai_config),
             agent_registry: agent_registry::AgentRegistry::default(),
             session_history: session_history::SessionHistory::new(sessions_root),
+            local_review_attempts: Default::default(),
+            review_shutdown_token: Default::default(),
             review_discovery_scheduler:
                 projects::review::discovery::ProjectReviewDiscoveryScheduler::new(),
             review_ci_watch_scheduler:

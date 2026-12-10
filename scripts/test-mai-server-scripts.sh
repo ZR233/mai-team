@@ -79,6 +79,7 @@ for output in "$install_output" "$update_output"; do
   assert_contains "$output" "DRY RUN: write /etc/systemd/system/mai-server.service:"
   assert_contains "$output" "EnvironmentFile=/etc/mai-server/mai-server.env"
   assert_contains "$output" "ExecStart=/opt/mai-server/mai-server --data-path /var/lib/mai-server"
+  assert_contains "$output" "TimeoutStopSec=210"
   assert_contains "$output" "MemoryHigh=1500M"
   assert_contains "$output" "MemoryMax=3000M"
   assert_contains "$output" "DRY RUN: systemctl daemon-reload"
@@ -94,6 +95,7 @@ for output in "$install_output" "$update_output"; do
 done
 
 assert_contains "$update_output" "DRY RUN: systemctl restart mai-server"
+assert_contains "$update_output" "TimeoutStopSec=210"
 assert_contains "$update_output" "DRY RUN: install mai-migrate-any-agent to /opt/mai-server/mai-migrate-any-agent"
 assert_contains "$update_output" "DRY RUN: systemctl stop mai-server"
 assert_contains "$update_output" "DRY RUN: use Python 3 sqlite3 backup API for /var/lib/mai-server/mai-team.sqlite3"

@@ -158,7 +158,7 @@ pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
 
     fn cleanup_timed_out_review_preparation(
         &self,
-        project_id: mai_protocol::ProjectId,
+        job: ProjectReviewJobSummary,
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn refresh_project_review_job_projection(
@@ -272,7 +272,7 @@ pub(crate) async fn run_project_review_job_attempt(
             if job.reviewer_agent_id.is_none() {
                 let _ = tokio::time::timeout(
                     REVIEW_CLEANUP_TIMEOUT,
-                    ops.cleanup_timed_out_review_preparation(job.project_id),
+                    ops.cleanup_timed_out_review_preparation(job.clone()),
                 )
                 .await;
             }
@@ -368,6 +368,10 @@ pub(crate) async fn run_project_review_job_attempt(
         &cancellation_token,
     )
     .await;
+    if matches!(result, Err(RuntimeError::ProjectReviewTurnDrain { .. })) {
+        // 无法证实 SDK 收尾：不归档、不释放 active Run 或租约。
+        return result;
+    }
     match &result {
         Ok(cycle) => {
             let status = if cycle.outcome == ProjectReviewOutcome::Failed {
@@ -461,9 +465,15 @@ async fn execute_turn(
     saved_recovery: Option<mai_sessions::SavedRecovery>,
     cancellation_token: &CancellationToken,
 ) -> Result<ProjectReviewCycleResult> {
+    if cancellation_token.is_cancelled() {
+        return Err(RuntimeError::TurnCancelled);
+    }
     // 身份沿用产生它的那一层：续跑轮是 SDK 新建的 turn，普通轮是受理输入。
     let identity = match saved_recovery {
-        Some(recovery) => match ops.resume_project_reviewer_turn(reviewer_id, recovery).await? {
+        Some(recovery) => match ops
+            .resume_project_reviewer_turn(reviewer_id, recovery)
+            .await?
+        {
             Some(turn_id) => {
                 tracing::info!(
                     reviewer_id = %reviewer_id,
@@ -481,25 +491,20 @@ async fn execute_turn(
             start_reviewer_turn_with_message(ops, job, reviewer_id, &prepared, continuing).await?,
         ),
     };
-    match &identity {
+    let bound = match &identity {
         crate::projects::review::identity::ReviewTurnIdentity::Input(input_id) => {
-            ops.bind_project_review_run_input(
-                job.project_id,
-                run_id,
-                reviewer_id,
-                input_id.clone(),
-            )
-            .await?
+            ops.bind_project_review_run_input(job.project_id, run_id, reviewer_id, input_id.clone())
+                .await
         }
         crate::projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
-            ops.bind_project_review_run_turn(
-                job.project_id,
-                run_id,
-                reviewer_id,
-                turn_id.clone(),
-            )
-            .await?
+            ops.bind_project_review_run_turn(job.project_id, run_id, reviewer_id, turn_id.clone())
+                .await
         }
+    };
+    if let Err(error) = bound {
+        // 身份即使尚未成功落盘，也已被 SDK 受理；不能丢弃这个已知控制目标。
+        ops.cancel_reviewer_turn(reviewer_id, &identity).await?;
+        return Err(error);
     }
     let wait_outcome = ops
         .wait_agent_turn(reviewer_id, &identity, cancellation_token)
@@ -513,7 +518,13 @@ async fn execute_turn(
             parse_reviewer_final_response(ops, reviewer_id, &identity, cancellation_token).await?
         }
     };
-    validate_attempt_result(ops, reviewer_id, &prepared, result).await
+    let validated = validate_attempt_result(ops, reviewer_id, &prepared, result).await;
+    if cancellation_token.is_cancelled() {
+        // 终态读取与停服也可能交错；仍须检查该轮是否留下正在收尾的工具。
+        ops.cancel_reviewer_turn(reviewer_id, &identity).await?;
+        return Err(RuntimeError::TurnCancelled);
+    }
+    validated
 }
 
 async fn validate_attempt_result(
@@ -621,10 +632,9 @@ mod tests {
             REVIEW_CONTINUATION_PROMPT.contains("精确 `mai-review-job:<current job UUID>` 标记")
         );
         assert!(REVIEW_CONTINUATION_PROMPT.contains("缺少该精确标记的既有审查"));
-        assert!(
-            REVIEW_CONTINUATION_PROMPT
-                .contains("除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`")
-        );
+        assert!(REVIEW_CONTINUATION_PROMPT.contains(
+            "除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`"
+        ));
     }
 
     #[test]

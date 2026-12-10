@@ -81,7 +81,8 @@ pub(crate) struct ProjectRecordRow {
     pub(crate) auto_review_enabled: bool,
     pub(crate) reviewer_extra_prompt: Option<String>,
     pub(crate) review_status: String,
-    pub(crate) current_reviewer_agent_id: Option<String>,
+    pub(crate) current_reviewer_agent_ids_json: String,
+    pub(crate) max_concurrent_reviews: i64,
     pub(crate) last_review_started_at: Option<String>,
     pub(crate) last_review_finished_at: Option<String>,
     pub(crate) next_review_at: Option<String>,
@@ -426,11 +427,15 @@ impl ProjectRecordRow {
             auto_review_enabled: self.auto_review_enabled,
             reviewer_extra_prompt: self.reviewer_extra_prompt,
             review_status: parse_store_enum(&self.review_status)?,
-            current_reviewer_agent_id: self
-                .current_reviewer_agent_id
-                .as_deref()
-                .map(parse_agent_id)
-                .transpose()?,
+            current_reviewer_agent_ids: serde_json::from_str(
+                &self.current_reviewer_agent_ids_json,
+            )?,
+            max_concurrent_reviews: u8::try_from(self.max_concurrent_reviews)
+                .ok()
+                .and_then(|value| value.try_into().ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidConfig("invalid project review concurrency".into())
+                })?,
             last_review_started_at: self
                 .last_review_started_at
                 .as_deref()

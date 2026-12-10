@@ -1,7 +1,8 @@
+#[cfg(test)]
+use mai_protocol::ProjectReviewStatus;
 use mai_protocol::{
     AgentRole, BudgetLimitKind, ProjectReviewDecision, ProjectReviewFailure,
-    ProjectReviewFailureCategory, ProjectReviewOutcome, ProjectReviewStatus, RetryDisposition,
-    TurnState,
+    ProjectReviewFailureCategory, ProjectReviewOutcome, RetryDisposition, TurnState,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,11 +21,13 @@ pub(crate) mod eligibility;
 pub(crate) mod history;
 pub(crate) mod identity;
 pub(crate) use identity::ReviewTurnIdentity;
+mod consumer_pool;
 pub(crate) mod job;
 pub(crate) mod job_attempt;
 mod job_heartbeat;
 mod job_preflight;
 pub(crate) mod job_worker;
+mod ownership;
 pub(crate) mod pool;
 #[cfg(test)]
 pub(crate) mod relay_queue;
@@ -34,7 +37,7 @@ pub(crate) mod reviewer;
 pub(crate) mod runs;
 pub(crate) mod selection;
 pub(crate) mod selector;
-pub(crate) mod singleton;
+#[cfg(test)]
 pub(crate) mod state;
 pub(crate) mod target;
 pub(crate) mod worker;
@@ -79,9 +82,13 @@ pub(crate) struct ProjectReviewCycleResult {
 
 pub(crate) struct ProjectReviewLoopDecision {
     pub(crate) delay: Duration,
+    #[cfg(test)]
     pub(crate) status: ProjectReviewStatus,
+    #[cfg(test)]
     pub(crate) outcome: Option<ProjectReviewOutcome>,
+    #[cfg(test)]
     pub(crate) summary: Option<String>,
+    #[cfg(test)]
     pub(crate) error: Option<String>,
 }
 
@@ -296,17 +303,25 @@ pub(crate) fn project_review_loop_decision_for_error(error: String) -> ProjectRe
     if project_review_error_is_retryable(&error) {
         return ProjectReviewLoopDecision {
             delay: Duration::from_secs(PROJECT_REVIEW_RETRY_INITIAL_SECS),
+            #[cfg(test)]
             status: ProjectReviewStatus::Waiting,
+            #[cfg(test)]
             outcome: None,
+            #[cfg(test)]
             summary: None,
+            #[cfg(test)]
             error: Some(error),
         };
     }
     ProjectReviewLoopDecision {
         delay: Duration::from_secs(PROJECT_REVIEW_FAILURE_RETRY_SECS),
+        #[cfg(test)]
         status: ProjectReviewStatus::Failed,
+        #[cfg(test)]
         outcome: Some(ProjectReviewOutcome::Failed),
+        #[cfg(test)]
         summary: None,
+        #[cfg(test)]
         error: Some(error),
     }
 }

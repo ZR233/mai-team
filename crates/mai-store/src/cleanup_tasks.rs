@@ -144,6 +144,8 @@ impl MaiStore {
                      JOIN project_review_jobs job ON job.id = task.job_id
                      WHERE task.status IN ('pending','retry_waiting','running')
                      AND job.active_run_id IS NULL
+                     AND (job.lease_owner IS NULL OR job.lease_expires_at IS NULL
+                          OR julianday(job.lease_expires_at) <= julianday(?1))
                      AND (task.next_attempt_at IS NULL OR task.next_attempt_at <= ?1)
                      AND (task.lease_expires_at IS NULL OR task.lease_expires_at <= ?1)
                      ORDER BY task.created_at ASC, task.id ASC LIMIT 1",

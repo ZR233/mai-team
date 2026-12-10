@@ -644,7 +644,7 @@ async fn publication_changed(
 ///
 /// 只读 archive 最新一次提交的 SDK 快照：`Consumed` 是消费事实，不是丢弃，也不是执行完成；
 /// 没有持久切面时返回 `false`，不推断任何取消。
-async fn durable_input_discarded(
+pub(super) async fn durable_input_discarded(
     runtime: &AgentRuntime,
     agent_id: AgentId,
     input_id: &str,

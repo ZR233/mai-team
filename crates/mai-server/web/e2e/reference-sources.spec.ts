@@ -374,6 +374,9 @@ function projectSummary(id: string, name: string) {
     repository_full_name: name,
     status: "ready",
     maintainer_agent_id: "agent-1",
+    auto_review_enabled: true,
+    max_concurrent_reviews: 1,
+    current_reviewer_agent_ids: [],
   }
 }
 

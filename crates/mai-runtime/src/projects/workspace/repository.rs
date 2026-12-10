@@ -79,7 +79,6 @@ pub(crate) fn reviewer_checkout_command(
     revision: &ProjectRepositoryRevision,
 ) -> String {
     let remote_base_ref = format!("refs/remotes/origin/{}", revision.branch);
-    let pull_ref = format!("refs/pull/{}/head", target.pr);
     let remote_pull_ref = format!("refs/remotes/origin/pr/{}", target.pr);
     // 冻结 worktree 保留 base 对象。默认分支可以推进，工作区的比较基准仍使用冻结提交。
     format!(
@@ -88,15 +87,12 @@ pub(crate) fn reviewer_checkout_command(
 mkdir -p /workspace /workspace/.mai/install-log /workspace/.mai/tool-state /workspace/tmp
 git_with_retry clone --no-checkout -- /project/repo.git /workspace/repo
 cd /workspace/repo
-git fetch /project/repo.git {pull_fetch}
 expected_origin={repo_url}
 git remote set-url origin "$expected_origin"
 expected_head={expected_head}
-actual_head=$(git rev-parse {remote_pull_commit})
-if [ "$actual_head" != "$expected_head" ]; then
-  echo "reviewer PR head mismatch: expected $expected_head, found $actual_head" >&2
-  exit 1
-fi
+# 精确 head 已由领取后的 fetch 校验；共享 PR ref 此后可变化，不能作为检出输入。
+git cat-file -e "$expected_head^{{commit}}"
+git update-ref {remote_pull_ref} "$expected_head"
 git update-ref {remote_base_ref} {expected_base}
 git checkout --detach "$expected_head"
 git reset --hard "$expected_head"
@@ -107,10 +103,9 @@ test -z "$(git status --porcelain)"
 "#,
         credential = git_shell_credential_prelude(),
         retry = git_shell_retry_function(),
-        pull_fetch = shell_quote_word(&format!("+{pull_ref}:{remote_pull_ref}")),
         repo_url = shell_quote_word(repo_url),
         remote_base_ref = shell_quote_word(&remote_base_ref),
-        remote_pull_commit = shell_quote_word(&format!("{remote_pull_ref}^{{commit}}")),
+        remote_pull_ref = shell_quote_word(&remote_pull_ref),
         expected_base = shell_quote_word(&revision.base_sha),
         expected_head = shell_quote_word(&target.head_sha),
     )
@@ -242,12 +237,13 @@ mod tests {
         );
 
         git(&cache, &["update-ref", "refs/pull/42/head", &advanced]);
-        let stale_head = checkout();
-        assert_eq!(stale_head.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&stale_head.stderr).contains(&format!(
-                "reviewer PR head mismatch: expected {head}, found {advanced}"
-            ))
+        checked(checkout());
+        assert_eq!(
+            git(
+                &workspace.join("repo"),
+                &["rev-parse", "HEAD", "origin/main", "origin/pr/42"]
+            ),
+            format!("{head}\n{base}\n{head}")
         );
     }
 }

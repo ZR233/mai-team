@@ -16,8 +16,9 @@ pub(crate) const SETTING_SCHEMA_VERSION: &str = "toasty_schema_version";
 // 版本 37 用完整 JSON 保存 Review Run 的 PL 用量投影，避免旧计数字段丢失成本与时间。
 // 版本 39 为 any-agent 执行边界；旧活动执行只能经离线副本升级停止并归档。
 // 版本 40 要求受理 input_id 与执行 turn_id 分开；旧记录保持原值。
-pub(crate) const SCHEMA_VERSION: &str = "40";
-pub(crate) const UPGRADABLE_SCHEMA_VERSION: &str = "39";
+// 版本 41 将执行并发数存到项目，Reviewer 以 Job 集合投影。
+pub(crate) const SCHEMA_VERSION: &str = "41";
+pub(crate) const UPGRADABLE_SCHEMA_VERSION: &str = "40";
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const SQLITE_POOL_MAX_SIZE: usize = 4;
 const SQLITE_POOL_WAIT_TIMEOUT_SECS: u64 = 30;
@@ -75,7 +76,7 @@ pub(crate) fn has_sqlite_header(path: &Path) -> Result<bool> {
     Ok(bytes_read == SQLITE_HEADER.len() && header.as_slice() == SQLITE_HEADER)
 }
 
-/// 打开非空库前只接受当前版本，或显式升级唯一已知的旧版本。
+/// 打开非空库前只接受当前版本，或在一个事务中升级已知旧版本。
 pub(crate) fn prepare_existing_schema(path: &Path) -> Result<()> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version = schema_version(&db).map_err(|error| {
@@ -86,25 +87,26 @@ pub(crate) fn prepare_existing_schema(path: &Path) -> Result<()> {
     })?;
     match version.as_deref() {
         Some(SCHEMA_VERSION) => require_review_run_identity_columns(&db),
-        Some(UPGRADABLE_SCHEMA_VERSION) => {
+        Some("39" | UPGRADABLE_SCHEMA_VERSION) => {
             drop(db);
-            upgrade_39_to_40(path)
+            upgrade_review_schema(path)
         }
         version => Err(StoreError::InvalidConfig(format!(
-            "数据库 schema 为 {}，mai-server 仅支持 {SCHEMA_VERSION}，仅 {UPGRADABLE_SCHEMA_VERSION} 可直接升级；请保留原数据目录",
+            "数据库 schema 为 {}，mai-server 仅支持 {SCHEMA_VERSION}，仅 39 / {UPGRADABLE_SCHEMA_VERSION} 可直接升级；请保留原数据目录",
             version.unwrap_or("未标记")
         ))),
     }
 }
 
-fn upgrade_39_to_40(path: &Path) -> Result<()> {
+fn upgrade_review_schema(path: &Path) -> Result<()> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_secs(SQLITE_POOL_WAIT_TIMEOUT_SECS))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match schema_version(&tx)?.as_deref() {
+    let previous = schema_version(&tx)?;
+    match previous.as_deref() {
         // 另一个打开者先提交了升级；只检查已完成的结构。
         Some(SCHEMA_VERSION) => return require_review_run_identity_columns(&tx),
-        Some(UPGRADABLE_SCHEMA_VERSION) => {}
+        Some("39" | UPGRADABLE_SCHEMA_VERSION) => {}
         version => {
             return Err(StoreError::InvalidConfig(format!(
                 "升级前 schema 发生变化：{}",
@@ -124,20 +126,43 @@ fn upgrade_39_to_40(path: &Path) -> Result<()> {
         )?;
     }
     require_review_run_identity_columns(&tx)?;
+    upgrade_project_review_columns(&tx)?;
     let changed = tx.execute(
         "UPDATE settings SET value = ?1 WHERE key = ?2 AND value = ?3",
-        params![
-            SCHEMA_VERSION,
-            SETTING_SCHEMA_VERSION,
-            UPGRADABLE_SCHEMA_VERSION
-        ],
+        params![SCHEMA_VERSION, SETTING_SCHEMA_VERSION, previous],
     )?;
     if changed != 1 {
         return Err(StoreError::InvalidConfig(
-            "未能原子提交产品库 schema 40".into(),
+            "未能原子提交产品库 schema 41".into(),
         ));
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn upgrade_project_review_columns(tx: &Connection) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('projects') WHERE name = 'max_concurrent_reviews')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN max_concurrent_reviews INTEGER NOT NULL DEFAULT 1
+                 CHECK (typeof(max_concurrent_reviews)='integer' AND max_concurrent_reviews BETWEEN 1 AND 16);
+             ALTER TABLE projects ADD COLUMN current_reviewer_agent_ids_json TEXT NOT NULL DEFAULT '[]';
+             UPDATE projects SET current_reviewer_agent_ids_json = COALESCE((
+                 SELECT json_group_array(reviewer_agent_id) FROM (
+                     SELECT DISTINCT job.reviewer_agent_id FROM project_review_jobs job
+                     JOIN agents ON agents.id = job.reviewer_agent_id
+                     WHERE job.project_id = projects.id
+                       AND job.status IN ('queued','preparing','running','retry_waiting','submission_pending','reconciling')
+                     ORDER BY job.reviewer_agent_id
+                 )
+             ), '[]');
+             ALTER TABLE projects DROP COLUMN current_reviewer_agent_id;",
+        )?;
+    }
     Ok(())
 }
 
@@ -196,7 +221,7 @@ mod tests {
             schema_version(&Connection::open(&path).unwrap())
                 .unwrap()
                 .as_deref(),
-            Some("40")
+            Some(SCHEMA_VERSION)
         );
         let row = store
             .load_project_review_run(project, run)

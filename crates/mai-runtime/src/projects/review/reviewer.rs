@@ -95,8 +95,6 @@ pub(crate) trait ProjectReviewerAgentOps: ProjectReviewTargetOps + Send + Sync {
         context: Arc<ProjectReviewContext>,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    fn delete_agent(&self, agent_id: AgentId) -> impl Future<Output = Result<()>> + Send;
-
     fn start_agent_turn(
         &self,
         agent_id: AgentId,
@@ -163,12 +161,6 @@ async fn prepare_project_reviewer_inner(
     docker_image: String,
 ) -> Result<PreparedProjectReviewer> {
     let existing_reviewers = ops.project_reviewer_agents(project_id).await;
-    for reviewer in existing_reviewers
-        .iter()
-        .filter(|reviewer| project_reviewer_is_tombstone(reviewer))
-    {
-        ops.delete_agent(reviewer.id).await?;
-    }
     for existing_reviewer in existing_reviewers
         .iter()
         .filter(|reviewer| !project_reviewer_is_tombstone(reviewer))
@@ -177,7 +169,6 @@ async fn prepare_project_reviewer_inner(
             return resume_project_reviewer(ops, project_id, run_id, existing_reviewer.id, request)
                 .await;
         }
-        ensure_project_reviewer_slot_available(Some(existing_reviewer.id))?;
     }
     let target = resolve_project_review_target(ops, project_id, request).await?;
     let project_revision = ops
@@ -248,10 +239,7 @@ pub(crate) async fn reviewer_belongs_to_job(
     if let Some(context) = ops.attached_project_review_context(reviewer_id).await? {
         return Ok(context.run_id == job_id
             && context.target.pr == request.pr
-            && request
-                .head_sha_hint
-                .as_deref()
-                .is_none_or(|head_sha| context.target.head_sha == head_sha));
+            && request.head_sha_hint.as_deref() == Some(context.target.head_sha.as_str()));
     }
     let Some(head_sha) = request.head_sha_hint.as_deref() else {
         return Ok(false);
@@ -259,11 +247,20 @@ pub(crate) async fn reviewer_belongs_to_job(
     let Some(prompt) = ops.agent_system_prompt(reviewer_id).await? else {
         return Ok(false);
     };
-    let ownership_marker = format!(
-        "审查生命周期归属：job `{job_id}`，PR #{}，head `{head_sha}`。",
-        request.pr
-    );
-    Ok(prompt.contains(&ownership_marker))
+    Ok(reviewer_prompt_matches_job(
+        &prompt, job_id, request.pr, head_sha,
+    ))
+}
+
+/// 冷恢复只认系统提示中的完整固定 Job UUID、PR 和 head；UUID 区分相同 head 的不同 generation。
+pub(crate) fn reviewer_prompt_matches_job(
+    prompt: &str,
+    job_id: Uuid,
+    pr: u64,
+    head_sha: &str,
+) -> bool {
+    let marker = format!("审查生命周期归属：job `{job_id}`，PR #{pr}，head `{head_sha}`。");
+    prompt.lines().any(|line| line.starts_with(&marker))
 }
 
 pub(crate) async fn resume_project_reviewer(
@@ -319,13 +316,6 @@ pub(crate) async fn resume_project_reviewer(
         target: context.target.clone(),
         project_revision: context.project_revision.clone(),
     })
-}
-
-fn ensure_project_reviewer_slot_available(existing_reviewer_id: Option<AgentId>) -> Result<()> {
-    if let Some(existing_reviewer_id) = existing_reviewer_id {
-        return Err(RuntimeError::ProjectReviewerBusy(existing_reviewer_id));
-    }
-    Ok(())
 }
 
 pub(crate) async fn project_reviewer_initial_message(
@@ -411,8 +401,7 @@ mod tests {
 
     use super::{
         ContainerSource, ProjectRepositoryRevision, ProjectReviewContext, ProjectReviewRequest,
-        ProjectReviewerAgentOps, ResolvedProjectReviewTarget,
-        ensure_project_reviewer_slot_available, prepare_project_reviewer,
+        ProjectReviewerAgentOps, ResolvedProjectReviewTarget, prepare_project_reviewer,
         project_reviewer_initial_message_from_summary,
     };
     use crate::projects::review::context::ProjectRepositoryView;
@@ -617,11 +606,6 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_agent(&self, _agent_id: mai_protocol::AgentId) -> Result<()> {
-            self.operations.lock().await.push("delete_agent");
-            Ok(())
-        }
-
         async fn start_agent_turn(
             &self,
             _agent_id: mai_protocol::AgentId,
@@ -638,19 +622,6 @@ mod tests {
         ) -> Result<Option<String>> {
             Ok(None)
         }
-    }
-
-    #[test]
-    fn existing_reviewer_blocks_second_project_reviewer() {
-        let reviewer_id = Uuid::new_v4();
-
-        let error = ensure_project_reviewer_slot_available(Some(reviewer_id))
-            .expect_err("duplicate reviewer must be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            format!("project reviewer slot is still occupied by agent: {reviewer_id}")
-        );
     }
 
     #[test]
@@ -706,7 +677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_reviewer_tombstone_is_removed_before_creating_replacement() {
+    async fn preparing_a_job_does_not_delete_another_reviewers_tombstone() {
         let mut ops = fake_reviewer_ops(PreparationFailure::Create);
         ops.reviewer_system_prompt = Some("stale reviewer".to_string());
         ops.reviewer.resource.state = AgentResourceState::Deleted;
@@ -729,12 +700,7 @@ mod tests {
         assert!(error.to_string().contains("create failed"));
         assert_eq!(
             *ops.operations.lock().await,
-            vec![
-                "delete_agent",
-                "create_context",
-                "create_agent",
-                "delete_context",
-            ]
+            vec!["create_context", "create_agent", "delete_context",]
         );
     }
 
@@ -758,7 +724,7 @@ mod tests {
         assert!(error.to_string().contains("attach failed"));
         assert_eq!(
             *ops.operations.lock().await,
-            vec!["create_context", "attach_context"]
+            vec!["rebuild_context", "attach_context"]
         );
     }
 
@@ -835,7 +801,7 @@ mod tests {
         assert_eq!(
             *ops.operations.lock().await,
             vec![
-                "create_context",
+                "rebuild_context",
                 "attach_context",
                 "ensure_container",
                 "ensure_thread",
@@ -863,12 +829,10 @@ mod tests {
         .await
         .expect_err("reviewer for another head must not be adopted");
 
+        assert!(error.to_string().contains("create failed"));
         assert_eq!(
-            format!(
-                "project reviewer slot is still occupied by agent: {}",
-                ops.reviewer.id
-            ),
-            error.to_string()
+            *ops.operations.lock().await,
+            vec!["create_context", "create_agent", "delete_context"]
         );
     }
 
@@ -892,12 +856,10 @@ mod tests {
         .await
         .expect_err("reviewer for another generation must not be adopted");
 
+        assert!(error.to_string().contains("create failed"));
         assert_eq!(
-            format!(
-                "project reviewer slot is still occupied by agent: {}",
-                ops.reviewer.id
-            ),
-            error.to_string()
+            *ops.operations.lock().await,
+            vec!["create_context", "create_agent", "delete_context"]
         );
     }
 
@@ -1006,7 +968,8 @@ mod tests {
             auto_review_enabled: true,
             reviewer_extra_prompt: None,
             review_status: ProjectReviewStatus::Idle,
-            current_reviewer_agent_id: None,
+            current_reviewer_agent_ids: Vec::new(),
+            max_concurrent_reviews: Default::default(),
             last_review_started_at: None,
             last_review_finished_at: None,
             next_review_at: None,

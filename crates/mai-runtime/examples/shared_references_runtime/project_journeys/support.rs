@@ -80,6 +80,7 @@ pub async fn create_project(
         branch: Some(fixture.default_branch.clone()),
         docker_image: Some(host.config.agent_image.clone()),
         auto_review_enabled: false,
+        max_concurrent_reviews: Default::default(),
         reviewer_extra_prompt: Some(format!(
             "隔离验收运行 {tag}：只使用 /project/repo 与 /workspace/repo 的固定视图。"
         )),

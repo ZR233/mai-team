@@ -6,65 +6,100 @@ use mai_protocol::{
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::RuntimeError;
+use crate::{Result, RuntimeError};
 
 use super::job_heartbeat::run_project_review_job_heartbeat;
 use super::job_preflight::{ProjectReviewPreflight, preflight_project_review_job};
-use super::state::{ReviewStateUpdate, ReviewerAgentUpdate};
 use super::worker::{ProjectReviewTaskContext, ProjectReviewWorkerOps};
 
 pub(super) async fn run_claimed_project_review_job(
     ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
     job: ProjectReviewJobSummary,
     owner: String,
-) -> bool {
-    project_job_state_projection(ops, &job, None, None).await;
+) -> Result<bool> {
+    with_review_heartbeat(ops, job.id, owner.clone(), |cancel| {
+        execute_claim(ops, job, owner, cancel)
+    })
+    .await
+}
+
+async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
+    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
+    job_id: uuid::Uuid,
+    owner: String,
+    execute: impl FnOnce(CancellationToken) -> F,
+) -> Result<bool> {
     let heartbeat_cancel = CancellationToken::new();
     let attempt_cancel = ops.cancellation_token.child_token();
-    let heartbeat = tokio::spawn(run_project_review_job_heartbeat(
+    // JoinSet 掉落时会中止心跳；正常路径显式停止并等待它，panic 也不会泄漏后台任务。
+    let mut heartbeat = tokio::task::JoinSet::new();
+    heartbeat.spawn(run_project_review_job_heartbeat(
         ops.ops.clone(),
         ops.project_id,
-        job.id,
-        owner.clone(),
+        job_id,
+        owner,
         heartbeat_cancel.clone(),
         attempt_cancel.clone(),
     ));
-    if job.status == mai_protocol::ProjectReviewJobStatus::Reconciling {
-        let result = tokio::select! {
-            result = run_claimed_project_review_reconciliation(ops, job, owner) => result,
-            _ = attempt_cancel.cancelled() => !ops.cancellation_token.is_cancelled(),
-        };
-        heartbeat_cancel.cancel();
-        let _ = heartbeat.await;
-        return result;
+    let result = execute(attempt_cancel).await;
+    heartbeat_cancel.cancel();
+    if let Some(Err(error)) = heartbeat.join_next().await {
+        tracing::error!(project_id = %ops.project_id, %error, "审查心跳异常退出");
     }
+    result
+}
+
+async fn execute_claim(
+    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
+    job: ProjectReviewJobSummary,
+    owner: String,
+    attempt_cancel: CancellationToken,
+) -> Result<bool> {
+    project_job_state_projection(ops, &job, None, None).await;
+    if job.submission_intent.is_some() && job.submission_receipt.is_none() {
+        let result = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => None,
+            result = run_claimed_project_review_reconciliation(ops, job.clone(), owner.clone()) => Some(result),
+        };
+        if let Some(result) = result {
+            return Ok(result);
+        }
+        return Ok(settle_cancelled_claim(ops, job.id, &owner).await);
+    }
+    let job_id = job.id;
     let preflight = tokio::select! {
-        preflight = preflight_project_review_job(ops, job, &owner) => preflight,
+        biased;
         _ = attempt_cancel.cancelled() => ProjectReviewPreflight::Cancelled,
+        preflight = preflight_project_review_job(ops, job, &owner) => preflight,
     };
     let job = match preflight {
         ProjectReviewPreflight::Continue(job) => *job,
         ProjectReviewPreflight::Finished => {
-            heartbeat_cancel.cancel();
-            let _ = heartbeat.await;
-            return true;
+            if let Ok(Some(mut current)) = ops
+                .ops
+                .load_project_review_job(ops.project_id, job_id)
+                .await
+                && current.status.is_terminal()
+                && current.lease_owner.as_deref() == Some(owner.as_str())
+            {
+                cleanup_terminal_reviewer(ops, &current).await;
+                release_terminal_lease(ops, &mut current, &owner).await;
+            }
+            return Ok(true);
         }
         ProjectReviewPreflight::Cancelled => {
-            heartbeat_cancel.cancel();
-            let _ = heartbeat.await;
-            return false;
+            return Ok(settle_cancelled_claim(ops, job_id, &owner).await);
         }
     };
     let attempt = ops
         .ops
         .run_project_review_job_attempt(job.clone(), owner.clone(), attempt_cancel)
         .await;
-    heartbeat_cancel.cancel();
-    let _ = heartbeat.await;
-
-    if ops.cancellation_token.is_cancelled() {
-        return false;
-    }
+    let attempt = match attempt {
+        Err(error @ RuntimeError::ProjectReviewTurnDrain { .. }) => return Err(error),
+        result => result,
+    };
     let mut current = match ops
         .ops
         .load_project_review_job(ops.project_id, job.id)
@@ -73,11 +108,11 @@ pub(super) async fn run_claimed_project_review_job(
         Ok(Some(job)) => job,
         Ok(None) => {
             tracing::error!(job_id = %job.id, "claimed project review job disappeared");
-            return true;
+            return Ok(true);
         }
         Err(error) => {
             tracing::warn!(job_id = %job.id, "failed to reload claimed project review job: {error}");
-            return true;
+            return Ok(true);
         }
     };
     if current.submission_receipt.is_some() {
@@ -101,7 +136,7 @@ pub(super) async fn run_claimed_project_review_job(
                     job_id = %current.id,
                     "failed to recover submitted review archive before reviewer cleanup: {error}"
                 );
-                return false;
+                return Ok(false);
             }
             current = match ops
                 .ops
@@ -114,22 +149,25 @@ pub(super) async fn run_claimed_project_review_job(
                         job_id = %current.id,
                         "submitted review archive recovery left an active Run"
                     );
-                    return false;
+                    return Ok(false);
                 }
                 Ok(None) => {
                     tracing::error!(job_id = %current.id, "submitted review job disappeared");
-                    return false;
+                    return Ok(false);
                 }
                 Err(error) => {
                     tracing::error!(
                         job_id = %current.id,
                         "failed to reload submitted review after archive recovery: {error}"
                     );
-                    return false;
+                    return Ok(false);
                 }
             };
         }
-        cleanup_terminal_reviewer(ops, &current).await;
+        if current.lease_owner.as_deref() == Some(owner.as_str()) {
+            cleanup_terminal_reviewer(ops, &current).await;
+            release_terminal_lease(ops, &mut current, &owner).await;
+        }
         project_job_state_projection(
             ops,
             &current,
@@ -137,22 +175,57 @@ pub(super) async fn run_claimed_project_review_job(
             None,
         )
         .await;
-        return true;
+        return Ok(true);
     }
-    if current.status.is_terminal() {
+    if current.status.is_terminal() && current.lease_owner.as_deref() == Some(owner.as_str()) {
+        if current.active_run_id.is_some() {
+            if ops
+                .ops
+                .finish_owned_terminal_project_review_run(
+                    current.clone(),
+                    owner.clone(),
+                    Utc::now(),
+                )
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+            let Ok(Some(reloaded)) = ops
+                .ops
+                .load_project_review_job(ops.project_id, current.id)
+                .await
+            else {
+                return Ok(false);
+            };
+            current = reloaded;
+        }
         cleanup_terminal_reviewer(ops, &current).await;
         release_terminal_lease(ops, &mut current, &owner).await;
         project_job_state_projection(ops, &current, None, None).await;
-        return true;
+        return Ok(true);
     }
-    if current.status == mai_protocol::ProjectReviewJobStatus::Reconciling {
-        schedule_review_reconciliation(&mut current, None);
+    if current.lease_owner.as_deref() != Some(owner.as_str()) || current.status.is_terminal() {
+        return Ok(true);
+    }
+    if current.submission_intent.is_some()
+        && !matches!(
+            attempt,
+            Err(crate::RuntimeError::ProjectReviewRunFinalization { .. })
+        )
+    {
+        if current.active_run_id.is_some() {
+            // Run 已由本次尝试归档；存储的状态迁移负责移交 active_run 指针。
+            begin_review_reconciliation(&mut current, None);
+        } else {
+            schedule_review_reconciliation(&mut current, None);
+        }
         let _ = ops
             .ops
             .save_claimed_project_review_job(current.clone(), owner)
             .await;
         project_job_state_projection(ops, &current, None, None).await;
-        return true;
+        return Ok(true);
     }
 
     let (outcome, summary) = match attempt {
@@ -166,7 +239,7 @@ pub(super) async fn run_claimed_project_review_job(
                 "review Run finalization failed; preserving Job ownership for lease recovery"
             );
             project_job_state_projection(ops, &current, None, None).await;
-            return true;
+            return Ok(true);
         }
         Err(crate::RuntimeError::TurnCancelled) => {
             apply_review_failure(
@@ -196,11 +269,10 @@ pub(super) async fn run_claimed_project_review_job(
     };
     let saved = ops
         .ops
-        .save_claimed_project_review_job(current.clone(), owner)
+        .save_claimed_project_review_job(current.clone(), owner.clone())
         .await;
     match saved {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(true) | Ok(false) => {
             if let Ok(Some(reloaded)) = ops
                 .ops
                 .load_project_review_job(ops.project_id, current.id)
@@ -211,14 +283,54 @@ pub(super) async fn run_claimed_project_review_job(
         }
         Err(error) => {
             tracing::warn!(job_id = %current.id, "failed to persist project review job transition: {error}");
-            return true;
+            return Ok(true);
         }
     }
-    if current.status.is_terminal() {
+    if current.status.is_terminal() && current.lease_owner.as_deref() == Some(owner.as_str()) {
         cleanup_terminal_reviewer(ops, &current).await;
+        release_terminal_lease(ops, &mut current, &owner).await;
     }
     project_job_state_projection(ops, &current, outcome, summary).await;
-    true
+    Ok(true)
+}
+
+async fn settle_cancelled_claim(
+    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
+    job_id: uuid::Uuid,
+    owner: &str,
+) -> bool {
+    use mai_protocol::ProjectReviewJobStatus;
+    let Ok(Some(mut job)) = ops
+        .ops
+        .load_project_review_job(ops.project_id, job_id)
+        .await
+    else {
+        return false;
+    };
+    if job.lease_owner.as_deref() != Some(owner) || job.active_run_id.is_some() {
+        return false;
+    }
+    if job.status.is_terminal() {
+        cleanup_terminal_reviewer(ops, &job).await;
+        release_terminal_lease(ops, &mut job, owner).await;
+    } else {
+        // 不重复执行可能已经发出的提交；只释放租约，恢复原 Job 的准备或对账。
+        job.status = if job.submission_intent.is_some() {
+            ProjectReviewJobStatus::Reconciling
+        } else {
+            ProjectReviewJobStatus::RetryWaiting
+        };
+        job.updated_at = Utc::now();
+        job.next_attempt_at = Some(job.updated_at);
+        job.lease_owner = None;
+        job.lease_expires_at = None;
+        let _ = ops
+            .ops
+            .save_claimed_project_review_job(job.clone(), owner.to_owned())
+            .await;
+    }
+    project_job_state_projection(ops, &job, None, None).await;
+    false
 }
 
 fn apply_review_cycle_result(
@@ -289,12 +401,15 @@ async fn run_claimed_project_review_reconciliation(
     let result = ops.ops.reconcile_project_review_job(job.clone()).await;
     match result {
         Ok(Some(_receipt)) => {
-            if let Ok(Some(current)) = ops
+            if let Ok(Some(mut current)) = ops
                 .ops
                 .load_project_review_job(ops.project_id, job.id)
                 .await
             {
-                cleanup_terminal_reviewer(ops, &current).await;
+                if current.lease_owner.as_deref() == Some(owner.as_str()) {
+                    cleanup_terminal_reviewer(ops, &current).await;
+                    release_terminal_lease(ops, &mut current, &owner).await;
+                }
                 project_job_state_projection(
                     ops,
                     &current,
@@ -304,27 +419,25 @@ async fn run_claimed_project_review_reconciliation(
                 .await;
             }
         }
-        Ok(None) => {
-            schedule_review_reconciliation(&mut job, None);
-            let _ = ops
+        result @ (Ok(None) | Err(_)) => {
+            schedule_review_reconciliation(&mut job, result.as_ref().err());
+            if let Ok(true) = ops
                 .ops
-                .save_claimed_project_review_job(job.clone(), owner)
-                .await;
-            if job.status.is_terminal() {
-                cleanup_terminal_reviewer(ops, &job).await;
+                .save_claimed_project_review_job(job.clone(), owner.clone())
+                .await
+            {
+                if let Ok(Some(mut current)) = ops
+                    .ops
+                    .load_project_review_job(ops.project_id, job.id)
+                    .await
+                    && current.status.is_terminal()
+                    && current.lease_owner.as_deref() == Some(owner.as_str())
+                {
+                    cleanup_terminal_reviewer(ops, &current).await;
+                    release_terminal_lease(ops, &mut current, &owner).await;
+                }
+                project_job_state_projection(ops, &job, None, None).await;
             }
-            project_job_state_projection(ops, &job, None, None).await;
-        }
-        Err(error) => {
-            schedule_review_reconciliation(&mut job, Some(&error));
-            let _ = ops
-                .ops
-                .save_claimed_project_review_job(job.clone(), owner)
-                .await;
-            if job.status.is_terminal() {
-                cleanup_terminal_reviewer(ops, &job).await;
-            }
-            project_job_state_projection(ops, &job, None, None).await;
         }
     }
     true
@@ -332,6 +445,20 @@ async fn run_claimed_project_review_reconciliation(
 
 fn schedule_review_reconciliation(job: &mut ProjectReviewJobSummary, error: Option<&RuntimeError>) {
     let current_time = Utc::now();
+    if job.status.is_terminal() {
+        // 已撤销的 Job 只允许只读核对，不回到可执行状态；超时仍保留原意图。
+        job.next_attempt_at = job
+            .submission_intent
+            .as_ref()
+            .map(|intent| intent.created_at + TimeDelta::minutes(5))
+            .filter(|deadline| *deadline > current_time)
+            .map(|deadline| (current_time + TimeDelta::seconds(10)).min(deadline));
+        job.lease_owner = None;
+        job.lease_expires_at = None;
+        job.updated_at = current_time;
+        return;
+    }
+
     if let Some(error) = error
         && let Some(delay) = crate::github::github_rate_limit_delay(error)
         && let Ok(delay) = TimeDelta::from_std(delay)
@@ -495,6 +622,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
         | RuntimeError::Thread(_)
         | RuntimeError::SessionStore(_)
         | RuntimeError::ProjectReviewRunFinalization { .. }
+        | RuntimeError::ProjectReviewTurnDrain { .. }
         | RuntimeError::PullRequestStateRefresh(_) => (
             ProjectReviewFailureCategory::Internal,
             Some("store_unavailable".to_string()),
@@ -708,52 +836,14 @@ pub(crate) async fn refresh_project_review_job_projection(
     project_id: mai_protocol::ProjectId,
     changed_job: &ProjectReviewJobSummary,
     outcome: Option<ProjectReviewOutcome>,
-    summary: Option<String>,
+    _summary: Option<String>,
 ) {
-    let active_job = match ops.load_active_project_review_job(project_id).await {
-        Ok(active_job) => active_job,
-        Err(error) => {
-            tracing::warn!(project_id = %project_id, "failed to load active review job projection: {error}");
-            return;
-        }
-    };
-    let job = active_job.as_ref().unwrap_or(changed_job);
-    let (auto_review_enabled, current_reviewer_agent_id) = match ops.project(project_id).await {
-        Ok(project) => {
-            let summary = project.summary.read().await;
-            (
-                summary.auto_review_enabled,
-                summary.current_reviewer_agent_id,
-            )
-        }
-        Err(_) => return,
-    };
-    let status = super::job::project_review_status_for_job(auto_review_enabled, Some(job));
-    let reviewer_update = if job.status.is_terminal() {
-        ReviewerAgentUpdate::Clear
-    } else {
-        match job.reviewer_agent_id {
-            Some(reviewer_id) if current_reviewer_agent_id == Some(reviewer_id) => {
-                ReviewerAgentUpdate::Keep
-            }
-            Some(reviewer_id) => ReviewerAgentUpdate::Set(reviewer_id),
-            None => ReviewerAgentUpdate::Clear,
-        }
-    };
-    let _ = ops
-        .set_project_review_state(
-            project_id,
-            status,
-            ReviewStateUpdate {
-                current_reviewer_agent_id: reviewer_update,
-                next_review_at: job.next_attempt_at,
-                outcome,
-                summary_text: summary,
-                error: job.failure.as_ref().map(|failure| failure.message.clone()),
-                ..Default::default()
-            },
-        )
-        .await;
+    if let Err(error) = ops
+        .refresh_project_review_projection(project_id, outcome)
+        .await
+    {
+        tracing::warn!(%project_id, job_id = %changed_job.id, %error, "无法刷新项目审查投影");
+    }
 }
 
 #[cfg(test)]
@@ -987,3 +1077,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shutdown_tests;

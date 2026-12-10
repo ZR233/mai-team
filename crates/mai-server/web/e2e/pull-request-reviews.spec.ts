@@ -364,6 +364,9 @@ const projectSummary = {
   repository_full_name: "owner/repo",
   status: "ready",
   maintainer_agent_id: "agent-1",
+  auto_review_enabled: true,
+  max_concurrent_reviews: 2,
+  current_reviewer_agent_ids: ["reviewer-1"],
 }
 
 function projectDetail() {

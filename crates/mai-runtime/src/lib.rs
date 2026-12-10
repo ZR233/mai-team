@@ -45,6 +45,9 @@ mod runtime_reference_host;
 mod runtime_references;
 mod runtime_resources;
 mod runtime_review_context;
+mod runtime_review_drain;
+mod runtime_review_ownership;
+mod runtime_review_submission;
 mod runtime_review_traits;
 mod runtime_sdk;
 mod runtime_skills;
@@ -87,11 +90,12 @@ use projects::instructions::ProjectInstructionSourceFile;
 use projects::review::ProjectReviewCycleResult;
 use projects::review::pool::{ProjectReviewPoolEnqueueSummary, ProjectReviewSignalInput};
 use projects::review::runs::FinishReviewRun;
+#[cfg(test)]
 use projects::review::state::ReviewStateUpdate;
 use projects::skills::ProjectSkillSourceDir;
 use projects::workspace::ProjectWorkspaceManager;
-pub use thread_observation::MaiThreadEventSubscription;
 use state::{AgentRecord, ProjectRecord, RuntimeState, TaskRecord};
+pub use thread_observation::MaiThreadEventSubscription;
 
 const DEFAULT_SIDECAR_IMAGE: &str = "ghcr.io/zr233/mai-team-sidecar:latest";
 const UNCONFIGURED_PROVIDER_ID: &str = "unconfigured";
@@ -146,6 +150,12 @@ pub enum RuntimeError {
     ProjectReviewRunNotFound(Uuid),
     #[error("project review job not found: {0}")]
     ProjectReviewJobNotFound(Uuid),
+    #[error("Reviewer {reviewer_id} 的轮次 {identity} 未确认排空：{failure}")]
+    ProjectReviewTurnDrain {
+        reviewer_id: AgentId,
+        identity: String,
+        failure: String,
+    },
     #[error("project review run {run_id} finalization failed: {source}")]
     ProjectReviewRunFinalization {
         run_id: Uuid,
@@ -232,6 +242,8 @@ pub struct AgentRuntime {
     mai_config: Arc<RwLock<MaiConfig>>,
     agent_registry: agent_registry::AgentRegistry,
     session_history: session_history::SessionHistory,
+    local_review_attempts: runtime_review_submission::LocalReviewAttempts,
+    review_shutdown_token: tokio_util::sync::CancellationToken,
     review_discovery_scheduler: projects::review::discovery::ProjectReviewDiscoveryScheduler,
     review_ci_watch_scheduler: projects::review::ci_watch::ProjectReviewCiWatchScheduler,
     cache_root: PathBuf,

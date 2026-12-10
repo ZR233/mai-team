@@ -20,22 +20,19 @@ impl AgentRuntime {
         last_error: Option<String>,
     ) -> Result<ProjectSummary> {
         let project = self.project(project_id).await?;
-        if project.summary.read().await.status == ProjectStatus::Deleting {
+        let mut summary = project.summary.write().await;
+        if summary.status == ProjectStatus::Deleting {
             return Err(RuntimeError::InvalidInput(format!(
                 "project `{project_id}` is being deleted; the clone result is discarded"
             )));
         }
-        let updated = {
-            let summary = project.summary.read().await;
-            let mut updated = summary.clone();
-            updated.status = status;
-            updated.clone_status = clone_status;
-            updated.last_error = last_error;
-            updated.updated_at = now();
-            updated
-        };
+        let mut updated = summary.clone();
+        updated.status = status;
+        updated.clone_status = clone_status;
+        updated.last_error = last_error;
+        updated.updated_at = now();
         self.deps.store.save_project(&updated).await?;
-        *project.summary.write().await = updated.clone();
+        *summary = updated.clone();
         self.events
             .publish(MaiProductEventKind::ProjectUpdated {
                 project: updated.clone(),
@@ -156,8 +153,12 @@ impl AgentRuntime {
         owner: String,
         cancellation_token: CancellationToken,
     ) -> Result<ProjectReviewCycleResult> {
-        let project = self.project(job.project_id).await?;
-        let _review_cycle_guard = project.review_cycle_lock.lock().await;
+        let _claim =
+            self.local_review_attempts
+                .register(job.id, &owner, cancellation_token.clone())?;
+        if !cancellation_token.is_cancelled() {
+            self.restore_claimed_review_agent(&job).await?;
+        }
         projects::review::job_attempt::run_project_review_job_attempt(
             self,
             job,
@@ -425,19 +426,9 @@ impl AgentRuntime {
             })
             .unwrap_or_default();
         let (base_marker, _) = projects::workspace::repository::sync_result_markers();
-        let command = format!(
-            r#"set -eu
-{credential}{retry}mkdir -p /workspace
-if [ -d /workspace/repo.git ] && [ "$(git -C /workspace/repo.git rev-parse --is-bare-repository 2>/dev/null || true)" = true ]; then
-  git -C /workspace/repo.git remote set-url origin {repo_url}
-else
-  rm -rf /workspace/repo /workspace/repo.git
-  git init --bare /workspace/repo.git
-  git -C /workspace/repo.git remote add origin {repo_url}
-fi
-git_with_retry -C /workspace/repo.git fetch --prune origin {default_fetch}
-{review_fetch}base_sha=$(git -C /workspace/repo.git rev-parse {base_commit})
-{review_resolution}common_dir=$(git -C /workspace/repo rev-parse --git-common-dir 2>/dev/null || true)
+        // Review 只写裸库对象及对应 PR ref，不改变其它消费者或项目默认分支的 worktree。
+        let update_default_workspace = if target.review().is_none() {
+            r#"common_dir=$(git -C /workspace/repo rev-parse --git-common-dir 2>/dev/null || true)
 if [ "$common_dir" = /workspace/repo.git ] && (
   git -C /workspace/repo reset --hard &&
   git -C /workspace/repo clean -fdx &&
@@ -453,6 +444,23 @@ git -C /workspace/repo reset --hard "$base_sha"
 git -C /workspace/repo clean -fdx
 test "$(git -C /workspace/repo rev-parse HEAD)" = "$base_sha"
 test -z "$(git -C /workspace/repo status --porcelain)"
+"#
+        } else {
+            ""
+        };
+        let command = format!(
+            r#"set -eu
+{credential}{retry}mkdir -p /workspace
+if [ -d /workspace/repo.git ] && [ "$(git -C /workspace/repo.git rev-parse --is-bare-repository 2>/dev/null || true)" = true ]; then
+  git -C /workspace/repo.git remote set-url origin {repo_url}
+else
+  rm -rf /workspace/repo /workspace/repo.git
+  git init --bare /workspace/repo.git
+  git -C /workspace/repo.git remote add origin {repo_url}
+fi
+git_with_retry -C /workspace/repo.git fetch --prune origin {default_fetch}
+{review_fetch}base_sha=$(git -C /workspace/repo.git rev-parse {base_commit})
+{review_resolution}{update_default_workspace}
 printf '{base_marker}%s\n' "$base_sha"
 "#,
             credential = git_shell_credential_prelude(),
@@ -491,6 +499,37 @@ printf '{base_marker}%s\n' "$base_sha"
         )
     }
 
+    pub(super) async fn refresh_project_review_projection(
+        &self,
+        project_id: ProjectId,
+        outcome: Option<ProjectReviewOutcome>,
+    ) -> Result<ProjectSummary> {
+        let project = self.project(project_id).await?;
+        let mut summary = project.summary.write().await;
+        let updated = self
+            .deps
+            .store
+            .refresh_project_review_projection(summary.clone(), outcome)
+            .await?;
+        let changed = summary.review_status != updated.review_status
+            || summary.current_reviewer_agent_ids != updated.current_reviewer_agent_ids
+            || summary.next_review_at != updated.next_review_at
+            || summary.review_last_error != updated.review_last_error
+            || summary.auto_review_enabled != updated.auto_review_enabled
+            || summary.max_concurrent_reviews != updated.max_concurrent_reviews
+            || summary.last_review_finished_at != updated.last_review_finished_at;
+        *summary = updated.clone();
+        if changed {
+            self.events
+                .publish(MaiProductEventKind::ProjectUpdated {
+                    project: updated.clone(),
+                })
+                .await;
+        }
+        Ok(updated)
+    }
+
+    #[cfg(test)]
     pub(super) async fn set_project_review_state(
         &self,
         project_id: ProjectId,
