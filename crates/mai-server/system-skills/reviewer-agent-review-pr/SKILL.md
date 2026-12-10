@@ -59,7 +59,7 @@ metadata:
 
 在做出代码审查判断之前，优先使用 Mai 运行时物化在 `/tmp/.mai-team/skills/system/reviewer-agent-review-pr/scripts/review_pr_helper.py` 的辅助脚本完成确定性本地步骤。该脚本无第三方依赖，也不访问网络。
 
-重要提示：将 `github_api_request` 返回的变更文件 JSON 原样保存并直接交给辅助脚本，不要在调用脚本前手工裁剪文件列表、GraphQL `nodes`/`edges` 或响应外层结构。
+重要提示：将 `github_api_request` 返回的变更文件 JSON 原样保存并直接交给辅助脚本，不要在调用脚本前手工裁剪文件列表、GraphQL `nodes`/`edges` 或响应外层结构。先检查 `outputArtifacts`；存在附件时，`output` 只是截断预览，不能直接解码或保存为完整 JSON。按最新工具声明读取完整附件字节，拼接完成后才解析并交给脚本；分页请求须取得全部页，不把单页或文本预览当完整文件列表。
 
 在 Mai 中直接使用物化后的绝对路径：
 

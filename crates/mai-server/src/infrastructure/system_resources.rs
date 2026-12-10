@@ -254,6 +254,8 @@ mod tests {
             assert!(contents.contains(field), "missing finding field {field}");
         }
         assert!(contents.contains("绝不能替换或删除任何既有行"));
+        assert!(contents.contains("先检查 `outputArtifacts`"));
+        assert!(contents.contains("不能直接解码或保存为完整 JSON"));
         assert!(contents.contains(
             "具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明"
         ));
