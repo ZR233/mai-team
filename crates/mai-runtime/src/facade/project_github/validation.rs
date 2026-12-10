@@ -17,7 +17,7 @@ pub(super) fn validate_review_comments(body: &Map<String, Value>) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn github_review_comments_rejection(response: &str, diagnostic: &str) -> bool {
+pub(super) fn github_review_validation_rejection(response: &str, diagnostic: &str) -> bool {
     let Ok(Value::Object(response)) = serde_json::from_str::<Value>(response) else {
         return false;
     };
@@ -28,12 +28,29 @@ pub(super) fn github_review_comments_rejection(response: &str, diagnostic: &str)
         return false;
     }
     let mut has_gh_error = false;
-    diagnostic.lines().any(|line| {
+    let mut found_422 = false;
+    for line in diagnostic.lines() {
         if line.starts_with("gh: ") {
             has_gh_error = true;
         }
-        has_gh_error && line.ends_with("(HTTP 422)")
-    })
+        if !has_gh_error {
+            continue;
+        }
+        let Some((_, suffix)) = line.split_once("(HTTP ") else {
+            continue;
+        };
+        let Some(status) = suffix.strip_suffix(')') else {
+            return false;
+        };
+        if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        if status != "422" {
+            return false;
+        }
+        found_422 = true;
+    }
+    found_422
 }
 
 pub(super) fn github_review_validation_failure(message: String) -> ProjectReviewFailure {
@@ -53,8 +70,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        GITHUB_REVIEW_VALIDATION_FAILED_CODE, github_review_comments_rejection,
-        github_review_validation_failure, validate_review_comments,
+        GITHUB_REVIEW_VALIDATION_FAILED_CODE, github_review_validation_failure,
+        github_review_validation_rejection, validate_review_comments,
     };
 
     #[test]
@@ -83,8 +100,11 @@ mod tests {
             "gh: Validation Failed\n\nFor 'properties/comments', {} is not an array. (HTTP 422)\n";
         let invalid_comments = r#"{"message":"Invalid request.\n\nFor 'properties/comments', {} is not an array.","status":"422"}"#;
         let validation_failed = r#"{"message":"Validation Failed","errors":[{"resource":"PullRequestReview","code":"missing_field","field":"body"}],"status":"422"}"#;
-        assert!(github_review_comments_rejection(invalid_comments, gh_422));
-        assert!(github_review_comments_rejection(validation_failed, gh_422));
+        assert!(github_review_validation_rejection(invalid_comments, gh_422));
+        assert!(github_review_validation_rejection(
+            validation_failed,
+            gh_422
+        ));
 
         let failure = github_review_validation_failure("Validation Failed".into());
         assert_eq!(
@@ -102,27 +122,39 @@ mod tests {
             )
         );
 
-        assert!(!github_review_comments_rejection(
+        assert!(!github_review_validation_rejection(
             invalid_comments,
             "gh: Validation Failed (HTTP 500)\n"
         ));
-        assert!(!github_review_comments_rejection(
+        assert!(!github_review_validation_rejection(
             invalid_comments,
             "gh: Validation Failed\n\nFor 'properties/comments', {} is not an array. (HTTP 500)\n"
         ));
-        assert!(!github_review_comments_rejection(
+        assert!(!github_review_validation_rejection(
             r#"{"message":"Validation Failed","status":"500"}"#,
             gh_422
         ));
-        assert!(!github_review_comments_rejection(
+        assert!(!github_review_validation_rejection(
             r#"{"message":"Validation Failed","status":"422"}"#,
             "connection reset"
         ));
-        assert!(!github_review_comments_rejection("not json", gh_422));
-        assert!(!github_review_comments_rejection(r#"[]"#, gh_422));
-        assert!(!github_review_comments_rejection(
+        assert!(!github_review_validation_rejection("not json", gh_422));
+        assert!(!github_review_validation_rejection(r#"[]"#, gh_422));
+        assert!(!github_review_validation_rejection(
             r#"{"message":"","status":"422"}"#,
             gh_422
+        ));
+        assert!(!github_review_validation_rejection(
+            r#"{"message":"Validation Failed"}"#,
+            gh_422
+        ));
+        assert!(!github_review_validation_rejection(
+            invalid_comments,
+            "gh: Validation Failed (HTTP 500)\nFor 'properties/comments', {} is not an array. (HTTP 422)\n"
+        ));
+        assert!(!github_review_validation_rejection(
+            invalid_comments,
+            "gh: Validation Failed (HTTP 422)\nFor 'properties/comments', {} is not an array. (HTTP 500)\n"
         ));
     }
 }
