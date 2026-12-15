@@ -82,17 +82,21 @@ async fn read_lines(
         let has_more = lines.next().transpose()?.is_some();
         let end_line = start_line + selected.len().saturating_sub(1);
         let text = selected.join("\n");
-        Ok(serde_json::json!({
+        let mut page = serde_json::json!({
             "callId": artifact.call_id,
             "artifactId": artifact.id,
             "name": artifact.name,
             "range": "lines",
             "startLine": start_line,
             "endLine": end_line,
-            "nextStartLine": has_more.then_some(end_line + 1),
             "contentHash": any_agent::context::content_hash(text.as_bytes()),
             "text": text,
-        }))
+        });
+        // Lua 的 json.null 为真值，末页必须省略游标。
+        if has_more {
+            page["nextStartLine"] = (end_line + 1).into();
+        }
+        Ok(page)
     })
     .await
     .map_err(|error| RuntimeError::InvalidInput(format!("artifact reader task failed: {error}")))?
@@ -112,18 +116,21 @@ async fn read_bytes(
         let mut bytes = Vec::with_capacity(max_bytes);
         file.take(max_bytes as u64).read_to_end(&mut bytes)?;
         let end_byte = start_byte.saturating_add(bytes.len() as u64);
-        Ok(serde_json::json!({
+        let mut page = serde_json::json!({
             "callId": artifact.call_id,
             "artifactId": artifact.id,
             "name": artifact.name,
             "range": "bytes",
             "startByte": start_byte,
             "endByteExclusive": end_byte,
-            "nextStartByte": (end_byte < total_bytes).then_some(end_byte),
             "totalBytes": total_bytes,
             "contentHash": any_agent::context::content_hash(&bytes),
             "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
-        }))
+        });
+        if end_byte < total_bytes && end_byte > start_byte {
+            page["nextStartByte"] = end_byte.into();
+        }
+        Ok(page)
     })
     .await
     .map_err(|error| RuntimeError::InvalidInput(format!("artifact reader task failed: {error}")))?
@@ -202,6 +209,39 @@ mod tests {
         assert_eq!(value["startByte"], 1);
         assert_eq!(value["endByteExclusive"], 3);
         assert_eq!(value["nextStartByte"], 3);
+    }
+
+    #[tokio::test]
+    async fn terminal_artifact_pages_omit_lua_continuations() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        std::fs::write(&path, vec![b'x'; 194942]).unwrap();
+        let mut request = input();
+        request.range = ToolArtifactRange::Bytes;
+        request.limit = Some(48000);
+        let mut offset = 0;
+        for _ in 0..5 {
+            request.offset = Some(offset);
+            let page = read_bytes(artifact(194942), path.clone(), request.clone())
+                .await
+                .unwrap();
+            offset = page["endByteExclusive"].as_u64().unwrap();
+            if offset < 194942 {
+                assert_eq!(page.get("nextStartByte"), Some(&serde_json::json!(offset)));
+            } else {
+                assert_eq!(page.get("nextStartByte"), None);
+            }
+        }
+        assert_eq!(offset, 194942);
+        request.offset = Some(offset);
+        let empty = read_bytes(artifact(194942), path.clone(), request)
+            .await
+            .unwrap();
+        let lines = read_lines(artifact(194942), path, input()).await.unwrap();
+        assert_eq!(
+            (empty.get("nextStartByte"), lines.get("nextStartLine")),
+            (None, None)
+        );
     }
 
     #[test]
