@@ -653,6 +653,8 @@ mod tests {
         ProjectReviewWorkerOps, ReviewStateUpdate, repair_project_review_ownership,
     };
 
+    mod heartbeat_budget;
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ReviewStateSnapshot {
         status: ProjectReviewStatus,
@@ -684,6 +686,7 @@ mod tests {
         cancelled_turns: Arc<Mutex<Vec<(Uuid, TurnId)>>>,
         deleted_agents: Arc<Mutex<Vec<Uuid>>>,
         delete_agent_errors: Arc<Mutex<Vec<String>>>,
+        heartbeat_probe: Option<tokio::sync::mpsc::UnboundedSender<()>>,
         attempt_gate: Option<tokio::sync::mpsc::UnboundedSender<(u64, String)>>,
     }
 
@@ -710,6 +713,7 @@ mod tests {
                 cancelled_turns: Arc::new(Mutex::new(Vec::new())),
                 deleted_agents: Arc::new(Mutex::new(Vec::new())),
                 delete_agent_errors: Arc::new(Mutex::new(Vec::new())),
+                heartbeat_probe: None,
                 attempt_gate: None,
             }
         }
@@ -1210,6 +1214,15 @@ mod tests {
             _updated_at: chrono::DateTime<chrono::Utc>,
             _lease_expires_at: chrono::DateTime<chrono::Utc>,
         ) -> crate::Result<bool> {
+            if let Some(probe) = &self.heartbeat_probe {
+                probe.send(()).unwrap();
+                return Err(crate::RuntimeError::Store(mai_store::StoreError::Sqlite(
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ),
+                )));
+            }
             Ok(true)
         }
 

@@ -17,7 +17,7 @@ pub(super) async fn run_claimed_project_review_job(
     job: ProjectReviewJobSummary,
     owner: String,
 ) -> Result<bool> {
-    with_review_heartbeat(ops, job.id, owner.clone(), |cancel| {
+    with_review_heartbeat(ops, job.id, job.lease_expires_at, owner.clone(), |cancel| {
         execute_claim(ops, job, owner, cancel)
     })
     .await
@@ -26,6 +26,7 @@ pub(super) async fn run_claimed_project_review_job(
 async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
     ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
     job_id: uuid::Uuid,
+    lease_expires_at: Option<chrono::DateTime<Utc>>,
     owner: String,
     execute: impl FnOnce(CancellationToken) -> F,
 ) -> Result<bool> {
@@ -37,6 +38,7 @@ async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
         ops.ops.clone(),
         ops.project_id,
         job_id,
+        lease_expires_at,
         owner,
         heartbeat_cancel.clone(),
         attempt_cancel.clone(),

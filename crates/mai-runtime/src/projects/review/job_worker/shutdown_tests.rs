@@ -375,43 +375,51 @@ async fn review_shutdown_drains_real_sdk_turn_and_tool_before_releasing_lease() 
         // 装配阶段已由夹具完成；生产心跳、等待、取消、SQLite 归档和项目 JoinHandle 均真实执行。
         let task = tokio::spawn(async move {
             let runtime = &context.ops;
-            with_review_heartbeat(&context, job_id, owner.clone(), |cancel| async move {
-                match ProjectReviewCycleOps::wait_agent_turn(runtime, reviewer, &identity, &cancel)
+            with_review_heartbeat(
+                &context,
+                job_id,
+                claim.lease_expires_at,
+                owner.clone(),
+                |cancel| async move {
+                    match ProjectReviewCycleOps::wait_agent_turn(
+                        runtime, reviewer, &identity, &cancel,
+                    )
                     .await
-                {
-                    Err(RuntimeError::TurnCancelled) => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => panic!("夹具轮只能由停服取消"),
-                }
-                ProjectReviewCycleOps::finish_project_review_run(
-                    runtime,
-                    FinishReviewRun {
-                        run_id,
-                        project_id,
-                        reviewer_agent_id: Some(reviewer),
-                        status: ProjectReviewRunStatus::Interrupted,
-                        outcome: None,
-                        review_event: None,
-                        pr: Some(1),
-                        summary_text: None,
-                        error: None,
-                        failure: None,
-                    },
-                )
-                .await?;
-                let mut archived = st
-                    .load_project_review_job(project_id, job_id)
-                    .await?
-                    .unwrap();
-                archived.status = ProjectReviewJobStatus::RetryWaiting;
-                archived.active_run_id = None;
-                archived.lease_owner = None;
-                archived.lease_expires_at = None;
-                archived.next_attempt_at = Some(Utc::now() + TimeDelta::hours(1));
-                archived.updated_at = Utc::now();
-                assert!(st.save_claimed_project_review_job(archived, owner).await?);
-                Ok(true)
-            })
+                    {
+                        Err(RuntimeError::TurnCancelled) => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => panic!("夹具轮只能由停服取消"),
+                    }
+                    ProjectReviewCycleOps::finish_project_review_run(
+                        runtime,
+                        FinishReviewRun {
+                            run_id,
+                            project_id,
+                            reviewer_agent_id: Some(reviewer),
+                            status: ProjectReviewRunStatus::Interrupted,
+                            outcome: None,
+                            review_event: None,
+                            pr: Some(1),
+                            summary_text: None,
+                            error: None,
+                            failure: None,
+                        },
+                    )
+                    .await?;
+                    let mut archived = st
+                        .load_project_review_job(project_id, job_id)
+                        .await?
+                        .unwrap();
+                    archived.status = ProjectReviewJobStatus::RetryWaiting;
+                    archived.active_run_id = None;
+                    archived.lease_owner = None;
+                    archived.lease_expires_at = None;
+                    archived.next_attempt_at = Some(Utc::now() + TimeDelta::hours(1));
+                    archived.updated_at = Utc::now();
+                    assert!(st.save_claimed_project_review_job(archived, owner).await?);
+                    Ok(true)
+                },
+            )
             .await?;
             Ok(())
         });
