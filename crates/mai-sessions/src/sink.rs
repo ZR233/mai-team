@@ -411,7 +411,10 @@ impl HistorySink for Sink {
                 "History 写端队列已满".into(),
             )));
         }
-        let bytes = export.effect.encode().map_err(cold_error)?.content().len() as u64;
+        // SDK 缓存编码测量，重试时不会再次序列化整批内容。队列还须计入快照持有的索引。
+        let bytes = export
+            .retained_bytes()
+            .ok_or_else(|| cold_error(SessionStoreError::Invalid("无法测量历史提交大小".into())))?;
         let claim = export
             .output_claim
             .as_ref()

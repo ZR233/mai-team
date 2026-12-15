@@ -208,7 +208,9 @@ function ReviewAttemptActivity({ projectId, attempt }: { projectId: string; atte
   return <section aria-label="Attempt activity" className="flex flex-col gap-4 border-t pt-4">
     <h4 className="text-sm font-medium">Attempt activity</h4>
     {detail.data && <>
-      {detail.data.history_status === "not_started"
+      {detail.data.history_status === "unavailable"
+        ? <p className="text-sm text-muted-foreground">会话历史不可用。审查结果和提交状态以任务记录为准。</p>
+        : detail.data.history_status === "not_started"
         ? <p className="text-sm text-muted-foreground">该输入已受理，但尚未启动对应 Turn 就已结束；没有生成执行历史。</p>
         : <ReviewTimeline projectId={projectId} run={detail.data} />}
       <ReviewConclusion run={detail.data} />
@@ -220,7 +222,26 @@ function ReviewAttemptActivity({ projectId, attempt }: { projectId: string; atte
 
 function ReviewBillingDetails({ billing, loading, error, hasNext, loadNext, loadingNext }: { billing: ReviewInferenceBilling[]; loading: boolean; error: Error | null; hasNext: boolean; loadNext(): void; loadingNext: boolean }) {
   if (!billing.length && !loading && !error && !hasNext) return null
-  return <section aria-label="Model call diagnostics" className="rounded-lg border bg-muted/20 p-3"><div className="flex items-center justify-between gap-3"><h4 className="text-sm font-medium">Model call diagnostics</h4>{hasNext && <Button type="button" variant="outline" size="sm" onClick={loadNext} disabled={loadingNext}>{loadingNext ? "Loading…" : "Load older"}</Button>}</div>{loading && <p className="mt-3 text-xs text-muted-foreground">Loading model calls…</p>}{error && <p className="mt-3 text-xs text-destructive">Unable to load model call diagnostics: {error.message}</p>}{billing.length > 0 && <div className="mt-3 flex flex-col gap-2">{billing.map((record) => <BillingRow key={`${record.effectSequence}-${record.attemptId}`} record={record} />)}</div>}</section>
+  return <section aria-label="Model call diagnostics" className="rounded-lg border bg-muted/20 p-3"><div className="flex items-center justify-between gap-3"><h4 className="text-sm font-medium">Model call diagnostics</h4>{hasNext && <Button type="button" variant="outline" size="sm" onClick={loadNext} disabled={loadingNext}>{loadingNext ? "Loading…" : "Load older"}</Button>}</div>
+    <ModelTiming records={billing} partial={hasNext} />
+    {loading && <p className="mt-3 text-xs text-muted-foreground">Loading model calls…</p>}{error && <p className="mt-3 text-xs text-destructive">Unable to load model call diagnostics: {error.message}</p>}{billing.length > 0 && <div className="mt-3 flex flex-col gap-2">{billing.map((record) => <BillingRow key={`${record.effectSequence}-${record.attemptId}`} record={record} />)}</div>}</section>
+}
+
+function ModelTiming({ records, partial }: { records: ReviewInferenceBilling[]; partial: boolean }) {
+  const timings = records.flatMap(({ billing }) => billing.timing ? [billing.timing] : [])
+  if (!timings.length) return null
+  function sum(field: "ttftMillis" | "decodeMillis" | "totalMillis") {
+    if (timings.some((value) => value[field] == null)) return "—"
+    return (timings.reduce((total, value) => total + (value[field] ?? 0), 0) / 1000).toFixed(1) + " s"
+  }
+  return <div className="mt-3">
+    <p className="text-xs text-muted-foreground">{partial ? "已加载记录" : "本轮记录"}中 {timings.length} / {records.length} 次模型调用有计时，按调用累计</p>
+    <dl className="mt-2 grid grid-cols-3 gap-px overflow-hidden rounded-md bg-border">
+      <Metric label="模型响应" value={sum("totalMillis")} />
+      <Metric label="等待首字" value={sum("ttftMillis")} />
+      <Metric label="生成内容" value={sum("decodeMillis")} />
+    </dl>
+  </div>
 }
 
 function BillingRow({ record }: { record: ReviewInferenceBilling }) {

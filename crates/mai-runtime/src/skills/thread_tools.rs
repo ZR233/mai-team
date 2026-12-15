@@ -319,7 +319,7 @@ mod tests {
             tool_ids.sort_unstable();
             assert_eq!(
                 tool_ids,
-                ["discover_tools", "end_turn", "run_code", "task", "wait"]
+                ["api", "return_control_now", "run_code", "task", "wait"]
             );
             let tool_calls = std::mem::take(&mut self.0);
             Ok(PreparedModelCall::new(async move {

@@ -139,7 +139,7 @@ test("Review 设置读取已保存值，保存后持久化并在重载后读回"
   await page.getByLabel("Reviewer instructions").fill("")
   await expect(page.getByText("Unsaved changes")).toBeVisible()
   await save.click()
-  await expect(page.getByText("Review settings saved").nth(1)).toBeVisible()
+  await expect(page.getByText("Review settings saved")).toBeVisible()
   expect(patchBodies[1]).toEqual({ auto_review_enabled: true, max_concurrent_reviews: 4, reviewer_extra_prompt: "" })
   await expect(save).toBeDisabled()
   await page.reload()

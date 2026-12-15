@@ -7,14 +7,13 @@ use host::{Binding, Host, HostResources};
 use any_agent::{
     binding::{BindingError, ToolCallPolicy, prepare_registration, tool_input_text},
     context::{ContextContent, OpaquePayload, ResourceAccess},
-    control::ProgramTiming,
     model::ToolPresentationContract,
     tool::{
         ToolOutput,
         opaque::{CallContext, Registration, ToolError},
     },
 };
-use pl_agent_tool::{InputFormat, Tool, ToolDefinition};
+use pl_agent_tool::{Tool, ToolDefinition};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -22,22 +21,11 @@ use std::{
 use tokio::sync::watch;
 
 use super::command::MaiDockerBackend;
-use any_agent::control::discover_tools::EXTERNAL_MCP_PREFIX;
+use any_agent::control::api::binding_kind;
 use pl_tool::{command::CommandProcessManager, execution_domain::ThreadExecutionDomains};
-use pl_tool_lua::{BindingKind, TOOL_RUN_CODE, ValidatedRunCodeInput};
+use pl_tool_lua::{TOOL_RUN_CODE, ValidatedRunCodeInput};
 
 pub const PRESENTATION_CONTRACT: &str = "builtin.run_code@3";
-
-/// The same binding classification drives execution and discovery guidance.
-fn binding_kind(definition: &ToolDefinition) -> BindingKind {
-    match definition.input() {
-        InputFormat::JsonSchema(_) if definition.name().starts_with(EXTERNAL_MCP_PREFIX) => {
-            BindingKind::McpJson
-        }
-        InputFormat::JsonSchema(_) => BindingKind::JsonValue,
-        InputFormat::Text | InputFormat::Grammar { .. } => BindingKind::Text,
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct MaiLuaTool {
@@ -45,15 +33,6 @@ pub(crate) struct MaiLuaTool {
     processes: process::ProcessBackend,
 }
 impl MaiLuaTool {
-    /// Pure pre-registration validation for the Thread Owner.
-    pub fn validate_input(input: &OpaquePayload) -> Result<ProgramTiming, ToolError> {
-        let validated = validated_input(input)?;
-        Ok(ProgramTiming {
-            wake_interval: validated.wake_interval(),
-            timeout: validated.timeout(),
-        })
-    }
-
     pub(crate) fn new(
         processes: Arc<CommandProcessManager<MaiDockerBackend>>,
         domains: Arc<ThreadExecutionDomains<MaiDockerBackend>>,
@@ -74,7 +53,7 @@ impl MaiLuaTool {
             prepared
                 .attach(pl_agent_tool::ToolHandle::new(self))
                 .with_presentation_contract(ToolPresentationContract::new(PRESENTATION_CONTRACT)),
-            Self::validate_input,
+            pl_tool::lua::LuaTool::validate_input,
         )?)
     }
 }
@@ -170,6 +149,21 @@ impl Tool for MaiLuaTool {
         );
         let result = progress::drive(program, previews, &tasks).await;
         scope.cancel();
+        if context.cancellation.is_cancelled()
+            || !matches!(&result, Ok(output) if output.error.is_none())
+        {
+            let abandoned = std::mem::take(
+                &mut resources
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .open_inputs,
+            );
+            for (pid, domain) in abandoned {
+                if let Err(error) = tasks.cancel_process(&pid, domain.as_deref()).await {
+                    tracing::warn!(%pid, %error, "取消未交付的交互命令失败");
+                }
+            }
+        }
         tasks.drain_nested().await.map_err(ToolError::new)?;
         let result = result.map_err(ToolError::new)?;
         let (text, truncated) = selected_text(&result, tasks.current_task_id());

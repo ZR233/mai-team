@@ -221,6 +221,21 @@ fn resource_cleanup_backoff_secs(attempt_count: u32) -> i64 {
     }
 }
 
+async fn drain_batches<F: Future<Output = Result<usize>> + Send>(
+    size: usize,
+    mut prune: impl FnMut() -> F,
+) -> Result<usize> {
+    let mut total = 0;
+    loop {
+        let removed = prune().await?;
+        total += removed;
+        if removed < size {
+            return Ok(total);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 pub(crate) async fn cleanup_project_review_history(
     ops: &impl ProjectReviewCleanupOps,
 ) -> Result<()> {
@@ -229,55 +244,38 @@ pub(crate) async fn cleanup_project_review_history(
     let retention = ops.retention_config().await;
     let batch_size = retention.cleanup_batch_size;
     let review_cutoff = now - TimeDelta::days(retention.review_history_days);
-    let mut removed_sessions = 0;
-    loop {
-        let removed = ops
-            .prune_retired_agent_sessions_before(review_cutoff, batch_size)
-            .await?;
-        removed_sessions += removed;
-        if removed < batch_size {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let mut removed_jobs = 0;
-    loop {
-        let removed = ops
-            .prune_project_review_jobs_before(review_cutoff, batch_size)
-            .await?;
-        removed_jobs += removed;
-        if removed < batch_size {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let mut removed_orphan_runs = 0;
-    loop {
-        let removed = ops
-            .prune_orphan_project_review_runs_before(review_cutoff, batch_size)
-            .await?;
-        removed_orphan_runs += removed;
-        if removed < batch_size {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let removed_sessions = drain_batches(batch_size, || {
+        ops.prune_retired_agent_sessions_before(review_cutoff, batch_size)
+    })
+    .await?;
+    let removed_jobs = drain_batches(batch_size, || {
+        ops.prune_project_review_jobs_before(review_cutoff, batch_size)
+    })
+    .await?;
+    let removed_orphan_runs = drain_batches(batch_size, || {
+        ops.prune_orphan_project_review_runs_before(review_cutoff, batch_size)
+    })
+    .await?;
     let product_event_cutoff = now - TimeDelta::days(retention.product_events_days);
-    let removed_events = ops
-        .prune_product_events_before(product_event_cutoff, batch_size)
-        .await?;
-    let removed_events_by_limit = ops
-        .prune_product_events_to_limit(PROJECT_REVIEW_PRODUCT_EVENT_LIMIT, batch_size)
-        .await?;
-    let removed_logs = ops
-        .prune_agent_logs_before(now - TimeDelta::days(retention.agent_logs_days), batch_size)
-        .await?;
-    let removed_traces = ops
-        .prune_tool_traces_before(
+    let removed_events = drain_batches(batch_size, || {
+        ops.prune_product_events_before(product_event_cutoff, batch_size)
+    })
+    .await?;
+    let removed_events_by_limit = drain_batches(batch_size, || {
+        ops.prune_product_events_to_limit(PROJECT_REVIEW_PRODUCT_EVENT_LIMIT, batch_size)
+    })
+    .await?;
+    let removed_logs = drain_batches(batch_size, || {
+        ops.prune_agent_logs_before(now - TimeDelta::days(retention.agent_logs_days), batch_size)
+    })
+    .await?;
+    let removed_traces = drain_batches(batch_size, || {
+        ops.prune_tool_traces_before(
             now - TimeDelta::days(retention.tool_traces_days),
             batch_size,
         )
-        .await?;
+    })
+    .await?;
     let tool_output_cutoff: std::time::SystemTime =
         (now - TimeDelta::days(retention.tool_output_days)).into();
     let mut removed_tool_outputs = 0;

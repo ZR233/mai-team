@@ -390,7 +390,7 @@ async fn corrupt_new_state_and_unrelated_sqlite_are_rejected_without_touching_le
 }
 
 #[tokio::test]
-async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_billing() {
+async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billing() {
     let root = tempfile::tempdir().unwrap();
     let stores = SessionStores::new(root.path().to_owned());
     let id = AgentId::new_v4();
@@ -448,8 +448,8 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         .unwrap(),
     };
     let receipt: InferenceBillingRecord = serde_json::from_value(receipt).unwrap();
-    let commit = HistoryExport {
-        effect: Arc::new(ThreadEffectBatch {
+    let commit = HistoryExport::new(
+        Arc::new(ThreadEffectBatch {
             thread_id: id.to_string(),
             sequence: 1,
             tasks: vec![task.clone()].into(),
@@ -458,12 +458,12 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
             turn: Some(turn.clone()),
             ..Default::default()
         }),
-        state: ThreadSnapshot {
+        ThreadSnapshot {
             commit_sequence: 1,
             ..Default::default()
         },
-        output_claim: None,
-    };
+        None,
+    );
     let fault = Connection::open(paths.archive()).unwrap();
     fault.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert!(archive::append(&paths, epoch, 0, &commit).is_err());
@@ -474,8 +474,8 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
     fault.execute_batch("ROLLBACK").unwrap();
     drop(fault);
     archive::append(&paths, epoch, 0, &commit).unwrap();
-    let repair = HistoryExport {
-        effect: Arc::new(ThreadEffectBatch {
+    let repair = HistoryExport::new(
+        Arc::new(ThreadEffectBatch {
             thread_id: id.to_string(),
             sequence: 2,
             delivery_repairs: vec![OutputRepair {
@@ -485,12 +485,12 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
             .into(),
             ..Default::default()
         }),
-        state: ThreadSnapshot {
+        ThreadSnapshot {
             commit_sequence: 2,
             ..Default::default()
         },
-        output_claim: None,
-    };
+        None,
+    );
     archive::append(&paths, epoch, 0, &repair).unwrap();
     let later = TurnRecord {
         turn_id: "later-turn".into(),
@@ -501,19 +501,19 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         &paths,
         epoch,
         0,
-        &HistoryExport {
-            effect: Arc::new(ThreadEffectBatch {
+        &HistoryExport::new(
+            Arc::new(ThreadEffectBatch {
                 thread_id: id.to_string(),
                 sequence: 3,
                 turn: Some(later.clone()),
                 ..Default::default()
             }),
-            state: ThreadSnapshot {
+            ThreadSnapshot {
                 commit_sequence: 3,
                 ..Default::default()
             },
-            output_claim: None,
-        },
+            None,
+        ),
     )
     .unwrap();
     drop(lock);
@@ -551,7 +551,6 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
         None
     );
     drop(reader);
-    assert!(stores.delete(id).await.unwrap());
     assert_eq!(
         stores.billing(id).await.unwrap().as_slice(),
         std::slice::from_ref(&receipt)
@@ -588,6 +587,16 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_preserve_bil
                 before: None,
                 limit: 1,
             })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stores.delete(id).await.unwrap());
+    assert!(!stores.delete(id).await.unwrap());
+    assert!(stores.billing(id).await.unwrap().is_empty());
+    assert!(
+        stores
+            .billing_page(BillingQuery::default())
             .await
             .unwrap()
             .is_empty()

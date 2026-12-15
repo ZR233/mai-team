@@ -256,9 +256,9 @@ mod tests {
         assert!(contents.contains("绝不能替换或删除任何既有行"));
         assert!(contents.contains("先检查 `outputArtifacts`"));
         assert!(contents.contains("不能直接解码或保存为完整 JSON"));
-        assert!(contents.contains(
-            "具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明"
-        ));
+        assert!(
+            contents.contains("具体工具参数、补丁格式和有界分页示例通过 `api` 读取当前 SDK 声明")
+        );
         assert!(contents.contains("绝不要维护进度清单"));
         assert!(contents.contains("绝不要原地修改旧记录块"));
         assert!(contents.contains("通读整份发现台账"));

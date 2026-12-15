@@ -204,22 +204,11 @@ impl AgentRuntime {
                 .billing_for_input(agent_id, &input_id, before_sequence, limit)
                 .await
                 .map_err(RuntimeError::from),
-            projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => {
-                let page = self
-                    .session_history
-                    .billing_for_turn(agent_id, &turn_id, before_sequence, limit)
-                    .await
-                    .map_err(RuntimeError::from)?;
-                if !page.records.is_empty() || before_sequence.is_some() {
-                    return Ok(page);
-                }
-                // 旧格式：turn 列里存的是受理输入。只有按输入真能查到记录时才回退，
-                // 新续跑轮两条查询都为空即如实返回空页，不伪造身份。
-                self.session_history
-                    .billing_for_input(agent_id, &turn_id, before_sequence, limit)
-                    .await
-                    .map_err(RuntimeError::from)
-            }
+            projects::review::identity::ReviewTurnIdentity::Turn(turn_id) => self
+                .session_history
+                .billing_for_turn(agent_id, &turn_id, before_sequence, limit)
+                .await
+                .map_err(RuntimeError::from),
         }
     }
 

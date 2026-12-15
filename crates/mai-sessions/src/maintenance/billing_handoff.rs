@@ -3,7 +3,7 @@ use std::{
     fmt::Write as _,
     fs::{self, File},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use any_agent::model::InferenceBillingRecord;

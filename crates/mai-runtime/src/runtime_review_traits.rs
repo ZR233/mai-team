@@ -50,23 +50,23 @@ impl projects::review::cleanup::ProjectReviewCleanupOps for Arc<AgentRuntime> {
             .store
             .expired_agent_sessions(cutoff, batch_size)
             .await?;
-        for id in &ids {
-            if self.resident_thread(*id).is_some() {
-                return Err(RuntimeError::InvalidInput(format!(
-                    "retired Agent `{id}` still has a resident Thread"
-                )));
+        let mut completed = 0;
+        for id in ids {
+            if self.resident_thread(id).is_some() {
+                tracing::warn!(%id, "已退休会话仍在运行，保留删除收据");
+                continue;
             }
-            self.session_history.delete(*id).await.map_err(|error| {
-                RuntimeError::InvalidInput(format!(
-                    "could not delete PL session for retired Agent `{id}`: {error}"
-                ))
-            })?;
+            if let Err(error) = self.session_history.delete(id).await {
+                tracing::warn!(%id, %error, "会话仍被占用或删除失败，下次继续清理");
+                continue;
+            }
             self.deps
                 .store
-                .complete_agent_session_retirement(*id)
+                .complete_agent_session_retirement(id)
                 .await?;
+            completed += 1;
         }
-        Ok(ids.len())
+        Ok(completed)
     }
 
     async fn prune_project_review_jobs_before(

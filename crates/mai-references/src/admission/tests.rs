@@ -19,8 +19,10 @@ use tokio::{
 
 async fn install_controls(host: &AgentHost) {
     host.register_tools(vec![
-        any_agent::control::discover_tools::register().unwrap(),
+        any_agent::control::api::register().unwrap(),
         any_agent::control::task_control::register().unwrap(),
+        any_agent::control::wait::register().unwrap(),
+        any_agent::control::return_control_now::register().unwrap(),
         pl_tool::lua::LuaTool::new().registration().unwrap(),
     ])
     .await

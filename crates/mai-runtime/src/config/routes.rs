@@ -103,6 +103,7 @@ fn check_available(
     })?;
     let reason = match availability {
         ModelRouteAvailability::Available => return Ok(()),
+        ModelRouteAvailability::AccountDisabled { .. } => "the account is disabled",
         ModelRouteAvailability::ModelUnavailable { .. } => "the model is absent from the catalog",
         ModelRouteAvailability::ModelDisabled { .. } => "the model is disabled",
         ModelRouteAvailability::TypeUnsupported { .. } => "the model cannot run text requests",

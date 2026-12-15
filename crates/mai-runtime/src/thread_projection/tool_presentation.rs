@@ -59,7 +59,7 @@ pub(crate) fn describe_tool(tool: &str, arguments: &str) -> ToolPresentationMeta
                 summary,
             }
         }
-        "discover_tools" => ToolPresentationMeta {
+        "api" => ToolPresentationMeta {
             category: ToolCategory::Search,
             title: "查找工具".into(),
             summary: extract_string(decoded.as_ref(), &["query", "name"])
@@ -114,10 +114,13 @@ pub(crate) fn describe_tool(tool: &str, arguments: &str) -> ToolPresentationMeta
         "read_tool_artifact" => ToolPresentationMeta {
             category: ToolCategory::Note,
             title: "读取产物".into(),
-            summary: extract_string(decoded.as_ref(), &["artifactId", "artifact_id", "path", "id"])
-                .map(|value| single_line(value.trim()).0)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "读取工具输出产物".into()),
+            summary: extract_string(
+                decoded.as_ref(),
+                &["artifactId", "artifact_id", "path", "id"],
+            )
+            .map(|value| single_line(value.trim()).0)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "读取工具输出产物".into()),
         },
         "github_api_request" => ToolPresentationMeta {
             category: ToolCategory::Git,
@@ -202,7 +205,7 @@ pub(super) fn summary(tool: &str, arguments: &str) -> (String, bool) {
             }
         }
         "apply_patch" => ("应用文件补丁".into(), false),
-        "discover_tools" => ("查找授权工具".into(), false),
+        "api" => ("查找授权工具".into(), false),
         "task" => ("查看或控制 Lua 程序".into(), false),
         "skills_list" => ("列出技能".into(), false),
         "skill_view" => ("读取技能".into(), false),
@@ -329,7 +332,10 @@ mod tests {
 
     #[test]
     fn describe_tool_extracts_command_patch_and_lua_preview() {
-        let exec = describe_tool("exec", r#"{"command":"cargo test -p mai-runtime\necho ok"}"#);
+        let exec = describe_tool(
+            "exec",
+            r#"{"command":"cargo test -p mai-runtime\necho ok"}"#,
+        );
         assert_eq!(exec.category, ToolCategory::Terminal);
         assert_eq!(exec.title, "运行命令");
         assert_eq!(exec.summary, "cargo test -p mai-runtime");

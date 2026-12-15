@@ -35,6 +35,7 @@ pub(super) struct HostResources {
     pub(super) content: Vec<ContextContent>,
     pub(super) has_non_text: bool,
     pub(super) has_spawned_process: bool,
+    pub(super) open_inputs: BTreeMap<String, Option<String>>,
 }
 
 impl Host {
@@ -80,6 +81,17 @@ impl pl_tool_lua::ToolHost for Host {
         arguments: String,
     ) -> Result<Option<serde_json::Value>, pl_tool_lua::CallFailure> {
         let binding = self.bindings.get(&name).ok_or("unknown program tool")?;
+        // 进程只有在 Program 正常交付句柄后才可跨调用保留输入管道。
+        let interactive = if name == "exec" && matches!(binding.execution, ExecutionMode::Spawned) {
+            let input = pl_tool_command::exec::parse_and_validate_exec_input(&arguments)
+                .map_err(|e| e.to_string())?;
+            input
+                .as_input()
+                .interactive
+                .then(|| input.as_input().domain.clone())
+        } else {
+            None
+        };
         let arguments = match binding.kind {
             BindingKind::Text => OpaquePayload::text(arguments),
             BindingKind::JsonValue | BindingKind::McpJson => {
@@ -93,10 +105,14 @@ impl pl_tool_lua::ToolHost for Host {
                     .spawn_nested(binding.id.clone(), arguments)
                     .await
                     .map_err(thread_failure)?;
-                self.resources
+                let mut resources = self
+                    .resources
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .has_spawned_process = true;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                resources.has_spawned_process = true;
+                if let Some(domain) = interactive {
+                    resources.open_inputs.insert(receipt.id.clone(), domain);
+                }
                 return Ok(Some(serde_json::Value::String(receipt.id)));
             }
             ExecutionMode::Awaited => {}

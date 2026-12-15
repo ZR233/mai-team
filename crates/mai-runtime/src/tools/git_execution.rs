@@ -17,7 +17,7 @@ use std::time::Duration;
 use mai_docker::{DockerClient, SidecarParams};
 use mai_protocol::{AgentId, ReferenceErrorCode};
 use mai_references::{AgentEnvironmentLease, ReferenceError};
-use pl_tool_git::{GIT_TOKEN_ENV, GitCommand, GitCommandOutput, GitExecutor};
+use mai_workspace_git::{GIT_TOKEN_ENV, GitCommand, GitCommandOutput, GitExecutor};
 use shell_words::quote;
 
 use crate::turn::container::ensure_lease_active;
@@ -356,7 +356,7 @@ fn sidecar_git_command(
              export GIT_ASKPASS=\"$askpass\"\n\
              export GIT_TERMINAL_PROMPT=0\n\
              {git_command}",
-            pl_tool_git::git_askpass_script()
+            mai_workspace_git::git_askpass_script()
         ),
     }
 }

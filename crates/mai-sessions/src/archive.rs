@@ -249,11 +249,7 @@ pub(super) fn history(paths: &Paths, query: HistoryQuery) -> Result<HistoryPage>
         Ok(HistoryEvent {
             cursor: event.cursor,
             runtime_epoch: event.runtime_epoch,
-            export: Arc::new(HistoryExport {
-                effect: event.effect,
-                state,
-                output_claim: None,
-            }),
+            export: Arc::new(HistoryExport::new(event.effect, state, None)),
         })
     })
 }
@@ -300,11 +296,7 @@ pub(super) fn latest_export(paths: &Paths) -> Result<Option<LatestExport>> {
         cursor,
         durable_through: cursor,
         runtime_epoch: epoch.parse()?,
-        export: Arc::new(HistoryExport {
-            effect: Arc::new(effect),
-            state,
-            output_claim: None,
-        }),
+        export: Arc::new(HistoryExport::new(Arc::new(effect), state, None)),
     }))
 }
 

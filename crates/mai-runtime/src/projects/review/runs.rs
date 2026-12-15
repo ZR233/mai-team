@@ -172,7 +172,7 @@ pub(crate) async fn finish_expired_project_review_run(
 #[derive(Clone, Copy)]
 enum ReviewRunFinalizationMode {
     ActiveAttempt,
-    ExpiredOwnedAttempt,
+    ExpiredOwnedAttempt(chrono::DateTime<chrono::Utc>),
     ExpiredRecovery,
 }
 
@@ -210,7 +210,7 @@ async fn finish_project_review_run_at(
     };
     // 旧格式只认归档证据：turn 列存旧受理输入时，按 turn 查不到、按该值当输入能查到。
     // input_id 为空本身不是证据——新续跑行同样为空。
-    let mut isolate_legacy =
+    let isolate_legacy =
         existing.summary.history_status == ProjectReviewHistoryStatus::PlV2Archived;
     if !matches!(mode, ReviewRunFinalizationMode::ActiveAttempt)
         && !isolate_legacy
@@ -225,13 +225,12 @@ async fn finish_project_review_run_at(
         )
         .await
     {
-        isolate_legacy = true;
         snapshot_result = Ok(archived);
     }
     let mut diagnostic = None;
     let mut snapshot = match snapshot_result {
         Ok(snapshot) => snapshot,
-        Err(error) if isolate_legacy && permanent_history_error(&error) => {
+        Err(error) if permanent_history_error(&error) => {
             diagnostic = Some(format!("规范 Thread 历史不可恢复：{error}"));
             ReviewRunSnapshot::default()
         }
@@ -240,20 +239,16 @@ async fn finish_project_review_run_at(
     if reviewer_agent_id.is_some() && identity.is_some() && snapshot.history.is_none() {
         let never_started = snapshot.history_status == ProjectReviewHistoryStatus::NotStarted;
         if !never_started || request.status == ProjectReviewRunStatus::Succeeded {
-            if !isolate_legacy {
-                return Err(mai_store::StoreError::DataIntegrity(format!(
-                    "review run {} cannot finish without canonical Thread history",
-                    request.run_id
-                ))
-                .into());
-            }
-            diagnostic.get_or_insert_with(|| "规范 Thread 历史缺失，旧审查记录已隔离".into());
+            // 已确认的业务结果与可丢弃的会话历史分别持久化，收据仍由原事务校验。
+            diagnostic.get_or_insert_with(|| "未取得完整的审查会话历史".into());
         }
     }
     let error = if let Some(diagnostic) = diagnostic {
         tracing::warn!(project_id = %request.project_id, run_id = %request.run_id, %diagnostic,
-            "旧 Review Run 无法恢复规范历史；保留 GitHub 提交事实");
-        snapshot.usage = existing.summary.usage.clone();
+            "审查历史不可用，按已确认的执行结果结束审查");
+        if snapshot.usage == RuntimeUsageSnapshot::default() {
+            snapshot.usage = existing.summary.usage.clone();
+        }
         snapshot.history_status =
             if existing.summary.history_status == ProjectReviewHistoryStatus::PlV2Archived {
                 ProjectReviewHistoryStatus::PlV2Archived
@@ -299,8 +294,10 @@ async fn finish_project_review_run_at(
         history: snapshot.history,
     };
     match mode {
-        ReviewRunFinalizationMode::ActiveAttempt
-        | ReviewRunFinalizationMode::ExpiredOwnedAttempt => {
+        ReviewRunFinalizationMode::ExpiredOwnedAttempt(at) => {
+            store.finish_expired_owned_review_run(&detail, at).await?;
+        }
+        ReviewRunFinalizationMode::ActiveAttempt => {
             store.finish_project_review_run(&detail).await?;
         }
         ReviewRunFinalizationMode::ExpiredRecovery => {
@@ -373,7 +370,7 @@ pub(crate) async fn recover_expired_terminal_project_review_runs(
             &job,
             run,
             job.finished_at.unwrap_or(recovered_at),
-            ReviewRunFinalizationMode::ExpiredOwnedAttempt,
+            ReviewRunFinalizationMode::ExpiredOwnedAttempt(recovered_at),
         )
         .await;
         recovered += count_recovered_run(result, run_id)?;
@@ -504,7 +501,7 @@ pub(crate) async fn archive_expired_project_review_runs(
                 failure: run.failure,
             },
             recovered_at,
-            ReviewRunFinalizationMode::ExpiredOwnedAttempt,
+            ReviewRunFinalizationMode::ExpiredOwnedAttempt(recovered_at),
         )
         .await;
         archived += count_recovered_run(result, run.id)?;
@@ -568,6 +565,7 @@ mod tests {
             reason: "同 PR 接管测试".into(),
         });
         same_pr.next_attempt_at = Some(Utc::now() - TimeDelta::seconds(1));
+        let replacement_id = same_pr.id;
         store.enqueue_project_review_job(same_pr).await.unwrap();
         let next = new_project_review_job(NewProjectReviewJob {
             project_id,
@@ -585,20 +583,28 @@ mod tests {
         let missing_history = FixedSnapshotSource {
             snapshot: ReviewRunSnapshot::default(),
         };
-        // input_id 为空且历史缺失的行无法证明是旧格式：如实报错供调查，
-        // 不再降级为 Unavailable 隔离，也不把 turn 列的值回填成受理输入。
+        // 缺失历史不能推断旧输入身份，也不能阻止同一 PR 接管。
         let recovery =
             recover_expired_terminal_project_review_runs(&store, &missing_history, project_id, now)
-                .await;
-        assert_eq!(0, recovery.expect("坏 Run 不能使整个恢复批次失败"));
-        let untouched = store
+                .await
+                .unwrap();
+        assert_eq!(1, recovery);
+        let finished = store
             .load_project_review_run(project_id, legacy.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (untouched.summary.finished_at, untouched.summary.input_id),
-            (None, None)
+            (
+                true,
+                None,
+                mai_protocol::ProjectReviewHistoryStatus::Unavailable
+            ),
+            (
+                finished.summary.finished_at.is_some(),
+                finished.summary.input_id,
+                finished.summary.history_status
+            )
         );
         store
             .recover_expired_project_review_jobs(project_id, now)
@@ -618,7 +624,7 @@ mod tests {
             ),
             (
                 ProjectReviewJobStatus::Succeeded,
-                Some(legacy.id),
+                None,
                 already_submitted.submission_intent,
                 already_submitted.submission_receipt
             )
@@ -633,7 +639,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claimed.id, next.id);
+        assert_eq!(claimed.id, replacement_id);
     }
 
     async fn receipted_attempt(
@@ -767,7 +773,8 @@ mod tests {
             "review_run_id": job.id, "name": "审查夹具", "resource": {"state":"ready"},
             "model": "fixture", "provider_id": "fixture", "provider_name": "fixture",
             "docker_image": "unused", "created_at": Utc::now(), "updated_at": Utc::now()
-        })).unwrap();
+        }))
+        .unwrap();
         store.insert_agent(&reviewer, None).await.unwrap();
     }
 
@@ -999,7 +1006,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submitted_recovery_without_thread_history_retains_job_ownership() {
+    async fn submitted_recovery_without_thread_history_releases_job_ownership() {
         let (_directory, store) = test_store().await;
         let (job, run, _history) = receipted_attempt(&store, 2098).await;
         let source = FixedSnapshotSource {
@@ -1015,21 +1022,39 @@ mod tests {
         )
         .await
         .expect("无法归档不应阻塞恢复批次");
-        assert_eq!(0, recovered);
-        let unfinished = store
+        assert_eq!(1, recovered);
+        let finished = store
             .load_project_review_run(run.project_id, run.id)
             .await
-            .expect("load unfinished run")
-            .expect("unfinished run");
-        assert_eq!(None, unfinished.summary.finished_at);
-        assert_eq!(None, unfinished.history);
-        let retained_job = store
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                ProjectReviewRunStatus::Succeeded,
+                mai_protocol::ProjectReviewHistoryStatus::Unavailable,
+                true,
+                None
+            ),
+            (
+                finished.summary.status,
+                finished.summary.history_status,
+                finished.summary.finished_at.is_some(),
+                finished.history
+            )
+        );
+        let saved = store
             .load_project_review_job(job.project_id, job.id)
             .await
-            .expect("load retained job")
-            .expect("retained job");
-        assert_eq!(Some(run.id), retained_job.active_run_id);
-        assert!(retained_job.lease_owner.is_some());
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (None, None, None),
+            (
+                saved.active_run_id,
+                saved.lease_owner,
+                saved.lease_expires_at
+            )
+        );
     }
 
     #[tokio::test]

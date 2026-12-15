@@ -12,6 +12,7 @@ use crate::{MaiStore, Result, StoreError, u64_to_i64};
 #[derive(Clone, Copy)]
 enum ReviewRunFinalizationMode {
     ActiveAttempt,
+    ExpiredOwnedAttempt(DateTime<Utc>),
     ExpiredRecovery,
 }
 
@@ -357,6 +358,19 @@ impl MaiStore {
             .await
     }
 
+    /// 回收仍由过期租约指向的轮次，事务内重新核对租约，业务完成时间不变。
+    pub async fn finish_expired_owned_review_run(
+        &self,
+        run: &ProjectReviewRunDetail,
+        recovered_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.finish_project_review_run_with_mode(
+            run,
+            ReviewRunFinalizationMode::ExpiredOwnedAttempt(recovered_at),
+        )
+        .await
+    }
+
     /// 归档已经失去 Job 指针且 lease 失效的遗留 Run。
     ///
     /// 该入口只用于启动恢复；若 Job 已指向另一个 Run 或仍持有有效 lease，操作会失败。
@@ -419,6 +433,10 @@ impl MaiStore {
                         transaction.commit()?;
                         return Ok(());
                     }
+                    let lease_cutoff = match mode {
+                        ReviewRunFinalizationMode::ExpiredOwnedAttempt(at) => at,
+                        ReviewRunFinalizationMode::ActiveAttempt | ReviewRunFinalizationMode::ExpiredRecovery => finished_at,
+                    };
                     let terminal_job = if let Some(job_id) = run.summary.job_id {
                         let job = load_job(&transaction, job_id)?
                             .ok_or_else(|| {
@@ -429,6 +447,10 @@ impl MaiStore {
                             })?
                             .into_summary()?;
                         let owns_run = job.active_run_id == Some(run.summary.id);
+                        if matches!(mode, ReviewRunFinalizationMode::ExpiredOwnedAttempt(_))
+                            && job.lease_expires_at.is_some_and(|expiry| expiry > lease_cutoff) {
+                            return Err(StoreError::DataIntegrity(format!("审查任务 {job_id} 已续租，放弃旧恢复请求")));
+                        }
                         if !owns_run {
                             let detached_recovery_is_safe = matches!(
                                 mode,
@@ -486,7 +508,7 @@ impl MaiStore {
                               lease_owner=CASE WHEN julianday(lease_expires_at)>julianday(?2) THEN lease_owner END,
                               lease_expires_at=CASE WHEN julianday(lease_expires_at)>julianday(?2) THEN lease_expires_at END
                              WHERE id=?1",
-                            params![job_id.to_string(), finished_at.to_rfc3339()],
+                            params![job_id.to_string(), lease_cutoff.to_rfc3339()],
                         )?;
                     }
                     transaction.commit()?;

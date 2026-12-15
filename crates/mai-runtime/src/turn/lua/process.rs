@@ -206,12 +206,18 @@ impl ProcessBackend {
                     .await
                     .map_err(backend_error)?,
             )?,
-            ProcessCall::Close { pid, domain } => encode(
-                processes
+            ProcessCall::Close { pid, domain } => {
+                let closed = processes
                     .close(&pid, 0, domain.as_deref(), host.cancellation.clone())
                     .await
-                    .map_err(backend_error)?,
-            )?,
+                    .map_err(backend_error)?;
+                host.resources
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .open_inputs
+                    .remove(&pid);
+                encode(closed)?
+            }
         };
         Ok(ProcessOutput::new(value))
     }

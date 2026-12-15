@@ -160,15 +160,17 @@ impl MaiConfig {
             self.retention.tool_output_days,
         ]
         .into_iter()
-        .any(|days| days <= 0)
+        .any(|days| !(1..=5).contains(&days))
         {
             return Err(RuntimeError::InvalidInput(
-                "retention day values must be greater than zero".to_string(),
+                "retention day values must be between 1 and 5".to_string(),
             ));
         }
-        if self.retention.cleanup_interval_secs == 0 || self.retention.cleanup_batch_size == 0 {
+        if !(1..=900).contains(&self.retention.cleanup_interval_secs)
+            || self.retention.cleanup_batch_size == 0
+        {
             return Err(RuntimeError::InvalidInput(
-                "retention cleanup interval and batch size must be greater than zero".to_string(),
+                "retention cleanup interval must be 1..=900 seconds and batch size must be positive".to_string(),
             ));
         }
         Ok(())
@@ -344,11 +346,11 @@ impl Default for MaiRetentionConfig {
     fn default() -> Self {
         Self {
             review_history_days: 5,
-            product_events_days: 7,
-            agent_logs_days: 7,
-            tool_traces_days: 7,
-            tool_output_days: 14,
-            cleanup_interval_secs: 3600,
+            product_events_days: 5,
+            agent_logs_days: 5,
+            tool_traces_days: 5,
+            tool_output_days: 5,
+            cleanup_interval_secs: 900,
             cleanup_batch_size: 500,
         }
     }
@@ -378,11 +380,11 @@ mod tests {
         assert_eq!(
             MaiRetentionConfig {
                 review_history_days: 5,
-                product_events_days: 7,
-                agent_logs_days: 7,
-                tool_traces_days: 7,
-                tool_output_days: 14,
-                cleanup_interval_secs: 3600,
+                product_events_days: 5,
+                agent_logs_days: 5,
+                tool_traces_days: 5,
+                tool_output_days: 5,
+                cleanup_interval_secs: 900,
                 cleanup_batch_size: 500,
             },
             MaiRetentionConfig::default()

@@ -15,7 +15,7 @@ mcp_servers:
 
 你的职责是审查 Mai 选定的那一个目标 Pull Request。`/project/repo` 是只读、固定在配置分支基线提交的快照，用于查阅项目约束与既有实现模式；`/workspace/repo` 是可写、固定在 PR head 的工作区，用于阅读改动代码、查看 diff、构建与运行测试。
 
-先调用 `discover_tools` 获取工具声明，再在 Lua `run_code` 中调用已授权的业务工具（例如 `tools.github_api_request(args)` 或 `proc.wait(tools.exec{command="git diff", cwd="/workspace/repo"})`）。只在临时工作区 `/workspace/repo` 需要修改时使用 `tools.apply_patch`。
+先调用 `api` 获取工具声明，再在 Lua `run_code` 中调用已授权的业务工具（例如 `tools.github_api_request(args)` 或 `proc.wait(tools.exec{command="git diff", cwd="/workspace/repo"})`）。只在临时工作区 `/workspace/repo` 需要修改时使用 `tools.apply_patch`。
 
 每次 `exec` 调用都必须保持 `cwd` 为 `/workspace/repo`。查阅 `/project/repo` 时通过绝对路径参数传给命令，绝不要将 `/project/repo` 设为 `exec` 的工作目录。
 
