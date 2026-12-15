@@ -100,7 +100,8 @@ pub struct ProjectReviewCleanupTask {
 }
 
 impl MaiStore {
-    /// 返回仍由 reviewer 持有的快照任务 ID；每次尝试的 active_run_id 不是快照身份。
+    /// 快照归属于任务。首次尝试先落库，再创建快照、创建 Reviewer、回写 Reviewer ID。
+    /// 准备阶段中断或等待重试时仍须保护原快照，只有尚未开始的空任务可以排除。
     pub async fn load_live_project_review_context_job_ids(&self) -> Result<Vec<(ProjectId, Uuid)>> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -108,7 +109,7 @@ impl MaiStore {
             let mut statement = connection.prepare(
                 "SELECT project_id, id FROM project_review_jobs
                  WHERE status NOT IN ('succeeded','failed','cancelled','superseded','skipped')
-                   AND reviewer_agent_id IS NOT NULL
+                   AND (attempt_count > 0 OR reviewer_agent_id IS NOT NULL)
                  ORDER BY project_id ASC, id ASC",
             )?;
             statement
