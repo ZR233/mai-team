@@ -26,7 +26,7 @@ export function ReviewDiscoveryCard({ snapshot, loading, error, onRetry }: Revie
   return <Card size="sm" aria-label="PR discovery status">
     <CardHeader className="gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <CardTitle className="flex items-center gap-2"><Radar className="size-4 text-muted-foreground" aria-hidden />PR discovery</CardTitle>
+        <CardTitle className="flex items-center gap-2"><Radar className="size-4 text-muted-foreground" aria-hidden />PR discovery · Last scan results</CardTitle>
         {snapshot && <Badge variant={snapshot.state === "backoff" || snapshot.state === "partial" ? "destructive" : "secondary"}>{stateLabels[snapshot.state]}</Badge>}
       </div>
 
@@ -40,13 +40,13 @@ export function ReviewDiscoveryCard({ snapshot, loading, error, onRetry }: Revie
           <DiscoveryMetric label="Next scan" value={snapshot.next_scan_at ? formatReviewDate(snapshot.next_scan_at) : "—"} />
           <DiscoveryMetric label="Scanned" value={snapshot.scanned} />
           <DiscoveryMetric label="Eligible" value={snapshot.eligible} />
-          <DiscoveryMetric label="Queued" value={snapshot.queued} />
-          <DiscoveryMetric label="Deduped" value={snapshot.deduped} />
+          <DiscoveryMetric label="Newly queued" value={snapshot.queued} />
+          <DiscoveryMetric label="Already scheduled" value={snapshot.deduped} />
           <DiscoveryMetric label="CI watched" value={snapshot.watched} />
           <DiscoveryMetric label="Closed" value={snapshot.closed} />
           <DiscoveryMetric label="Draft" value={snapshot.draft} />
           <DiscoveryMetric label="Already reviewed" value={snapshot.already_reviewed} />
-          <DiscoveryMetric label="Suppressed" value={snapshot.suppressed} />
+          <DiscoveryMetric label="Not scheduled" value={snapshot.suppressed} />
         </dl>
         {snapshot.errors > 0 && <p className="text-xs text-muted-foreground">{snapshot.errors} candidate {snapshot.errors === 1 ? "error" : "errors"}; other candidates were still processed.</p>}
         {snapshot.last_error && <p className="whitespace-pre-wrap rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">{snapshot.last_error}</p>}

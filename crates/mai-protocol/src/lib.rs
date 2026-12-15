@@ -739,6 +739,10 @@ pub struct ProjectReviewJobDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ProjectPullRequestReviewStatusSummary {
+    pub waiting_ci: usize,
+    pub queued: usize,
+    pub preparing: usize,
+    pub running: usize,
     pub active: usize,
     pub succeeded: usize,
     pub skipped: usize,
@@ -767,9 +771,21 @@ pub enum ProjectPullRequestLifecycleState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectReviewProgress {
+    LatestJob(Box<ProjectReviewJobSummary>),
+    WaitingCi {
+        head_sha: String,
+        since: DateTime<Utc>,
+        next_check_at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectPullRequestReviewSummary {
     pub pr: u64,
-    pub latest_job: ProjectReviewJobSummary,
+    #[serde(flatten)]
+    pub progress: ProjectReviewProgress,
     pub history_count: usize,
     #[serde(default)]
     pub lifecycle_state: ProjectPullRequestLifecycleState,
@@ -782,6 +798,12 @@ pub struct ProjectPullRequestStateRefreshSummary {
     pub checked: usize,
     pub newly_merged: usize,
     pub newly_closed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingReviewCheck {
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -84,3 +84,27 @@ async fn pending_legacy_status_skips_reviews_and_commit_requests() {
     );
     assert!(ops.responses.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn check_details_include_pending_runs_beyond_first_page() {
+    let ops = FakeEligibilityOps::new(vec![
+        (
+            "/repos/owner/repo/commits/current/check-runs?per_page=100".into(),
+            json!({"total_count":101,"check_runs":vec![json!({"status":"completed"});100]}),
+        ),
+        (
+            "/repos/owner/repo/commits/current/check-runs?per_page=100&page=2".into(),
+            json!({"total_count":101,"check_runs":[{"name":"Board","status":"queued"}]}),
+        ),
+    ]);
+    assert_eq!(
+        vec![mai_protocol::PendingReviewCheck {
+            name: "Board".into(),
+            status: "queued".into()
+        }],
+        pending_checks(&ops, Uuid::new_v4(), "current")
+            .await
+            .unwrap()
+    );
+    assert!(ops.responses.lock().await.is_empty());
+}

@@ -182,6 +182,10 @@ export interface ReviewJobDetail extends ReviewJobSummary {
 }
 
 export interface PullRequestReviewStatusSummary {
+  waiting_ci: number
+  queued: number
+  preparing: number
+  running: number
   active: number
   succeeded: number
   skipped: number
@@ -208,13 +212,21 @@ export interface ProjectReviewDiscoverySnapshot {
   last_error?: string | null
 }
 
-export interface PullRequestReviewSummary {
+export interface ReviewCiWait {
+  head_sha: string
+  since: string
+  next_check_at: string
+}
+
+export type PullRequestReviewSummary = {
   pr: number
-  latest_job: ReviewJobSummary
   history_count: number
   lifecycle_state: "open" | "merged" | "closed"
   state_changed_at?: string | null
-}
+} & (
+  | { latest_job: ReviewJobSummary; waiting_ci?: never }
+  | { waiting_ci: ReviewCiWait; latest_job?: never }
+)
 
 export interface PullRequestStateRefreshSummary {
   checked: number

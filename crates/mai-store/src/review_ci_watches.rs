@@ -23,8 +23,11 @@ impl MaiStore {
     pub async fn upsert_project_review_ci_watch(&self, watch: ProjectReviewCiWatch) -> Result<()> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            let connection = open_ci_watch_connection(&path)?;
-            upsert_project_review_ci_watch_on_connection(&connection, &watch)?;
+            let mut connection = open_ci_watch_connection(&path)?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            upsert_project_review_ci_watch_on_connection(&tx, &watch)?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -143,10 +146,11 @@ impl MaiStore {
     ) -> Result<bool> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            let connection = open_ci_watch_connection(&path)?;
-            Ok(connection.execute(
+            let mut connection = open_ci_watch_connection(&path)?;
+            let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed=tx.execute(
                 "UPDATE project_review_ci_watches
-                 SET head_sha = ?1, next_check_at = ?2, updated_at = ?3
+                 SET head_sha = ?1, next_check_at = ?2, updated_at = ?3, created_at = ?3, delivery_id=NULL
                  WHERE id = ?4 AND head_sha = ?5",
                 params![
                     head_sha,
@@ -155,7 +159,12 @@ impl MaiStore {
                     ci_watch_id(project_id, pr),
                     expected_head_sha,
                 ],
-            )? == 1)
+            )? == 1;
+            if !changed || !crate::review_jobs::accept_pending_head(&tx,project_id,pr,&head_sha,updated_at,updated_at)? {
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
         })
         .await
         .map_err(|error| {
@@ -225,8 +234,18 @@ impl MaiStore {
 pub(crate) fn upsert_project_review_ci_watch_on_connection(
     connection: &Connection,
     watch: &ProjectReviewCiWatch,
-) -> Result<()> {
+) -> Result<bool> {
     let id = ci_watch_id(watch.project_id, watch.pr);
+    if !crate::review_jobs::accept_pending_head(
+        connection,
+        watch.project_id,
+        watch.pr,
+        &watch.head_sha,
+        watch.created_at,
+        watch.updated_at,
+    )? {
+        return Ok(false);
+    }
     connection.execute(
         "INSERT INTO project_review_ci_watches (
             id, project_id, pr, head_sha, delivery_id, reason,
@@ -246,6 +265,7 @@ pub(crate) fn upsert_project_review_ci_watch_on_connection(
                     THEN excluded.reason
                 ELSE project_review_ci_watches.reason
             END,
+            created_at = CASE WHEN project_review_ci_watches.head_sha != excluded.head_sha THEN excluded.created_at ELSE project_review_ci_watches.created_at END,
             head_sha = excluded.head_sha,
             next_check_at = CASE
                 WHEN project_review_ci_watches.head_sha != excluded.head_sha
@@ -269,7 +289,7 @@ pub(crate) fn upsert_project_review_ci_watch_on_connection(
             watch.updated_at.to_rfc3339(),
         ],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn ci_watch_from_row(

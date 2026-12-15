@@ -22,3 +22,9 @@ export function formatReviewDuration(startedAt: string, finishedAt?: string | nu
   const minutes = Math.floor(seconds / 60)
   return minutes < 60 ? `${minutes}m ${seconds % 60}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
+
+export function checkTime(value: string) {
+  const date = new Date(value)
+  if (date.getTime() <= Date.now()) return "Recheck due"
+  return "Recheck at " + date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+}

@@ -64,10 +64,10 @@ Reviewer 提示词在 PATCH 中缺省表示不修改，空字符串表示清空�
   `Ignored`。
 - 手动重新审查遇到同一 PR 的活跃 Job 时直接返回该 Job，不访问 GitHub、也不创建重复 generation。
 - 历史 Job 已终止时，手动重新审查可以创建新 Job。
-- discovery 遇到同一 head 的 `Failed` Job 时不创建新 generation：只要原 Job 仍有尝试预算且
+- 扫描和直接通过准入的 Webhook 遇到同一 head 的 `Failed` Job 时不创建新 generation：只要原 Job 仍有尝试预算且
   没有未解决的 `SubmissionIntent`，就在批量事务内把原 Job 恢复为 `Queued`，清除已删除的
-  Reviewer 所有权并继续递增原 `attempt_count`。尝试预算耗尽或提交结果仍有歧义时才计为
-  suppressed；新 head、Webhook 新事件和手动重新审查不受此规则影响。
+  Reviewer 所有权并继续递增原 `attempt_count`。永久失败、尝试预算耗尽或提交结果仍有歧义时计为
+  suppressed。新 head 和手动重新审查不受此规则影响。
 - `pull_request` webhook 单 PR eligibility 读取失败时不写内存队列，由 relay
   的失败确认机制重投；当前事件仅因 CI 尚未完成而不满足 eligibility 时，按
   `project + PR` 持久化 CI watch。相同 PR 的后续 delivery 更新同一 watch，新
@@ -82,6 +82,18 @@ server 启动后每分钟最多复核 10 条到期的 CI watch，按项目交错
 check-run 已确认 CI 在运行时省略旧式状态、Review 历史和提交时间请求。
 CI 仍运行时通过 head CAS 延期。同 head 的重复信号保留原检查时间，GitHub 限流时保存服务端的
 等待时间。变为合格时通过同一个 PR 单活事务入队并删除 watch，当前 head 已审查时也删除 watch。
+
+## 等待 CI 与审查队列
+
+每个 PR 在列表中只有一行。当前提交仍有检查未结束时，显示等待起点、下次复查时间和提交号。
+等待 CI 不占审查名额，也不创建审查历史。打开详情才读取该提交的未完成检查，旧提交的审查保留在历史中。
+列表统计和分页来自同一次数据库读取，最近一次扫描的统计单独显示。
+
+收到新提交且 CI 仍未结束时，保存观察记录和将旧任务标为已替代在同一事务完成。
+旧任务无法继续正常续租，执行器通常在下一次心跳（间隔 15 秒）感知并取消工作。
+已有提交意图但没有回执的任务仍需核对提交结果。重复观察同一提交不取消其任务。
+扫描和 Webhook 在读取 GitHub 前记录时间，避免迟到的结果覆盖随后收到的其他提交。
+已有观察记录时，检查完成事件交给定时复查统一处理，避免每个检查单独发起整轮查询。
 
 ## Discovery 契约
 

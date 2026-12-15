@@ -18,6 +18,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
 
+import { ReviewCiDetails } from "./review-ci-details"
 import { ReviewConclusion } from "./review-conclusion"
 import { ReviewTimeline } from "./review-timeline"
 import { formatReviewDate, formatReviewDuration, pullRequestUrl, shortSha } from "./review-formatters"
@@ -40,7 +41,7 @@ export function ReviewJobDetails({ projectId, repository, review, onClose, onRer
   const mobile = useIsMobile()
   const [historyPage, setHistoryPage] = useState(1)
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
-  const history = useQuery(projectPullRequestReviewHistoryQuery(projectId, review?.pr ?? 0, historyPage, HISTORY_PAGE_SIZE))
+  const history = useQuery(projectPullRequestReviewHistoryQuery(projectId, review?.history_count ? review.pr : 0, historyPage, HISTORY_PAGE_SIZE))
   const selectedItem = history.data?.items.find((item) => item.job.id === selectedJobId) ?? null
   const detail = useQuery(projectReviewJobQuery(projectId, selectedItem && selectedItem.job.attempt_count > 0 ? selectedItem.job.id : null))
 
@@ -67,7 +68,10 @@ export function ReviewJobDetails({ projectId, repository, review, onClose, onRer
   const lifecycleDescription = lifecycleState === "merged"
     ? "This PR is merged. Retained Review history remains unchanged."
     : "This PR is currently closed. Retained Review history remains unchanged."
-  const content = <>{!reviewable && <Alert className="mx-0 mb-4"><CircleAlert /><AlertTitle>Pull request {lifecycleState}</AlertTitle><AlertDescription>{lifecycleDescription}</AlertDescription></Alert>}<ReviewDetailsContent
+  const content = <>
+    {review?.waiting_ci && <ReviewCiDetails projectId={projectId} repository={repository} pr={review.pr} wait={review.waiting_ci} />}
+    {review?.waiting_ci && review.history_count > 0 && <h3 className="mb-3 text-sm font-medium">Earlier review records</h3>}
+    {!reviewable && <Alert className="mx-0 mb-4"><CircleAlert /><AlertTitle>Pull request {lifecycleState}</AlertTitle><AlertDescription>{lifecycleDescription}</AlertDescription></Alert>}{review?.history_count ? <ReviewDetailsContent
     projectId={projectId}
     history={history}
     historyPage={historyPage}
@@ -79,8 +83,8 @@ export function ReviewJobDetails({ projectId, repository, review, onClose, onRer
     detailLoading={detail.isLoading}
     detailError={detail.error}
     retryDetail={() => void detail.refetch()}
-  /></>
-  const actions = <ReviewDetailActions pr={review?.pr} repository={repository} reviewable={reviewable} onRereview={onRereview} pending={pending} />
+  /> : null}</>
+  const actions = <ReviewDetailActions pr={review?.pr} repository={repository} reviewable={reviewable && !review?.waiting_ci} onRereview={onRereview} pending={pending} />
   if (mobile) return <Drawer open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><DrawerContent aria-describedby={undefined} className="max-h-[92svh]! overflow-hidden"><DrawerHeader className="shrink-0"><DrawerTitle>Pull request review · PR #{review?.pr ?? "—"}</DrawerTitle></DrawerHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><DrawerFooter className="shrink-0 border-t bg-background">{actions}</DrawerFooter></DrawerContent></Drawer>
   return <Sheet open={Boolean(review)} onOpenChange={(open: boolean) => { if (!open) onClose() }}><SheetContent aria-describedby={undefined} className="w-full! sm:max-w-2xl!"><SheetHeader><SheetTitle>Pull request review · PR #{review?.pr ?? "—"}</SheetTitle></SheetHeader><ScrollArea className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden px-4 [&_[data-slot=scroll-area-viewport]>div]:!block">{content}</ScrollArea><SheetFooter>{actions}</SheetFooter></SheetContent></Sheet>
 }
