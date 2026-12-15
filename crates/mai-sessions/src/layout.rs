@@ -18,6 +18,7 @@ pub(super) const LAYOUT: &str = "any-agent-v1";
 pub(super) struct Paths {
     pub id: AgentId,
     pub layout: PathBuf,
+    pub billing_writer: std::sync::Arc<crate::billing::LedgerWriter>,
 }
 
 impl Paths {

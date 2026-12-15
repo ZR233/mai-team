@@ -80,6 +80,33 @@ impl Default for BillingQuery {
     }
 }
 
+/// 同一会话目录下，结算、输入索引和过期清理共用一个写入端。只在阻塞线程内取锁。
+#[derive(Debug, Default)]
+pub(super) struct LedgerWriter(std::sync::Mutex<Option<rusqlite::Connection>>);
+
+impl LedgerWriter {
+    fn commit(
+        &self,
+        path: &Path,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut writer = self.0.lock().expect("计费写入端");
+        let mut db = match writer.take() {
+            Some(db) => db,
+            None => FORMAT.create(path)?,
+        };
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        write(&tx)?;
+        tx.commit()?;
+        *writer = Some(db);
+        Ok(())
+    }
+
+    pub(super) fn close(&self) {
+        self.0.lock().expect("计费写入端").take();
+    }
+}
+
 pub(super) fn record(
     paths: &Paths,
     turn_input: Option<(&str, &str)>,
@@ -88,64 +115,64 @@ pub(super) fn record(
     if records.is_empty() && turn_input.is_none() {
         return Ok(());
     }
-    let mut db = FORMAT.create(&paths.ledger())?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let identity = paths.id.to_string();
-    if let Some((turn_id, input_id)) = turn_input {
-        let changed = tx.execute(
-            "INSERT INTO turn_inputs VALUES (?1, ?2, ?3)
+    paths.billing_writer.commit(&paths.ledger(), |tx| {
+        let identity = paths.id.to_string();
+        if let Some((turn_id, input_id)) = turn_input {
+            let changed = tx.execute(
+                "INSERT INTO turn_inputs VALUES (?1, ?2, ?3)
              ON CONFLICT(agent_id, turn_id) DO UPDATE SET input_id=excluded.input_id
              WHERE turn_inputs.input_id=excluded.input_id",
-            params![identity, turn_id, input_id],
-        )?;
-        if changed == 0 {
-            return Err(SessionStoreError::Invalid(format!(
-                "SDK 轮次 {turn_id} 的输入归属发生变化"
-            )));
-        }
-    }
-    if !records.is_empty() {
-        tx.execute_batch(CURSOR_TABLE)?;
-    }
-    for (turn_id, record) in records {
-        let original = tx
-            .query_row(
-                "SELECT agent_id, turn_id, record FROM ledger WHERE inference_id=?1",
-                [&record.inference_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((agent, original_turn, bytes)) = original {
-            let previous: InferenceBillingRecord = serde_json::from_slice(&bytes)?;
-            if previous != *record || agent != identity || original_turn.as_deref() != *turn_id {
+                params![identity, turn_id, input_id],
+            )?;
+            if changed == 0 {
                 return Err(SessionStoreError::Invalid(format!(
-                    "计费身份 {} 对应了不同的原始记录",
-                    record.inference_id
+                    "SDK 轮次 {turn_id} 的输入归属发生变化"
                 )));
             }
-        } else {
-            tx.execute(
-                "INSERT INTO ledger(cursor, inference_id, agent_id, turn_id, record)
+        }
+        if !records.is_empty() {
+            tx.execute_batch(CURSOR_TABLE)?;
+        }
+        for (turn_id, record) in records {
+            let original = tx
+                .query_row(
+                    "SELECT agent_id, turn_id, record FROM ledger WHERE inference_id=?1",
+                    [&record.inference_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((agent, original_turn, bytes)) = original {
+                let previous: InferenceBillingRecord = serde_json::from_slice(&bytes)?;
+                if previous != *record || agent != identity || original_turn.as_deref() != *turn_id
+                {
+                    return Err(SessionStoreError::Invalid(format!(
+                        "计费身份 {} 对应了不同的原始记录",
+                        record.inference_id
+                    )));
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO ledger(cursor, inference_id, agent_id, turn_id, record)
                  VALUES (MAX(COALESCE((SELECT MAX(cursor) FROM ledger),0),
                              COALESCE((SELECT high FROM retired_cursor WHERE singleton=1),0))+1,
                          ?1, ?2, ?3, ?4)",
-                params![
-                    record.inference_id,
-                    identity,
-                    turn_id,
-                    serde_json::to_vec(record)?
-                ],
-            )?;
+                    params![
+                        record.inference_id,
+                        identity,
+                        turn_id,
+                        serde_json::to_vec(record)?
+                    ],
+                )?;
+            }
         }
-    }
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 // 保留单个全局游标水位，清除最新记录后也不能重用已发布的分页游标。
@@ -157,19 +184,18 @@ pub(super) fn expire(paths: &Paths) -> Result<()> {
     if !crate::layout::regular_file_exists(&paths.ledger())? {
         return Ok(());
     }
-    let mut db = FORMAT.write(&paths.ledger())?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(CURSOR_TABLE)?;
-    tx.execute(
-        "INSERT INTO retired_cursor VALUES (1, COALESCE((SELECT MAX(cursor) FROM ledger),0))
+    paths.billing_writer.commit(&paths.ledger(), |tx| {
+        tx.execute_batch(CURSOR_TABLE)?;
+        tx.execute(
+            "INSERT INTO retired_cursor VALUES (1, COALESCE((SELECT MAX(cursor) FROM ledger),0))
                 ON CONFLICT(singleton) DO UPDATE SET high=MAX(high,excluded.high)",
-        [],
-    )?;
-    let id = paths.id.to_string();
-    tx.execute("DELETE FROM turn_inputs WHERE agent_id=?1", [&id])?;
-    tx.execute("DELETE FROM ledger WHERE agent_id=?1", [&id])?;
-    tx.commit()?;
-    Ok(())
+            [],
+        )?;
+        let id = paths.id.to_string();
+        tx.execute("DELETE FROM turn_inputs WHERE agent_id=?1", [&id])?;
+        tx.execute("DELETE FROM ledger WHERE agent_id=?1", [&id])?;
+        Ok(())
+    })
 }
 
 pub(super) fn page(layout: &Path, query: BillingQuery) -> Result<Vec<BillingEntry>> {

@@ -28,6 +28,7 @@ fn paths(root: &Path, id: AgentId) -> Paths {
     Paths {
         id,
         layout: root.join(LAYOUT),
+        billing_writer: Default::default(),
     }
 }
 
