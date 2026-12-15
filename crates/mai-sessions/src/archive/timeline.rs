@@ -224,6 +224,7 @@ mod tests {
         let paths = Paths {
             id: Uuid::new_v4(),
             layout: root.path().to_owned(),
+            billing_writer: Default::default(),
         };
         std::fs::create_dir_all(paths.agent()).unwrap();
         let mut db = FORMAT.create(&paths.archive()).unwrap();

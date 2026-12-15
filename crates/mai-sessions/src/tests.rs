@@ -28,6 +28,7 @@ fn paths(root: &Path, id: AgentId) -> Paths {
     Paths {
         id,
         layout: root.join(LAYOUT),
+        billing_writer: Default::default(),
     }
 }
 
@@ -209,7 +210,11 @@ async fn cancelled_cold_query_keeps_its_lease_until_sqlite_returns() {
     assert!(query.await.unwrap_err().is_cancelled());
 
     let deleting = Arc::clone(&stores);
-    let mut deletion = tokio::spawn(async move { deleting.delete(id).await });
+    let mut deletion = tokio::spawn(async move {
+        deleting
+            .delete(id, crate::SessionRemoval::ExpiredSession)
+            .await
+    });
     assert!(
         timeout(Duration::from_millis(30), &mut deletion)
             .await
@@ -385,7 +390,12 @@ async fn corrupt_new_state_and_unrelated_sqlite_are_rejected_without_touching_le
         stores.history(id, HistoryQuery::default()).await,
         Err(SessionStoreError::Invalid(_))
     ));
-    assert!(stores.delete(id).await.unwrap());
+    assert!(
+        stores
+            .delete(id, crate::SessionRemoval::ExpiredSession)
+            .await
+            .unwrap()
+    );
     assert_eq!(fs::read(old).unwrap(), b"old session backup sentinel");
 }
 
@@ -464,16 +474,17 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billi
         },
         None,
     );
+    let mut db = None;
     let fault = Connection::open(paths.archive()).unwrap();
     fault.execute_batch("BEGIN IMMEDIATE").unwrap();
-    assert!(archive::append(&paths, epoch, 0, &commit).is_err());
+    assert!(archive::append(&mut db, &paths, epoch, 0, &commit).is_err());
     assert_eq!(
         stores.billing(id).await.unwrap().as_slice(),
         std::slice::from_ref(&receipt)
     );
     fault.execute_batch("ROLLBACK").unwrap();
     drop(fault);
-    archive::append(&paths, epoch, 0, &commit).unwrap();
+    archive::append(&mut db, &paths, epoch, 0, &commit).unwrap();
     let repair = HistoryExport::new(
         Arc::new(ThreadEffectBatch {
             thread_id: id.to_string(),
@@ -491,13 +502,14 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billi
         },
         None,
     );
-    archive::append(&paths, epoch, 0, &repair).unwrap();
+    archive::append(&mut db, &paths, epoch, 0, &repair).unwrap();
     let later = TurnRecord {
         turn_id: "later-turn".into(),
         input_id: Some("later-input".into()),
         ..turn.clone()
     };
     archive::append(
+        &mut db,
         &paths,
         epoch,
         0,
@@ -516,6 +528,7 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billi
         ),
     )
     .unwrap();
+    drop(db);
     drop(lock);
 
     let result = stores.tool_task(id, &task.call_id).await.unwrap().unwrap();
@@ -591,8 +604,26 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billi
             .unwrap()
             .is_empty()
     );
-    assert!(stores.delete(id).await.unwrap());
-    assert!(!stores.delete(id).await.unwrap());
+    assert!(
+        stores
+            .delete(id, crate::SessionRemoval::ArchivedExecution)
+            .await
+            .unwrap()
+    );
+    assert!(!paths.agent().exists());
+    assert_eq!(stores.billing(id).await.unwrap().len(), 1);
+    assert!(
+        !stores
+            .delete(id, crate::SessionRemoval::ExpiredSession)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stores
+            .delete(id, crate::SessionRemoval::ExpiredSession)
+            .await
+            .unwrap()
+    );
     assert!(stores.billing(id).await.unwrap().is_empty());
     assert!(
         stores
@@ -601,4 +632,27 @@ async fn durable_indexes_find_original_tool_resources_and_turns_and_expire_billi
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn archive_writer_keeps_wal_open_across_commits_until_lease_close() {
+    let root = tempfile::tempdir().unwrap();
+    let stores = SessionStores::new(root.path().to_owned());
+    let id = AgentId::new_v4();
+    let (lease, agent) = start(&stores, id).await;
+    let wal = paths(root.path(), id)
+        .archive()
+        .with_extension("sqlite3-wal");
+    for message in ["first", "second"] {
+        send(&agent, message).await;
+        lease.flush_history().await.unwrap();
+        assert!(
+            wal.is_file(),
+            "独占写端存活时不应在每次提交后关闭最后一个连接"
+        );
+        let page = stores.history(id, HistoryQuery::default()).await.unwrap();
+        assert!(page.durable_through > 0);
+    }
+    lease.close().await.unwrap();
+    assert!(!wal.exists(), "释放写租约前应关闭归档连接");
 }

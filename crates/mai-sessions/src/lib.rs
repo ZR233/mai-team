@@ -32,6 +32,13 @@ pub use lease::{CurrentReceipt, SessionLease};
 pub use read::{DurableSubscription, SessionReadLease};
 pub use recovery::SavedRecovery;
 
+/// 宿主在业务归档完成和保留到期时分别释放的数据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionRemoval {
+    ArchivedExecution,
+    ExpiredSession,
+}
+
 /// 与宿主集成的存储协议版本。SDK 的 Current schema 版本由 SDK 自行验证。
 pub const SESSION_API_VERSION: u32 = 1;
 

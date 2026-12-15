@@ -302,6 +302,7 @@ impl Writer {
                 worker.await?;
             }
             let _reads = state.history.reads.write().await;
+            state.history.close_archive().await?;
         }
         *binding = None;
         self.lock.lock().expect("会话写锁").take();

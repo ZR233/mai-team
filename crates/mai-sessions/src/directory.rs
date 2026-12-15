@@ -31,6 +31,7 @@ use crate::{
 #[derive(Debug)]
 pub struct SessionStores {
     root: PathBuf,
+    billing_writer: Arc<billing::LedgerWriter>,
     closing: AtomicBool,
     admission: Arc<RwLock<()>>,
     slots: Mutex<HashMap<AgentId, Arc<Slot>>>,
@@ -86,6 +87,7 @@ impl SessionStores {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root: root.join(LAYOUT),
+            billing_writer: Arc::default(),
             closing: AtomicBool::new(false),
             admission: Arc::default(),
             slots: Mutex::default(),
@@ -254,8 +256,8 @@ impl SessionStores {
         Ok(())
     }
 
-    /// 删除已获保留期授权的历史和 Current。等待已受理的读租约。
-    pub async fn delete(&self, id: AgentId) -> Result<bool> {
+    /// 等待受理的读租约，按宿主确认的生命周期释放会话数据。
+    pub async fn delete(&self, id: AgentId, scope: crate::SessionRemoval) -> Result<bool> {
         let admitted = self.admit().await?;
         let slot = self.slot(id);
         let paths = self.paths(id);
@@ -266,7 +268,7 @@ impl SessionStores {
             if active.is_some() {
                 return Err(SessionStoreError::Busy(id));
             }
-            tokio::task::spawn_blocking(move || paths.delete()).await?
+            tokio::task::spawn_blocking(move || paths.delete(scope)).await?
         })
         .await?
     }
@@ -291,17 +293,25 @@ impl SessionStores {
                 .err()
                 .map(|error| (id, Arc::new(error)))
         });
-        futures::future::join_all(waiting)
+        let errors: Vec<_> = futures::future::join_all(waiting)
             .await
             .into_iter()
             .flatten()
-            .collect()
+            .collect();
+        if errors.is_empty() {
+            let writer = Arc::clone(&self.billing_writer);
+            tokio::task::spawn_blocking(move || writer.close())
+                .await
+                .expect("关闭计费写连接");
+        }
+        errors
     }
 
     fn paths(&self, id: AgentId) -> Paths {
         Paths {
             id,
             layout: self.root.clone(),
+            billing_writer: Arc::clone(&self.billing_writer),
         }
     }
 
@@ -340,5 +350,28 @@ impl Slot {
             *active = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_ledger_writer_lives_until_directory_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let stores = SessionStores::new(root.path().to_owned());
+        std::fs::create_dir_all(&stores.root).unwrap();
+        let wal = stores
+            .paths(AgentId::new_v4())
+            .ledger()
+            .with_extension("sqlite3-wal");
+        for _ in 0..2 {
+            let paths = stores.paths(AgentId::new_v4());
+            billing::record(&paths, Some(("turn", "input")), &[]).unwrap();
+            assert!(wal.is_file(), "跨会话的账本连接应由目录持有");
+        }
+        assert!(stores.shutdown().await.is_empty());
+        assert!(!wal.exists());
     }
 }

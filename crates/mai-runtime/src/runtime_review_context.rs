@@ -146,18 +146,18 @@ impl AgentRuntime {
         Ok(())
     }
 
-    pub(super) async fn cleanup_project_review_context_by_run_id(
+    pub(super) async fn cleanup_project_review_context_by_job_id(
         &self,
         project_id: ProjectId,
-        run_id: Uuid,
+        job_id: Uuid,
     ) -> Result<()> {
         let root = self
             .cache_root
             .join(PROJECT_REVIEW_CONTEXT_CACHE_DIR)
-            .join(run_id.to_string());
+            .join(job_id.to_string());
         let view = ProjectRepositoryView::for_job(
             project_cache_volume(&project_id.to_string()),
-            run_id,
+            job_id,
             String::new(),
         );
         match self.project(project_id).await {
@@ -699,21 +699,28 @@ enum ReviewSnapshotPolicy {
     ExistingOnly,
 }
 
-fn create_review_snapshot_command(view: &ProjectRepositoryView, policy: ReviewSnapshotPolicy) -> String {
+fn create_review_snapshot_command(
+    view: &ProjectRepositoryView,
+    policy: ReviewSnapshotPolicy,
+) -> String {
     let snapshot = shell_quote_word(&view.workspace_path());
     let base_sha = shell_quote_word(&view.base_sha);
     let absent = match policy {
-        ReviewSnapshotPolicy::CreateIfAbsent => r#"test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{commit}")" = "$base_sha"
+        ReviewSnapshotPolicy::CreateIfAbsent => {
+            r#"test "$(git --git-dir=/workspace/repo.git rev-parse "$base_sha^{commit}")" = "$base_sha"
 mkdir -p "$(dirname "$snapshot")"
 git --git-dir=/workspace/repo.git worktree prune
 git --git-dir=/workspace/repo.git worktree add --detach "$snapshot" "$base_sha" >&2
 test "$(git -C "$snapshot" rev-parse HEAD)" = "$base_sha"
 test -z "$(git -C "$snapshot" status --porcelain)"
 printf 'created %s\n' "$base_sha"
-"#,
-        ReviewSnapshotPolicy::ExistingOnly => r#"printf '%s\n' 'frozen review snapshot is missing' >&2
+"#
+        }
+        ReviewSnapshotPolicy::ExistingOnly => {
+            r#"printf '%s\n' 'frozen review snapshot is missing' >&2
 exit 1
-"#,
+"#
+        }
     };
     format!(
         r#"set -eu
@@ -936,7 +943,13 @@ mod tests {
         assert_eq!(
             output(Command::new("/bin/sh").args([
                 "-c",
-                &host_command(&create_review_snapshot_command(&advanced, ReviewSnapshotPolicy::CreateIfAbsent), &volume_root),
+                &host_command(
+                    &create_review_snapshot_command(
+                        &advanced,
+                        ReviewSnapshotPolicy::CreateIfAbsent
+                    ),
+                    &volume_root
+                ),
             ])),
             format!("existing {base_sha}")
         );
@@ -964,7 +977,13 @@ mod tests {
         let dirty_snapshot = Command::new("/bin/sh")
             .args([
                 "-c",
-                &host_command(&create_review_snapshot_command(&advanced, ReviewSnapshotPolicy::CreateIfAbsent), &volume_root),
+                &host_command(
+                    &create_review_snapshot_command(
+                        &advanced,
+                        ReviewSnapshotPolicy::CreateIfAbsent,
+                    ),
+                    &volume_root,
+                ),
             ])
             .output()
             .expect("核对冻结文件");

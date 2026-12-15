@@ -97,6 +97,38 @@ impl MaiStore {
         .await
     }
 
+    /// 仅在所有关联审查均已交付可读取的产品历史时释放退休 Reviewer 的执行数据。
+    pub async fn review_execution_is_archived(&self, id: AgentId) -> Result<bool> {
+        let path = self.path.clone();
+        crate::parent_saves::sqlite_task(move || {
+            let db = crate::parent_saves::connection(&path)?;
+            let mut query = db.prepare(
+                "SELECT r.history_json, r.finished_at IS NOT NULL AND r.history_status='available'
+                     AND j.project_id=r.project_id AND j.active_run_id IS NULL
+                     AND j.status IN ('succeeded','skipped','cancelled','failed','superseded')
+                 FROM project_review_runs r LEFT JOIN project_review_jobs j ON j.id=r.job_id
+                 WHERE r.reviewer_agent_id=?1
+                   AND EXISTS(SELECT 1 FROM retired_agent_sessions WHERE agent_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM agents WHERE id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM project_review_jobs WHERE reviewer_agent_id=?1
+                     AND (active_run_id IS NOT NULL OR status NOT IN ('succeeded','skipped','cancelled','failed','superseded')))"
+            )?;
+            let mut rows = query.query([id.to_string()])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                if row.get::<_,Option<bool>>(1)? != Some(true) {
+                    return Ok(false);
+                }
+                let Some(history) = row.get::<_,Option<String>>(0)? else { return Ok(false) };
+                if serde_json::from_str::<mai_protocol::ThreadTurnHistory>(&history).is_err() {
+                    return Ok(false);
+                }
+                found = true;
+            }
+            Ok(found)
+        }).await
+    }
+
     /// PL 已完成删除后才移除产品清理收据，失败时下轮继续重试。
     pub async fn complete_agent_session_retirement(&self, agent_id: AgentId) -> Result<()> {
         let path = self.path.clone();

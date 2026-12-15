@@ -10,8 +10,8 @@ use mai_protocol::{
     AgentId, ReviewInferenceBilling, ReviewInferenceBillingPage, ReviewInferenceStatus,
 };
 use mai_sessions::{
-    BillingBefore, BillingBeforeTurn, BillingEntry, HistoryEffect, HistoryQuery,
-    SessionStoreError, SessionStores,
+    BillingBefore, BillingBeforeTurn, BillingEntry, HistoryEffect, HistoryQuery, SessionStoreError,
+    SessionStores,
 };
 pub(crate) use mai_sessions::{SessionLease, SessionReadLease};
 
@@ -98,8 +98,12 @@ impl SessionHistory {
         project_billing_entries(entries, limit)
     }
 
-    pub(crate) async fn delete(&self, id: AgentId) -> Result<bool, SessionStoreError> {
-        self.stores.delete(id).await
+    pub(crate) async fn delete(
+        &self,
+        id: AgentId,
+        scope: mai_sessions::SessionRemoval,
+    ) -> Result<bool, SessionStoreError> {
+        self.stores.delete(id, scope).await
     }
 
     pub(crate) async fn close_idle(&self, id: AgentId) -> Result<(), SessionStoreError> {
@@ -115,38 +119,38 @@ fn project_billing_entries(
     entries: Vec<BillingEntry>,
     limit: usize,
 ) -> Result<ReviewInferenceBillingPage, SessionStoreError> {
-        let next_before_sequence = (entries.len() > limit).then(|| entries[limit - 1].cursor);
-        let mut records = Vec::new();
-        for entry in entries.into_iter().take(limit) {
-            let turn_id = entry
-                .turn_id
-                .ok_or_else(|| SessionStoreError::Invalid("已关联输入的结算缺少原轮次".into()))?;
-            let source = entry.record;
-            let attempt_id = source
-                .attempt
-                .as_ref()
-                .map(|attempt| attempt.core_attempt_id.clone())
-                .unwrap_or_default();
-            let billing = project_billing(&source)?;
-            let status = match source.attempt.as_ref().map(|attempt| attempt.outcome) {
-                Some(InferenceAttemptOutcome::Failed) => ReviewInferenceStatus::Failed,
-                Some(InferenceAttemptOutcome::Cancelled) => ReviewInferenceStatus::Cancelled,
-                Some(InferenceAttemptOutcome::Succeeded) | None => ReviewInferenceStatus::Committed,
-            };
-            records.push(ReviewInferenceBilling {
-                effect_sequence: entry.cursor,
-                committed_at: source.recorded_at,
-                turn_id,
-                attempt_id,
-                status,
-                billing,
-            });
-        }
-        Ok(ReviewInferenceBillingPage {
-            records,
-            next_before_sequence,
-        })
+    let next_before_sequence = (entries.len() > limit).then(|| entries[limit - 1].cursor);
+    let mut records = Vec::new();
+    for entry in entries.into_iter().take(limit) {
+        let turn_id = entry
+            .turn_id
+            .ok_or_else(|| SessionStoreError::Invalid("已关联输入的结算缺少原轮次".into()))?;
+        let source = entry.record;
+        let attempt_id = source
+            .attempt
+            .as_ref()
+            .map(|attempt| attempt.core_attempt_id.clone())
+            .unwrap_or_default();
+        let billing = project_billing(&source)?;
+        let status = match source.attempt.as_ref().map(|attempt| attempt.outcome) {
+            Some(InferenceAttemptOutcome::Failed) => ReviewInferenceStatus::Failed,
+            Some(InferenceAttemptOutcome::Cancelled) => ReviewInferenceStatus::Cancelled,
+            Some(InferenceAttemptOutcome::Succeeded) | None => ReviewInferenceStatus::Committed,
+        };
+        records.push(ReviewInferenceBilling {
+            effect_sequence: entry.cursor,
+            committed_at: source.recorded_at,
+            turn_id,
+            attempt_id,
+            status,
+            billing,
+        });
     }
+    Ok(ReviewInferenceBillingPage {
+        records,
+        next_before_sequence,
+    })
+}
 
 /// 从同一读租约查询指定游标之前的提交，保持原生事件的运行代和原始序号。
 pub(crate) async fn effects_before(
