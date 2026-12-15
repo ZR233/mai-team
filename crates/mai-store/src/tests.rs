@@ -2932,6 +2932,56 @@ async fn ci_pending_skip_rechecks_changed_delivery_and_allows_next_generation() 
 }
 
 #[tokio::test]
+async fn startup_preserves_snapshot_before_reviewer_id_is_published() {
+    let (_dir, store) = store().await;
+    let project = Uuid::new_v4();
+    let mut job = test_review_job(project, 3386, "preparing", None);
+    job.status = ProjectReviewJobStatus::Preparing;
+    job.active_run_id = Some(Uuid::new_v4());
+    job.attempt_count = 1;
+    store.save_project_review_job(job.clone()).await.unwrap();
+    let live = vec![(project, job.id)];
+    assert_eq!(
+        live,
+        store
+            .load_live_project_review_context_job_ids()
+            .await
+            .unwrap()
+    );
+    let mut reviewer = test_agent_summary(Uuid::new_v4(), Some(job.id), Utc::now());
+    reviewer.project_id = Some(project);
+    store.insert_agent(&reviewer, None).await.unwrap();
+    assert_eq!(
+        live,
+        store
+            .load_live_project_review_context_job_ids()
+            .await
+            .unwrap()
+    );
+    job.status = ProjectReviewJobStatus::RetryWaiting;
+    job.active_run_id = None;
+    store.save_project_review_job(job.clone()).await.unwrap();
+    assert_eq!(
+        live,
+        store
+            .load_live_project_review_context_job_ids()
+            .await
+            .unwrap()
+    );
+    job.status = ProjectReviewJobStatus::Cancelled;
+    job.finished_at = Some(Utc::now());
+    job.next_attempt_at = None;
+    store.save_project_review_job(job).await.unwrap();
+    assert!(
+        store
+            .load_live_project_review_context_job_ids()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn live_review_contexts_follow_job_identity_across_attempts() {
     let (_dir, store) = store().await;
     let project_id = Uuid::new_v4();
