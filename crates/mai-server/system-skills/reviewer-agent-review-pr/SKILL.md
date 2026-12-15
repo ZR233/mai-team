@@ -7,7 +7,7 @@ metadata:
 
 # 审查代理 — 单 PR 深度审查
 
-为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `discover_tools` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
+为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
 
 本技能启动前，Mai 已准备好两个固定视图：
 
@@ -43,7 +43,7 @@ metadata:
 - Proposed review text: 计划提交给该问题的完整审查文案
 ```
 
-每次追加只能在笔记末尾新增完整记录，绝不能替换或删除任何既有行。具体工具参数、补丁格式和有界分页示例通过 `discover_tools` 读取当前 SDK 声明，本技能只规定台账的内容和只追加约束。
+每次追加只能在笔记末尾新增完整记录，绝不能替换或删除任何既有行。具体工具参数、补丁格式和有界分页示例通过 `api` 读取当前 SDK 声明，本技能只规定台账的内容和只追加约束。
 
 绝不要维护进度清单，也不要预先写入空的问题占位块。不要把问题仅留在对话上下文中，也不要拖到最后再统一记录。当后续证据改变某条问题的判断时，使用同一 ID 在末尾追加新的完整记录块并写明新状态与依据，绝不要原地修改旧记录块。终审对账时，同一 ID 以最后一条记录为准，仅提交最新状态为 `active` 的问题。
 

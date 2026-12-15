@@ -99,7 +99,10 @@ impl MaiStore {
                     let attempts_remaining = failed.attempt_count < failed.max_attempts;
                     let submission_is_unambiguous = failed.submission_intent_json.is_none()
                         && failed.submission_receipt_json.is_none();
-                    if !attempts_remaining || !submission_is_unambiguous {
+                    let permanent = failed.failure_json.as_deref()
+                        .map(serde_json::from_str::<ProjectReviewFailure>).transpose()?
+                        .is_some_and(|failure| failure.retry == mai_protocol::RetryDisposition::Permanent);
+                    if permanent || !attempts_remaining || !submission_is_unambiguous {
                         admission.suppressed.push(candidate.pr);
                         continue;
                     }
@@ -197,7 +200,17 @@ impl MaiStore {
                          'succeeded','failed','cancelled','superseded','skipped'
                      )
                        AND job.finished_at IS NOT NULL
-                       AND job.finished_at < ?1
+                       AND job.active_run_id IS NULL
+                       AND (job.finished_at < ?1 OR EXISTS (
+                           SELECT 1 FROM project_pull_request_states pr
+                           WHERE pr.project_id=job.project_id AND pr.pr=job.pr
+                             AND pr.state='merged' AND pr.state_changed_at <= ?4
+                       ))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM project_review_runs r
+                           JOIN retired_agent_sessions retired ON retired.agent_id=r.reviewer_agent_id
+                           WHERE r.job_id=job.id
+                       )
                        AND (
                            job.lease_owner IS NULL
                            OR (
@@ -217,7 +230,8 @@ impl MaiStore {
                                 params![
                                     cutoff.to_rfc3339(),
                                     now.to_rfc3339(),
-                                    usize_to_i64(batch_size)
+                                    usize_to_i64(batch_size),
+                                    (now - chrono::TimeDelta::hours(72)).to_rfc3339()
                                 ],
                                 |row| row.get::<_, String>(0),
                             )?

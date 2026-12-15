@@ -277,8 +277,9 @@ impl TypedTool for SearchTool {
             .last()
             .map(|(start, _)| {
                 let mut assistant_budget = 4_000usize;
-                records[start..]
+                records
                     .iter()
+                    .skip(start)
                     .filter_map(|record| {
                         let role = if record.source == ContextSource::User {
                             "user"

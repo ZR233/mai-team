@@ -64,33 +64,58 @@ impl MaiStore {
         cutoff: DateTime<Utc>,
         batch_size: usize,
     ) -> Result<Vec<AgentId>> {
-        let mut db = self.db.clone();
-        let mut rows = Query::<List<RetiredAgentSessionRecord>>::filter(
-            RetiredAgentSessionRecord::fields()
-                .retired_at()
-                .lt(cutoff.to_rfc3339()),
-        )
-        .exec(&mut db)
-        .await?;
-        rows.sort_by(|left, right| left.retired_at.cmp(&right.retired_at));
-        rows.into_iter()
-            .take(batch_size)
-            .map(|row| parse_agent_id(&row.agent_id))
-            .collect()
+        let path = self.path.clone();
+        let merged_before = Utc::now() - chrono::TimeDelta::hours(72);
+        crate::parent_saves::sqlite_task(move || {
+            let db = crate::parent_saves::connection(&path)?;
+            let mut stmt = db.prepare(
+                "SELECT agent_id FROM retired_agent_sessions
+                 WHERE agent_id NOT IN (
+                     SELECT reviewer_agent_id FROM project_review_runs
+                     WHERE finished_at IS NULL AND reviewer_agent_id IS NOT NULL
+                 ) AND (retired_at < ?1 OR agent_id IN (
+                     SELECT run.reviewer_agent_id FROM project_review_runs run
+                     LEFT JOIN project_pull_request_states pr
+                       ON pr.project_id=run.project_id AND pr.pr=run.pr
+                     GROUP BY run.reviewer_agent_id
+                     HAVING COUNT(*) = COUNT(*) FILTER (
+                         WHERE pr.state='merged' AND pr.state_changed_at <= ?2
+                     )
+                 ))
+                 ORDER BY retired_at,agent_id LIMIT ?3",
+            )?;
+            let ids = stmt.query_map(
+                rusqlite::params![
+                    cutoff.to_rfc3339(),
+                    merged_before.to_rfc3339(),
+                    usize_to_i64(batch_size)
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            ids.map(|id| parse_agent_id(&id?)).collect()
+        })
+        .await
     }
 
     /// PL 已完成删除后才移除产品清理收据，失败时下轮继续重试。
     pub async fn complete_agent_session_retirement(&self, agent_id: AgentId) -> Result<()> {
-        let mut db = self.db.clone();
-        Query::<List<RetiredAgentSessionRecord>>::filter(
-            RetiredAgentSessionRecord::fields()
-                .agent_id()
-                .eq(agent_id.to_string()),
-        )
-        .delete()
-        .exec(&mut db)
-        .await?;
-        Ok(())
+        let path = self.path.clone();
+        crate::parent_saves::sqlite_task(move || {
+            let mut db = crate::parent_saves::connection(&path)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let id = agent_id.to_string();
+            if tx.execute(
+                "DELETE FROM retired_agent_sessions WHERE agent_id=?1",
+                [&id],
+            )? == 1
+            {
+                crate::events::preserve_sequence(&tx)?;
+                tx.execute("DELETE FROM product_events WHERE agent_id=?1", [&id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// 只读产品 Reviewer 身份，不打开 PL Thread。已启动的其他实例可能还未缓存这条记录。

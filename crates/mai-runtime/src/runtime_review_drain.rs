@@ -12,10 +12,11 @@ use crate::{
     runtime_agent_api::ThreadWaitOutcome,
 };
 
+mod storage;
 #[cfg(test)]
 mod tests;
 
-const REVIEW_TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
+const REVIEW_TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl AgentRuntime {
     /// Review 独占该轮的生命周期；观测者取消时仍须等真实轮次和工具排空。
@@ -25,10 +26,21 @@ impl AgentRuntime {
         identity: &ReviewTurnIdentity,
         cancel: &CancellationToken,
     ) -> Result<ThreadWaitOutcome> {
+        let storage = async {
+            match self.resident_thread(reviewer_id) {
+                Some(resident) => storage::monitor(resident.handle).await,
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(RuntimeError::TurnCancelled),
             result = self.wait_agent_turn(reviewer_id, identity, cancel) => result,
+            failure = storage => {
+                self.cancel_and_drain_review_turn(reviewer_id, identity).await?;
+                failure?;
+                return Err(RuntimeError::TurnCancelled);
+            },
         };
         if cancel.is_cancelled() {
             self.cancel_and_drain_review_turn(reviewer_id, identity)

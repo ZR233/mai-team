@@ -53,9 +53,7 @@ impl ThreadItem {
                 | ThreadTextChannel::Final => TimelineRole::Boundary,
             },
             ThreadItemState::ContextCompaction(_) => TimelineRole::Boundary,
-            ThreadItemState::Tool(tool)
-                if matches!(tool.invocation().name(), "discover_tools" | "task") =>
-            {
+            ThreadItemState::Tool(tool) if matches!(tool.invocation().name(), "api" | "task") => {
                 TimelineRole::Hidden
             }
             ThreadItemState::Turn(_) | ThreadItemState::Inference(_) => TimelineRole::Hidden,

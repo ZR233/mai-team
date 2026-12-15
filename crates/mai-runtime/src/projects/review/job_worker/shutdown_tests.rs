@@ -245,14 +245,14 @@ async fn review_shutdown_drains_real_sdk_turn_and_tool_before_releasing_lease() 
         host.register_tools(vec![
             any_agent::control::register_run_code(reg, |_| {
                 Ok(ProgramTiming {
-                    wake_interval: None,
+                    wake: any_agent::control::ProgramWake::Disabled,
                     timeout: None,
                 })
             })
             .unwrap(),
-            any_agent::control::discover_tools::register().unwrap(),
+            any_agent::control::api::register().unwrap(),
             any_agent::control::task_control::register().unwrap(),
-            any_agent::control::end_turn::register().unwrap(),
+            any_agent::control::return_control_now::register().unwrap(),
             any_agent::control::wait::register().unwrap(),
             any_agent::control::request_user_input::register().unwrap(),
         ])
@@ -347,10 +347,11 @@ async fn review_shutdown_drains_real_sdk_turn_and_tool_before_releasing_lease() 
                         .and_then(|execution| execution.turn_id.as_deref())
                         .expect("交互必须仍由真实 execution 持有");
                     assert!(snapshot.turns.iter().any(|turn| {
-                        turn.turn_id == turn_id && match &identity {
-                            ReviewTurnIdentity::Input(id) => turn.input_id.as_ref() == Some(id),
-                            ReviewTurnIdentity::Turn(id) => &turn.turn_id == id,
-                        }
+                        turn.turn_id == turn_id
+                            && match &identity {
+                                ReviewTurnIdentity::Input(id) => turn.input_id.as_ref() == Some(id),
+                                ReviewTurnIdentity::Turn(id) => &turn.turn_id == id,
+                            }
                     }));
                     return;
                 }

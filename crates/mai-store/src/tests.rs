@@ -451,10 +451,25 @@ async fn retired_agent_keeps_its_tombstone_and_rejects_stale_saves() {
         matches!(&reuse, StoreError::ReferenceConflict { code, .. } if *code == "agent_id_retired"),
         "expected agent_id_retired, got {reuse:?}"
     );
+    for (sequence, id) in [(1, active), (2, deleted)] {
+        store
+            .append_product_event(&test_product_event(sequence, id, now))
+            .await
+            .unwrap();
+    }
     store
         .complete_agent_session_retirement(deleted)
         .await
         .expect("complete retirement");
+    let events = store.product_events_after(0, 10).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        store.load_runtime_snapshot(2).await.unwrap().next_sequence,
+        3
+    );
     assert_eq!(
         store
             .expired_agent_sessions(now + chrono::TimeDelta::days(1), 100)
@@ -1232,6 +1247,10 @@ async fn product_event_count_pruning_keeps_newest_events() {
             .expect("empty replay")
             .is_empty()
     );
+    assert_eq!(
+        store.load_runtime_snapshot(2).await.unwrap().next_sequence,
+        6
+    );
 }
 
 #[tokio::test]
@@ -1963,7 +1982,7 @@ async fn schema_version_mismatch_is_rejected_without_data_loss() {
             .to_string()
             .contains(&format!("仅支持 {}", crate::schema::SCHEMA_VERSION))
     );
-    assert!(error.to_string().contains("mai-migrate-any-agent"));
+    assert!(error.to_string().contains("请保留原数据目录"));
     let connection = rusqlite::Connection::open(db_path).expect("inspect preserved database");
     let preserved: i64 = connection
         .query_row(
@@ -2244,9 +2263,11 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
     failed.failure = Some(ProjectReviewFailure {
         category: ProjectReviewFailureCategory::Provider,
         code: None,
-        http_status: Some(401),
-        message: "provider credentials were rejected".to_string(),
-        retry: RetryDisposition::Permanent,
+        http_status: Some(503),
+        message: "provider unavailable".to_string(),
+        retry: RetryDisposition::Retryable {
+            retry_after_ms: None,
+        },
     });
     failed.finished_at = Some(Utc::now());
     let failed_id = failed.id;
@@ -3523,12 +3544,20 @@ async fn expired_recovery_archives_run_detached_by_failed_job_transition() {
     detached.status = ProjectReviewJobStatus::RetryWaiting;
     detached.next_attempt_at = Some(Utc::now() + chrono::TimeDelta::minutes(1));
     detached.active_run_id = None;
+    // 新的写端不允许未归档就解除绑定。用历史库的实际形状验证恢复。
     assert!(
-        store
+        !store
             .save_claimed_project_review_job(detached, owner.clone())
             .await
-            .expect("persist detached ownership")
+            .unwrap()
     );
+    rusqlite::Connection::open(&store.path)
+        .unwrap()
+        .execute(
+            "UPDATE project_review_jobs SET active_run_id=NULL,status='retry_waiting' WHERE id=?1",
+            [job_id.to_string()],
+        )
+        .unwrap();
 
     let mut run = store
         .load_project_review_run(project_id, run_id)
@@ -5223,6 +5252,10 @@ async fn review_recovery_never_updates_a_different_projects_broken_job() {
     let (_directory, store) = store().await;
     let broken_project = Uuid::new_v4();
     let healthy_project = Uuid::new_v4();
+    store
+        .insert_project(&test_project_summary(healthy_project, Uuid::new_v4()))
+        .await
+        .unwrap();
     let at = Utc::now();
     let mut bad = test_review_job(broken_project, 12, "bad-head", None);
     let mut good = test_review_job(healthy_project, 12, "good-head", None);
@@ -5279,3 +5312,102 @@ async fn review_recovery_never_updates_a_different_projects_broken_job() {
 
 mod review_consumers;
 mod reviewer_recovery;
+
+#[tokio::test]
+async fn merged_retention_uses_merge_time_and_project_identity() {
+    let (_dir, store) = store().await;
+    let project = Uuid::new_v4();
+    let now = Utc::now();
+    let merged = now - chrono::TimeDelta::hours(72);
+    let mut saved = Vec::new();
+    for (id, pr) in [(project, 20), (project, 21), (Uuid::new_v4(), 20)] {
+        let mut job = test_review_job(id, pr, "head", None);
+        job.status = ProjectReviewJobStatus::Succeeded;
+        job.finished_at = Some(now);
+        job.next_attempt_at = None;
+        store.save_project_review_job(job.clone()).await.unwrap();
+        saved.push(job);
+    }
+    store
+        .save_pull_request_state_observations(
+            project,
+            vec![PersistedPullRequestStateObservation {
+                pr: 20,
+                state: ProjectPullRequestLifecycleState::Merged,
+                state_changed_at: Some(merged),
+                detected_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+    for (time, count) in [(now - chrono::TimeDelta::seconds(1), 0), (now, 1), (now, 0)] {
+        assert_eq!(
+            count,
+            store
+                .prune_project_review_jobs_before_batch(
+                    time - chrono::TimeDelta::days(5),
+                    time,
+                    100
+                )
+                .await
+                .unwrap()
+        );
+    }
+    for (i, job) in saved.iter().enumerate() {
+        assert_eq!(
+            i != 0,
+            store
+                .load_project_review_job(job.project_id, job.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    store
+        .append_product_event(&MaiProductEventEnvelope {
+            sequence: 10,
+            timestamp: now,
+            kind: MaiProductEventKind::ProjectReviewQueued {
+                project_id: project,
+                delivery_id: "test".into(),
+                pr: 20,
+                reason: "test".into(),
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .prune_orphan_project_review_runs_before(now - chrono::TimeDelta::days(5))
+        .await
+        .unwrap();
+    assert!(store.product_events_after(0, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_runtime_snapshot(2).await.unwrap().next_sequence,
+        11
+    );
+}
+
+#[tokio::test]
+async fn discovery_does_not_resubmit_a_permanent_failure_on_the_same_head() {
+    let (_dir, store) = store().await;
+    let project = Uuid::new_v4();
+    let mut job = test_review_job(project, 3225, "unchanged", None);
+    job.status = ProjectReviewJobStatus::Failed;
+    job.finished_at = Some(Utc::now());
+    job.next_attempt_at = None;
+    job.attempt_count = 1;
+    job.failure = Some(ProjectReviewFailure {
+        category: ProjectReviewFailureCategory::Provider,
+        code: None,
+        http_status: Some(401),
+        message: "已拒绝".into(),
+        retry: RetryDisposition::Permanent,
+    });
+    store.save_project_review_job(job).await.unwrap();
+    let candidate = test_review_job(project, 3225, "unchanged", None);
+    let result = store
+        .admit_project_review_discovery(vec![candidate], vec![])
+        .await
+        .unwrap();
+    assert_eq!((vec![3225], 0), (result.suppressed, result.queued.len()));
+}

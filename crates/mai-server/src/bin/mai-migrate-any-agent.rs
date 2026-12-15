@@ -16,6 +16,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 仅转换配置，写入同一文件系统内的新文件，拒绝覆盖现有文件。
+    Config {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+    },
     Migrate {
         #[arg(long)]
         source: PathBuf,
@@ -32,6 +39,19 @@ enum Command {
 
 fn main() -> Result<()> {
     let manifest = match Cli::parse().command {
+        Command::Config { source, target } => {
+            use std::io::Write;
+            let original = std::fs::read_to_string(source)?;
+            let converted = mai_runtime::migrate_config_document(&original)?.unwrap_or(original);
+            mai_runtime::validate_config_document(&converted)?;
+            let mut file = tempfile::NamedTempFile::new_in(
+                target.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            )?;
+            file.write_all(converted.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(target)?;
+            return Ok(());
+        }
         Command::Migrate {
             source,
             target,

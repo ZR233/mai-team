@@ -1,0 +1,14 @@
+[package]
+name = "mai-workspace-git"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+pl-agent-tool = { workspace = true, features = ["typed"] }
+schemars = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+secrecy = "0.10"
+serde_json = "1.0.154"
+tempfile = "3"
+thiserror = "2"

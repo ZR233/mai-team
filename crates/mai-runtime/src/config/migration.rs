@@ -21,7 +21,9 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
     let version = document.get("schema_version").and_then(Value::as_integer);
     match version {
         Some(version) if version == i64::from(MAI_CONFIG_SCHEMA_VERSION) => {
-            let changed = remove_global_review_limit(&mut document);
+            let changed = remove_global_review_limit(&mut document)
+                | migrate_retention(&mut document)
+                | migrate_billing(&mut document)?;
             load_current(document.clone())?;
             if changed {
                 toml::to_string_pretty(&document)
@@ -34,6 +36,8 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
         Some(PROVIDER_SCHEMA) => {
             upgrade(&mut document)?;
             remove_global_review_limit(&mut document);
+            migrate_retention(&mut document);
+            migrate_billing(&mut document)?;
             load_current(document.clone())?;
             toml::to_string_pretty(&document)
                 .map(Some)
@@ -41,6 +45,65 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
         }
         _ => Err(invalid_legacy("unsupported or missing schema version")),
     }
+}
+
+// 旧类别只用于一次性转换，计费策略由上游按账号实际端点判定。
+fn migrate_billing(document: &mut Table) -> Result<bool> {
+    let accounts = require_table(require_table(document.get_mut("models"))?.get_mut("accounts"))?;
+    let mut changed = false;
+    for (_, account) in accounts.iter_mut() {
+        let fields = require_table(Some(account))?;
+        let Some(kind) = fields.remove("billing_kind") else {
+            continue;
+        };
+        let kind = kind
+            .try_into()
+            .map_err(|_| invalid_legacy("invalid billing kind"))?;
+        let config: any_agent::model::AccountConfig = Value::Table(fields.clone())
+            .try_into()
+            .map_err(|_| invalid_legacy("invalid account for billing migration"))?;
+        if let Some(policy) =
+            pl_model::config::migrate_legacy_account_billing(&config, Some(kind), None)
+                .map_err(|_| invalid_legacy("invalid account billing policy"))?
+        {
+            insert_new(
+                fields,
+                "billing_policy",
+                Value::try_from(policy).map_err(|_| invalid_legacy("invalid billing policy"))?,
+            )?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+// 只在显式执行离线迁移时收紧旧配置，避免服务器启动时无提示删除历史。
+fn migrate_retention(document: &mut Table) -> bool {
+    let Some(policy) = document.get_mut("retention").and_then(Value::as_table_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for key in [
+        "review_history_days",
+        "product_events_days",
+        "agent_logs_days",
+        "tool_traces_days",
+        "tool_output_days",
+        "cleanup_interval_secs",
+    ] {
+        let limit = if key == "cleanup_interval_secs" {
+            900
+        } else {
+            5
+        };
+        if let Some(value) = policy.get_mut(key)
+            && value.as_integer().is_some_and(|days| days > limit)
+        {
+            *value = Value::Integer(limit);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(super) fn remove_global_review_limit(document: &mut Table) -> bool {
@@ -449,5 +512,21 @@ reviewer = { provider = "openai", model = "gpt-5.5" }
                 assert!(!failure.contains(secret));
             }
         }
+    }
+
+    #[test]
+    fn retention_migration_is_explicit_and_idempotent() {
+        let mut config = MaiConfig::default();
+        config.retention.review_history_days = 36500;
+        config.retention.agent_logs_days = 2;
+        config.retention.cleanup_interval_secs = 3600;
+        let original = toml::to_string(&config).unwrap();
+        assert!(validate_config_document(&original).is_err());
+        let migrated = migrate_config_document(&original).unwrap().unwrap();
+        let actual: MaiConfig = toml::from_str(&migrated).unwrap();
+        config.retention.review_history_days = 5;
+        config.retention.cleanup_interval_secs = 900;
+        assert_eq!(config, actual);
+        assert_eq!(None, migrate_config_document(&migrated).unwrap());
     }
 }

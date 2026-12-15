@@ -19,27 +19,6 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{RuntimeConfig, agent_registry::ResidentAgent, state::AgentRecord};
 
-struct UnusedProgram(pl_agent_tool::ToolDefinition);
-
-impl pl_agent_tool::Tool for UnusedProgram {
-    type Input = any_agent::context::OpaquePayload;
-    type Context = any_agent::tool::opaque::CallContext;
-    type Output = any_agent::tool::ToolOutput;
-    type Error = any_agent::tool::opaque::ToolError;
-
-    fn definition(&self) -> &pl_agent_tool::ToolDefinition {
-        &self.0
-    }
-
-    async fn execute(
-        &self,
-        _: Self::Input,
-        _: Self::Context,
-    ) -> std::result::Result<Self::Output, Self::Error> {
-        panic!("此时间线夹具不应执行程序")
-    }
-}
-
 #[derive(Default)]
 struct FinalModel {
     emitted_commentary: bool,
@@ -57,7 +36,7 @@ impl ModelSession for FinalModel {
                 "先查看可用工具",
                 vec![ModelToolCall {
                     call_id: "discover-once".into(),
-                    tool_id: "discover_tools".into(),
+                    tool_id: "api".into(),
                     arguments: OpaquePayload::text(r#"{"op":"list"}"#),
                     presentation_contract: None,
                     rejection: None,
@@ -115,25 +94,9 @@ async fn late_archive_commit_wakes_thread_subscription_and_reveals_final_without
         DynModelSession::new(FinalModel::default()),
     )
     .unwrap();
-    let definition = pl_tool_lua::run_code_definition();
-    let program = any_agent::tool::opaque::Registration::prepare(
-        "run_code".into(),
-        definition.clone(),
-        false,
-    )
-    .unwrap()
-    .attach(pl_agent_tool::ToolHandle::new(UnusedProgram(definition)));
-    let program =
-        any_agent::control::register_run_code(program, |_| panic!("此夹具不应验证程序参数"))
-            .unwrap();
-    host.register_tools(vec![
-        program,
-        any_agent::control::submit_report::register().unwrap(),
-        any_agent::control::discover_tools::register().unwrap(),
-        any_agent::control::task_control::register().unwrap(),
-    ])
-    .await
-    .unwrap();
+    host.register_tools(crate::turn::tool_sets::fixture_controls())
+        .await
+        .unwrap();
     let lease = Arc::new(runtime.session_history.open(id).await.unwrap());
     lease.attach(&host).await.unwrap();
     lease.flush_history().await.unwrap();

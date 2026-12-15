@@ -1,7 +1,7 @@
 use any_agent::{
     ModelStepLimit,
     context::OpaquePayload,
-    control::{ProgramTiming, discover_tools, end_turn, register_run_code, task_control, wait},
+    control::{ProgramTiming, api, register_run_code, return_control_now, task_control, wait},
     model::{
         DynModelSession, Model, ModelError, ModelFactory, ModelFailureKind, ModelRequest,
         ModelSession, PreparedModelCall,
@@ -139,15 +139,15 @@ async fn review_stop_addresses_preparing_sdk_continuation_by_its_own_receipt() {
         host.register_tools(vec![
             register_run_code(program, |_| {
                 Ok(ProgramTiming {
-                    wake_interval: None,
+                    wake: any_agent::control::ProgramWake::Disabled,
                     timeout: None,
                 })
             })
             .unwrap(),
-            discover_tools::register().unwrap(),
+            api::register().unwrap(),
             task_control::register().unwrap(),
             wait::register().unwrap(),
-            end_turn::register().unwrap(),
+            return_control_now::register().unwrap(),
         ])
         .await
         .unwrap();

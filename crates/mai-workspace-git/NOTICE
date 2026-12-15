@@ -1,0 +1,1 @@
+本模块的容器 Git 命令、远程操作和策略源自 ZR233/anywork 3c5ce1e0fdedd0292864abfabc2762b805313d95 的 code/tools/git，按 Apache-2.0 授权。由 mai-team 维护工作区与远程操作，使用当前 pl-agent-tool。

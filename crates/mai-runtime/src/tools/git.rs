@@ -15,14 +15,16 @@ use mai_protocol::ProjectId;
 #[cfg(test)]
 use mai_protocol::ProjectSummary;
 #[cfg(test)]
-use pl_tool_git::GIT_TOKEN_ENV;
+use mai_workspace_git::GIT_TOKEN_ENV;
 #[cfg(test)]
-use pl_tool_git::{GitCommand, GitCommandOutput};
-use pl_tool_git::{
+use mai_workspace_git::{GitCommand, GitCommandOutput};
+use mai_workspace_git::{
     GitCredential, GitCredentialProvider, GitCredentialRequest, GitError, GitExecutor, GitNetwork,
     GitOutput, GitPolicy, GitRunner, GitWorkspaceConfig,
 };
-use pl_tool_git::{branch, commit, diff, fetch, push, status, sync_default_branch, workspace_info};
+use mai_workspace_git::{
+    branch, commit, diff, fetch, push, status, sync_default_branch, workspace_info,
+};
 use serde_json::json;
 #[cfg(test)]
 use tokio::process::Command;

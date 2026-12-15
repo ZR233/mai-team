@@ -870,13 +870,12 @@ impl TurnAccumulator {
 
     fn push_assistant(&mut self, record: &ContextRecord, attempt: Option<&AttemptUpdate>) {
         // SDK 明确标注的 Final 优先；其他来源仍沿用既有的聚合条目分类。
-        let channel = if record.tool_calls.is_empty()
-            || assistant_has_explicit_final(record, attempt)
-        {
-            ThreadTextChannel::Final
-        } else {
-            ThreadTextChannel::Commentary
-        };
+        let channel =
+            if record.tool_calls.is_empty() || assistant_has_explicit_final(record, attempt) {
+                ThreadTextChannel::Final
+            } else {
+                ThreadTextChannel::Commentary
+            };
         self.push_text(
             record.id.clone(),
             channel,
@@ -902,10 +901,10 @@ impl TurnAccumulator {
 }
 
 /// context 变更携带的记录全文；`Append` 只带新增后缀，`Replace` 带完整快照。
-fn context_records(change: &ContextChange) -> &[ContextRecord] {
+fn context_records(change: &ContextChange) -> impl Iterator<Item = &ContextRecord> {
     match change {
-        ContextChange::Append { records, .. } => &records[..],
-        ContextChange::Replace(snapshot) => &snapshot.records[..],
+        ContextChange::Append { records, .. } => records.iter(),
+        ContextChange::Replace(snapshot) => snapshot.records.iter(),
     }
 }
 

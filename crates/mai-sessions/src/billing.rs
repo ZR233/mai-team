@@ -104,6 +104,9 @@ pub(super) fn record(
             )));
         }
     }
+    if !records.is_empty() {
+        tx.execute_batch(CURSOR_TABLE)?;
+    }
     for (turn_id, record) in records {
         let original = tx
             .query_row(
@@ -128,11 +131,43 @@ pub(super) fn record(
             }
         } else {
             tx.execute(
-                "INSERT INTO ledger(inference_id, agent_id, turn_id, record) VALUES (?1, ?2, ?3, ?4)",
-                params![record.inference_id, identity, turn_id, serde_json::to_vec(record)?],
+                "INSERT INTO ledger(cursor, inference_id, agent_id, turn_id, record)
+                 VALUES (MAX(COALESCE((SELECT MAX(cursor) FROM ledger),0),
+                             COALESCE((SELECT high FROM retired_cursor WHERE singleton=1),0))+1,
+                         ?1, ?2, ?3, ?4)",
+                params![
+                    record.inference_id,
+                    identity,
+                    turn_id,
+                    serde_json::to_vec(record)?
+                ],
             )?;
         }
     }
+    tx.commit()?;
+    Ok(())
+}
+
+// 保留单个全局游标水位，清除最新记录后也不能重用已发布的分页游标。
+const CURSOR_TABLE: &str = "CREATE TABLE IF NOT EXISTS retired_cursor (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), high INTEGER NOT NULL
+)";
+
+pub(super) fn expire(paths: &Paths) -> Result<()> {
+    if !crate::layout::regular_file_exists(&paths.ledger())? {
+        return Ok(());
+    }
+    let mut db = FORMAT.write(&paths.ledger())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(CURSOR_TABLE)?;
+    tx.execute(
+        "INSERT INTO retired_cursor VALUES (1, COALESCE((SELECT MAX(cursor) FROM ledger),0))
+                ON CONFLICT(singleton) DO UPDATE SET high=MAX(high,excluded.high)",
+        [],
+    )?;
+    let id = paths.id.to_string();
+    tx.execute("DELETE FROM turn_inputs WHERE agent_id=?1", [&id])?;
+    tx.execute("DELETE FROM ledger WHERE agent_id=?1", [&id])?;
     tx.commit()?;
     Ok(())
 }
@@ -174,7 +209,11 @@ pub(super) fn before_turn(layout: &Path, query: BillingBeforeTurn) -> Result<Vec
     };
     let mut statement = db.prepare(
         "SELECT l.cursor, l.agent_id, l.inference_id, l.turn_id, l.record FROM ledger l
-         WHERE l.agent_id=?1 AND l.turn_id=?2 AND (?3 IS NULL OR l.cursor<?3)
+         WHERE l.agent_id=?1 AND l.turn_id=CASE
+           WHEN EXISTS(SELECT 1 FROM ledger WHERE agent_id=?1 AND turn_id=?2) THEN ?2
+           ELSE (SELECT turn_id FROM turn_inputs WHERE agent_id=?1 AND input_id=?2
+                 GROUP BY agent_id,input_id HAVING COUNT(*)=1)
+         END AND (?3 IS NULL OR l.cursor<?3)
          ORDER BY l.cursor DESC LIMIT ?4",
     )?;
     let mut rows = statement.query(params![

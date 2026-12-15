@@ -2,6 +2,7 @@
 members = [
     "crates/mai-docker",
     "crates/mai-github",
+    "crates/mai-workspace-git",
     "crates/mai-protocol",
     "crates/mai-references",
     "crates/mai-relay",
@@ -20,30 +21,30 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-git = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
+pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+mai-workspace-git = { path = "crates/mai-workspace-git" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
 
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
-pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "3c5ce1e0fdedd0292864abfabc2762b805313d95" }
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "24e931d37f628e0c064af9915b26923067852d99" }
 
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"

@@ -99,7 +99,7 @@ async fn scenario(
     let discovery = Probe::new(
         format!("tools-discovery-{tag}"),
         vec![ProbeCall::new(
-            "discover_tools",
+            "api",
             json!({ "query": "read file workspace" }),
         )],
     );

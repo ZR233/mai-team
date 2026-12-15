@@ -284,7 +284,7 @@ describe("pull request review history", () => {
     }
     const record: ReviewInferenceBilling = {
       effectSequence: 2, committedAt: 1, turnId, attemptId: "model-attempt", status: "committed",
-      billing: { inferenceId: "model-call", provider: "Example", model: "review-model", accounting: { usage: { inputTokens: 100 } } },
+      billing: { inferenceId: "model-call", timing: { totalMillis: 12300, ttftMillis: 2300, decodeMillis: 10000 }, provider: "Example", model: "review-model", accounting: { usage: { inputTokens: 100 } } },
     }
     const requested: string[] = []
     const runPath = "/projects/project-1/review-runs/run-1"
@@ -316,6 +316,8 @@ describe("pull request review history", () => {
     }
 
     expect(await screen.findByText("Example · review-model")).toBeVisible()
+    expect(await screen.findByText("12.3 s")).toBeVisible()
+    expect(screen.getByText("2.3 s")).toBeVisible()
     expect(screen.queryByText(/neighbor-model/)).not.toBeInTheDocument()
     expect(requested.filter((path) => path.includes("/billing"))).toEqual([billingPath])
   })

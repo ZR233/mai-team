@@ -243,6 +243,7 @@ impl MaiStore {
                     let mut connection = rusqlite::Connection::open(path)?;
                     connection.busy_timeout(std::time::Duration::from_secs(30))?;
                     let transaction = connection.transaction()?;
+                    let merged_before = (Utc::now() - chrono::TimeDelta::hours(72)).to_rfc3339();
                     let removed = transaction.execute(
                         "DELETE FROM project_review_runs WHERE id IN (
                     SELECT run.id FROM project_review_runs run
@@ -253,11 +254,45 @@ impl MaiStore {
                         )
                     )
                       AND run.finished_at IS NOT NULL
-                      AND run.finished_at < ?1
+                      AND NOT EXISTS (SELECT 1 FROM retired_agent_sessions s
+                                      WHERE s.agent_id=run.reviewer_agent_id)
+                      AND (run.finished_at < ?1 OR EXISTS (
+                          SELECT 1 FROM project_pull_request_states pr
+                          WHERE pr.project_id=run.project_id AND pr.pr=run.pr
+                            AND pr.state='merged' AND pr.state_changed_at <= ?3
+                      ))
                     ORDER BY run.finished_at ASC, run.id ASC LIMIT ?2
                  )",
-                        rusqlite::params![cutoff.to_rfc3339(), usize_to_i64(batch_size)],
+                        rusqlite::params![cutoff.to_rfc3339(), usize_to_i64(batch_size), merged_before],
                     )?;
+                    // 最后一条执行记录清除之后才移除合并时间，避免失败重试丢失清理依据。
+                    let mut query = transaction.prepare(
+                        "SELECT p.project_id,p.pr FROM project_pull_request_states p
+                         WHERE p.state='merged' AND p.state_changed_at<=?1
+                           AND NOT EXISTS (SELECT 1 FROM project_review_jobs j
+                                           WHERE j.project_id=p.project_id AND j.pr=p.pr)
+                           AND NOT EXISTS (SELECT 1 FROM project_review_runs r
+                                           WHERE r.project_id=p.project_id AND r.pr=p.pr)
+                         LIMIT ?2")?;
+                    let expired = query.query_map(rusqlite::params![merged_before,usize_to_i64(batch_size)],
+                        |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    drop(query);
+                    if !expired.is_empty() {
+                        crate::events::preserve_sequence(&transaction)?;
+                        transaction.execute(
+                            "DELETE FROM product_events WHERE agent_id IS NULL AND
+                             json_extract(event_json,'$.type')='project_review_queued' AND
+                             (json_extract(event_json,'$.project_id'),json_extract(event_json,'$.pr'))
+                             IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1))",
+                            [serde_json::to_string(&expired)?])?;
+                    }
+                    for (project,pr) in expired {
+                        for table in ["project_review_ci_watches","project_pull_request_states"] {
+                            transaction.execute(&format!("DELETE FROM {table} WHERE project_id=?1 AND pr=?2"),
+                                rusqlite::params![project,pr])?;
+                        }
+                    }
                     transaction.commit()?;
                     Ok(removed)
                 })

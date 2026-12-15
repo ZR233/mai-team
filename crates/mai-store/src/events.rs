@@ -122,7 +122,9 @@ pub(crate) async fn next_product_event_sequence_on_path(path: &Path) -> Result<u
     tokio::task::spawn_blocking(move || {
         let connection = open_product_event_connection(&path)?;
         let max_sequence = connection.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM product_events",
+            "SELECT MAX(COALESCE(MAX(sequence), 0), COALESCE(
+                (SELECT CAST(value AS INTEGER) FROM settings WHERE key='product_event_high_water'),0))
+             FROM product_events",
             [],
             |row| row.get::<_, i64>(0),
         )?;
@@ -141,6 +143,7 @@ async fn prune_product_events_before_on_path(
     tokio::task::spawn_blocking(move || {
         let mut connection = open_product_event_connection(&path)?;
         let transaction = connection.transaction()?;
+        preserve_sequence(&transaction)?;
         let removed = transaction.execute(
             "DELETE FROM product_events WHERE sequence IN (
                 SELECT sequence FROM product_events
@@ -176,6 +179,7 @@ async fn prune_product_events_to_limit_on_path(
         if remove_count == 0 {
             return Ok(0);
         }
+        preserve_sequence(&transaction)?;
         let removed = transaction.execute(
             "DELETE FROM product_events WHERE sequence IN (\
                  SELECT sequence FROM product_events \
@@ -220,4 +224,16 @@ fn event_agent_id(event: &MaiProductEventEnvelope) -> Option<AgentId> {
         | MaiProductEventKind::PlanUpdated { .. } => None,
         MaiProductEventKind::ArtifactCreated { artifact } => Some(artifact.agent_id),
     }
+}
+
+// 清理可以删除全部事件。重启后 SSE 仍须从已发布的最大序号之后开始。
+pub(crate) fn preserve_sequence(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO settings(key,value)
+         VALUES('product_event_high_water',(SELECT COALESCE(MAX(sequence),0) FROM product_events))
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value
+         WHERE CAST(excluded.value AS INTEGER)>CAST(settings.value AS INTEGER)",
+        [],
+    )?;
+    Ok(())
 }
