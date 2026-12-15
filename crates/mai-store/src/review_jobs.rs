@@ -111,6 +111,8 @@ impl MaiStore {
                         "SELECT EXISTS(SELECT 1 FROM project_review_jobs job WHERE job.id=?1 AND (
                             job.active_run_id IS NOT NULL
                             OR (job.lease_owner IS NOT NULL AND julianday(job.lease_expires_at)>julianday(?2))
+                            OR EXISTS(SELECT 1 FROM project_review_cleanup_tasks t WHERE t.job_id=job.id
+                                      AND t.resource_kind='review_context' AND t.status IN ('pending','running','retry_waiting'))
                             OR EXISTS(SELECT 1 FROM agents WHERE agents.project_id=job.project_id
                                       AND (agents.id=job.reviewer_agent_id OR agents.review_run_id=job.id))
                          ))",

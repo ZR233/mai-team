@@ -2277,6 +2277,29 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
         .await
         .expect("save failed job with attempts remaining");
     let candidate = test_review_job(project_id, 44, "failed-head", None);
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute(
+        "INSERT INTO project_review_cleanup_tasks
+        (id,job_id,project_id,resource_kind,resource_id,status,attempt_count,created_at,updated_at)
+        VALUES ('context',?1,?2,'review_context',?3,'running',1,?4,?4)",
+        [
+            failed_id.to_string(),
+            project_id.to_string(),
+            Uuid::new_v4().to_string(),
+            Utc::now().to_rfc3339(),
+        ],
+    )
+    .unwrap();
+    let blocked = store
+        .admit_project_review_discovery(vec![candidate.clone()], Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(vec![expected.clone()], blocked.deduped);
+    db.execute(
+        "UPDATE project_review_cleanup_tasks SET status='succeeded' WHERE id='context'",
+        [],
+    )
+    .unwrap();
     expected.status = ProjectReviewJobStatus::Queued;
     expected.delivery_id = candidate.delivery_id.clone().or(expected.delivery_id);
     expected.reason = candidate.reason.clone();
@@ -4194,6 +4217,7 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
     let turn = run.summary.turn_id.as_ref().unwrap().clone();
     run.summary.finished_at = Some(Utc::now());
     run.summary.status = ProjectReviewRunStatus::Interrupted;
+    run.summary.history_status = mai_protocol::ProjectReviewHistoryStatus::Available;
     run.history = Some(ThreadTurnHistory {
         turn: completed_turn(
             turn,
@@ -4237,6 +4261,9 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
         html_url: Some("https://example.test/review/123".to_string()),
         submitted_at: Utc::now(),
     };
+    let reviewer = caller.reviewer_id;
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(!store.review_execution_is_archived(reviewer).await.unwrap());
     let mut completed = store
         .record_project_review_submission_receipt(job.id, receipt.clone())
         .await
@@ -4274,6 +4301,14 @@ async fn submission_intent_is_idempotent_and_receipt_completes_job() {
             .unwrap(),
         Some(completed.clone())
     );
+    store.delete_agent(reviewer).await.unwrap();
+    assert!(store.review_execution_is_archived(reviewer).await.unwrap());
+    db.execute(
+        "UPDATE project_review_runs SET history_json='{}' WHERE reviewer_agent_id=?1",
+        [reviewer.to_string()],
+    )
+    .unwrap();
+    assert!(!store.review_execution_is_archived(reviewer).await.unwrap());
     assert_eq!(None, completed.next_attempt_at);
     assert_eq!(None, completed.failure);
 }

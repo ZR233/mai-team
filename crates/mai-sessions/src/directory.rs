@@ -254,8 +254,8 @@ impl SessionStores {
         Ok(())
     }
 
-    /// 删除已获保留期授权的历史和 Current。等待已受理的读租约。
-    pub async fn delete(&self, id: AgentId) -> Result<bool> {
+    /// 等待受理的读租约，按宿主确认的生命周期释放会话数据。
+    pub async fn delete(&self, id: AgentId, scope: crate::SessionRemoval) -> Result<bool> {
         let admitted = self.admit().await?;
         let slot = self.slot(id);
         let paths = self.paths(id);
@@ -266,7 +266,7 @@ impl SessionStores {
             if active.is_some() {
                 return Err(SessionStoreError::Busy(id));
             }
-            tokio::task::spawn_blocking(move || paths.delete()).await?
+            tokio::task::spawn_blocking(move || paths.delete(scope)).await?
         })
         .await?
     }

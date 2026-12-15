@@ -56,7 +56,11 @@ impl projects::review::cleanup::ProjectReviewCleanupOps for Arc<AgentRuntime> {
                 tracing::warn!(%id, "已退休会话仍在运行，保留删除收据");
                 continue;
             }
-            if let Err(error) = self.session_history.delete(id).await {
+            if let Err(error) = self
+                .session_history
+                .delete(id, mai_sessions::SessionRemoval::ExpiredSession)
+                .await
+            {
                 tracing::warn!(%id, %error, "会话仍被占用或删除失败，下次继续清理");
                 continue;
             }
@@ -193,18 +197,24 @@ impl projects::review::cleanup::ProjectReviewCleanupOps for Arc<AgentRuntime> {
                 self.restore_project_review_agent_by_id(task.project_id, agent_id)
                     .await?;
                 match AgentRuntime::delete_agent(self.as_ref(), agent_id).await {
-                    Ok(()) | Err(RuntimeError::AgentNotFound(_)) => Ok(()),
-                    Err(error) => Err(error),
+                    Ok(()) | Err(RuntimeError::AgentNotFound(_)) => {}
+                    Err(error) => return Err(error),
                 }
+                if self
+                    .deps
+                    .store
+                    .review_execution_is_archived(agent_id)
+                    .await?
+                {
+                    self.session_history
+                        .delete(agent_id, mai_sessions::SessionRemoval::ArchivedExecution)
+                        .await?;
+                }
+                Ok(())
             }
             mai_store::ProjectReviewCleanupResourceKind::ReviewContext => {
-                let run_id = Uuid::parse_str(&task.resource_id).map_err(|error| {
-                    RuntimeError::InvalidInput(format!(
-                        "invalid cleanup review run id {}: {error}",
-                        task.resource_id
-                    ))
-                })?;
-                self.cleanup_project_review_context_by_run_id(task.project_id, run_id)
+                // 收据按执行去重，冻结目录由整个任务持有。
+                self.cleanup_project_review_context_by_job_id(task.project_id, task.job_id)
                     .await
             }
             mai_store::ProjectReviewCleanupResourceKind::ToolOutputNamespace => {

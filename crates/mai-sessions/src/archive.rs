@@ -130,6 +130,7 @@ pub(super) fn durable_through(paths: &Paths) -> Result<u64> {
 }
 
 pub(super) fn append(
+    connection: &mut Option<Connection>,
     paths: &Paths,
     epoch: RuntimeEpoch,
     base: u64,
@@ -177,7 +178,10 @@ pub(super) fn append(
             .map(|input| (turn.turn_id.as_str(), input))
     });
     billing::record(paths, turn_input, &records)?;
-    let mut db = FORMAT.write(&paths.archive())?;
+    let db = match connection {
+        Some(db) => db,
+        None => connection.insert(FORMAT.write(&paths.archive())?),
+    };
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let through = watermark(&tx)?;
     if through.checked_add(1) != Some(cursor) {

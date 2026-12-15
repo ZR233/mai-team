@@ -73,7 +73,8 @@ pub(super) struct HistoryWriter {
     pub epoch: RuntimeEpoch,
     budget: Arc<Budget>,
     progress: Mutex<Progress>,
-    serial: tokio::sync::Mutex<()>,
+    // 独占写端串行复用一个连接，读端在提交之间仍能附着同一 WAL。
+    archive: tokio::sync::Mutex<Option<rusqlite::Connection>>,
     changed: Arc<Notify>,
     published: Arc<PublishedWatermark>,
     pub reads: Arc<RwLock<()>>,
@@ -94,7 +95,7 @@ impl HistoryWriter {
             epoch,
             budget,
             progress: Mutex::default(),
-            serial: tokio::sync::Mutex::default(),
+            archive: tokio::sync::Mutex::default(),
             changed: Arc::new(Notify::new()),
             published,
             reads: Arc::default(),
@@ -133,8 +134,16 @@ impl HistoryWriter {
         })
     }
 
+    pub async fn close_archive(&self) -> Result<()> {
+        // 最后一个连接关闭可能触发检查点，必须在交还文件租约前完成。
+        if let Some(db) = self.archive.lock().await.take() {
+            tokio::task::spawn_blocking(move || drop(db)).await?;
+        }
+        Ok(())
+    }
+
     pub async fn drain(&self, mode: Drain) -> Result<()> {
-        let _serial = self.serial.lock().await;
+        let mut archive = self.archive.lock().await;
         loop {
             // I/O 期间原 export 仍在队首，只有 SQLite 提交成功才能移除。
             let export = {
@@ -152,15 +161,18 @@ impl HistoryWriter {
             let paths = self.paths.clone();
             let epoch = self.epoch;
             let base = self.base;
-            let result =
-                tokio::task::spawn_blocking(move || archive::append(&paths, epoch, base, &export))
-                    .await;
-            let result = result
-                .map_err(SessionStoreError::from)
-                .and_then(std::convert::identity);
+            let mut db = archive.take();
+            let result = tokio::task::spawn_blocking(move || {
+                archive::append(&mut db, &paths, epoch, base, &export)?;
+                Ok(db)
+            })
+            .await
+            .map_err(SessionStoreError::from)
+            .and_then(std::convert::identity);
             let mut progress = self.progress();
             match result {
-                Ok(()) => {
+                Ok(db) => {
+                    *archive = db;
                     let entry = progress.queue.pop_front().expect("单 writer 的待提交项");
                     progress.bytes -= entry.bytes;
                     *self.budget.bytes.lock().expect("共享输出额度") -= entry.bytes;

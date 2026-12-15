@@ -94,14 +94,19 @@ impl Paths {
         }
     }
 
-    pub fn delete(&self) -> Result<bool> {
+    pub fn delete(&self, scope: crate::SessionRemoval) -> Result<bool> {
         let exists = self.check_agent_dir()?;
-        if !exists && !regular_file_exists(&self.ledger())? {
+        if !exists
+            && (scope == crate::SessionRemoval::ArchivedExecution
+                || !regular_file_exists(&self.ledger())?)
+        {
             return Ok(false);
         }
         let _writer = self.exclusive_lock("writer")?;
         let _readers = self.exclusive_lock("access")?;
-        crate::billing::expire(self)?;
+        if scope == crate::SessionRemoval::ExpiredSession {
+            crate::billing::expire(self)?;
+        }
         if !exists {
             return Ok(false);
         }
