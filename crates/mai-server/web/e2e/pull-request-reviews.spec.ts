@@ -191,6 +191,8 @@ async function installReviewFixture(page: Page) {
       items: [{ job: reviewJob("skipped-job", 42, "skipped", 0) }, { job: reviewJob("executed-job", 42, "succeeded", 1) }],
       page: 1, page_size: 20, total_items: 2, total_pages: 1,
     })
+    if (path === "/projects/project-1/review-jobs/approved-job") return json(route, { ...approvedReviewJob("approved-job", 41), attempts: [] })
+    if (path === "/projects/project-1/review-jobs/closed-job") return json(route, { ...approvedReviewJob("closed-job", 40), attempts: [] })
     if (path === "/projects/project-1/review-jobs/executed-job") return json(route, { ...reviewJob("executed-job", 42, "succeeded", 1), attempts: [reviewRun] })
     if (path === reviewRunPath) return json(route, { ...reviewRun, timeline: { kind: "archived" } })
     if (path === `${reviewRunPath}/timeline`) return json(route, reviewArchivePage(url.searchParams.has("before")))
@@ -223,7 +225,7 @@ function reviewPage(page: number) {
       { pr: 40, latest_job: approvedReviewJob("closed-job", 40), history_count: 1, lifecycle_state: "closed", state_changed_at: "2026-08-12T00:30:00Z" },
     ]
     : [{ pr: 42, latest_job: reviewJob("skipped-job", 42, "skipped", 0), history_count: 2, lifecycle_state: "open", state_changed_at: null }]
-  return { reviews, page, page_size: 20, total_items: 21, total_pages: 2, summary: { active: 0, succeeded: 1, skipped: 19, failed: 1 } }
+  return { reviews, page, page_size: 20, total_items: 21, total_pages: 2, summary: { waiting_ci: 0, queued: 0, preparing: 0, running: 0, active: 0, succeeded: 1, skipped: 19, failed: 1 } }
 }
 
 function reviewJob(id: string, pr: number, status: string, attemptCount: number) {
@@ -299,3 +301,39 @@ function projectDetail() {
 function json(route: Route, body: unknown) {
   return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) })
 }
+
+test("等待 CI 与执行分开统计，详情只查询当前提交的检查", async ({ page }, testInfo) => {
+  const head = "2f215ef0071320ca70ebf7712212c0b2b2f38f12"
+  const checks = `/projects/project-1/pull-request-reviews/3389/checks/${head}`
+  let queries = 0
+  await page.route("**/projects/project-1/pull-request-reviews?*", route => json(route, {
+    page: 1, page_size: 20, total_items: 4, total_pages: 1,
+    summary: { active: 3, waiting_ci: 1, queued: 1, preparing: 1, running: 1, succeeded: 0, skipped: 0, failed: 0 },
+    reviews: [
+      ...["running", "preparing", "queued"].map((status, i) => ({
+        pr: 3404 - i, lifecycle_state: "open", history_count: 1,
+        latest_job: { ...reviewJob("job-" + i, 3404 - i, status, i === 0 ? 1 : 0), head_sha: ["d0db7683f4", "4ca755cc20", "79c0bd012f"][i] },
+      })),
+      { pr: 3389, lifecycle_state: "open", history_count: 0, waiting_ci: { head_sha: head, since: "2026-12-15T06:00:00Z", next_check_at: new Date(Date.now() + 60000).toISOString() } },
+    ],
+  }))
+  await page.route("**" + checks, route => {
+    queries++
+    return json(route, [{ name: "Preflight / Formatting + publish dry-run", status: "queued" }, { name: "Starry / QEMU AArch64", status: "in_progress" }])
+  })
+  await page.goto("/projects/project-1?view=review")
+  await expect(pullRequestEntry(page, 3389)).toBeVisible()
+  await expect(page.getByLabel("Review job summary")).toContainText("Waiting for CI1")
+  expect(queries).toBe(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy()
+  await page.screenshot({ path: testInfo.outputPath("queue.png") })
+  await pullRequestEntry(page, 3389).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog.getByText("2 pending checks")).toBeVisible()
+  await expect(dialog.getByText("Starry / QEMU AArch64")).toBeVisible()
+  await expect(dialog.getByRole("button", { name: "Re-review" })).toHaveCount(0)
+  await expect(dialog.getByRole("combobox")).toHaveCount(0)
+  await expect(dialog.getByRole("link", { name: "View checks on GitHub" })).toHaveAttribute("href", new RegExp(head))
+  expect(queries).toBe(1)
+  await page.screenshot({ path: testInfo.outputPath("checks.png"), animations: "disabled" })
+})

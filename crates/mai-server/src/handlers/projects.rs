@@ -759,3 +759,12 @@ esac
         path.to_string_lossy().into_owned()
     }
 }
+
+pub(crate) async fn pending_review_checks(
+    State(state): State<Arc<AppState>>,
+    Path((id, pr, head)): Path<(ProjectId, u64, String)>,
+) -> std::result::Result<Json<Vec<mai_protocol::PendingReviewCheck>>, ApiError> {
+    Ok(Json(
+        state.runtime.pending_review_checks(id, pr, &head).await?,
+    ))
+}

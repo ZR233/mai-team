@@ -52,6 +52,20 @@ pub(crate) fn new_project_review_job(input: NewProjectReviewJob) -> ProjectRevie
     }
 }
 
+/// 正常排空只交还已归档的执行权，保留真实尝试次数和之前的失败窗口。
+pub(super) fn release_interrupted_claim(job: &mut ProjectReviewJobSummary, at: DateTime<Utc>) {
+    job.status = if job.submission_intent.is_some() {
+        ProjectReviewJobStatus::Reconciling
+    } else {
+        ProjectReviewJobStatus::RetryWaiting
+    };
+    job.updated_at = at;
+    job.next_attempt_at = Some(at);
+    job.active_run_id = None;
+    job.lease_owner = None;
+    job.lease_expires_at = None;
+}
+
 pub(crate) fn schedule_retry(
     job: &mut ProjectReviewJobSummary,
     failure: ProjectReviewFailure,

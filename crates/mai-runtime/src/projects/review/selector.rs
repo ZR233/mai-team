@@ -16,6 +16,7 @@ const SELECTOR_CANDIDATE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProjectReviewDiscoveryAdmissionInput {
+    pub(crate) started_at: chrono::DateTime<chrono::Utc>,
     pub(crate) eligible: Vec<SelectedProjectReviewPr>,
     pub(crate) pending_ci: Vec<SelectedProjectReviewPr>,
 }
@@ -59,7 +60,10 @@ pub(crate) async fn run_project_review_selector(
     let owner = github_path_segment(&summary.owner);
     let repo = github_path_segment(&summary.repo);
     let mut page = 1_u64;
-    let mut input = ProjectReviewDiscoveryAdmissionInput::default();
+    let mut input = ProjectReviewDiscoveryAdmissionInput {
+        started_at: chrono::Utc::now(),
+        ..Default::default()
+    };
     let mut counts = ProjectReviewDiscoveryCounts::default();
     let mut errors = Vec::new();
     loop {

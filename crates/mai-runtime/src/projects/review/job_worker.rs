@@ -17,7 +17,7 @@ pub(super) async fn run_claimed_project_review_job(
     job: ProjectReviewJobSummary,
     owner: String,
 ) -> Result<bool> {
-    with_review_heartbeat(ops, job.id, owner.clone(), |cancel| {
+    with_review_heartbeat(ops, job.id, job.lease_expires_at, owner.clone(), |cancel| {
         execute_claim(ops, job, owner, cancel)
     })
     .await
@@ -26,6 +26,7 @@ pub(super) async fn run_claimed_project_review_job(
 async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
     ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
     job_id: uuid::Uuid,
+    lease_expires_at: Option<chrono::DateTime<Utc>>,
     owner: String,
     execute: impl FnOnce(CancellationToken) -> F,
 ) -> Result<bool> {
@@ -37,6 +38,7 @@ async fn with_review_heartbeat<F: std::future::Future<Output = Result<bool>>>(
         ops.ops.clone(),
         ops.project_id,
         job_id,
+        lease_expires_at,
         owner,
         heartbeat_cancel.clone(),
         attempt_cancel.clone(),
@@ -241,6 +243,13 @@ async fn execute_claim(
             project_job_state_projection(ops, &current, None, None).await;
             return Ok(true);
         }
+        Err(crate::RuntimeError::TurnCancelled)
+            if ops.cancellation_token.is_cancelled()
+                && current.attempt_count < current.max_attempts =>
+        {
+            super::job::release_interrupted_claim(&mut current, Utc::now());
+            (None, None)
+        }
         Err(crate::RuntimeError::TurnCancelled) => {
             apply_review_failure(
                 &mut current,
@@ -299,7 +308,6 @@ async fn settle_cancelled_claim(
     job_id: uuid::Uuid,
     owner: &str,
 ) -> bool {
-    use mai_protocol::ProjectReviewJobStatus;
     let Ok(Some(mut job)) = ops
         .ops
         .load_project_review_job(ops.project_id, job_id)
@@ -315,15 +323,7 @@ async fn settle_cancelled_claim(
         release_terminal_lease(ops, &mut job, owner).await;
     } else {
         // 不重复执行可能已经发出的提交；只释放租约，恢复原 Job 的准备或对账。
-        job.status = if job.submission_intent.is_some() {
-            ProjectReviewJobStatus::Reconciling
-        } else {
-            ProjectReviewJobStatus::RetryWaiting
-        };
-        job.updated_at = Utc::now();
-        job.next_attempt_at = Some(job.updated_at);
-        job.lease_owner = None;
-        job.lease_expires_at = None;
+        super::job::release_interrupted_claim(&mut job, Utc::now());
         let _ = ops
             .ops
             .save_claimed_project_review_job(job.clone(), owner.to_owned())

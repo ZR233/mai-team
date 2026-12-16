@@ -5,7 +5,8 @@ pub(crate) const SAVE_TASK_PLAN_DESCRIPTION: &str = "保存或更新任务计划
      计划必须决策完备，确保 Executor 实施时无需再做设计拍板。\
      保存前如仍有歧义，请先调用 `request_user_input` 向用户澄清。";
 
-pub(crate) const SUBMIT_REVIEW_RESULT_DESCRIPTION: &str = "为任务工作流提交结构化审查结论。仅绑定到任务的审查 Agent 可调用。";
+pub(crate) const SUBMIT_REVIEW_RESULT_DESCRIPTION: &str =
+    "为任务工作流提交结构化审查结论。仅绑定到任务的审查 Agent 可调用。";
 
 pub(crate) const SAVE_ARTIFACT_DESCRIPTION: &str = "将文件注册为可供用户下载的交付物。\
      当你生成了报告、代码产物、导出数据或文档等可供用户在 Web 界面下载的交付文件时，请调用此工具。";
@@ -15,7 +16,7 @@ pub(crate) const READ_TOOL_ARTIFACT_DESCRIPTION: &str = "从已归档的输出�
      `artifactId` 使用回执中的 `id`（对 `exec` 为 `stdout` 或 `stderr`）；仅 `github_api_request` 可省略 `artifactId`。\
      托管进程仍在运行时，请用 `proc.read` 读取输出流。\
      仅选择一种范围模式：`lines` 为 UTF-8 文本（起始行号从 1 开始，`limit` 最多 500）；\
-     `bytes` 为 base64 字节（起始偏移从 0 开始，`limit` 最多 65536）。";
+     `bytes` 为 base64 字节（起始偏移从 0 开始，`limit` 最多 65536）。下一页的 offset 取返回的 nextStartLine 或 nextStartByte，末页省略该字段，立即停止读取。";
 
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

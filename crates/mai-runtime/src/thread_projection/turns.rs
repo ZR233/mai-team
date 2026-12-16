@@ -212,8 +212,8 @@ fn failure(
                         SdkKind::Quota
                         | SdkKind::RateLimit
                         | SdkKind::ServiceBusy
-                        | SdkKind::ContextLimit
-                        | SdkKind::OutputLimit => Kind::Capacity,
+                        | SdkKind::ContextLimit => Kind::Capacity,
+                        SdkKind::OutputLimit => Kind::OutputLimit,
                         SdkKind::InvalidRequest => Kind::Configuration,
                         SdkKind::ContentBlocked | SdkKind::Protocol => Kind::Protocol,
                         SdkKind::Transport => Kind::Transport,
@@ -228,7 +228,7 @@ fn failure(
                         }
                     };
                     TurnFailure {
-                        category: if kind == Kind::Capacity {
+                        category: if matches!(kind, Kind::Capacity | Kind::OutputLimit) {
                             TurnFailureCategory::ProviderCapacity
                         } else {
                             TurnFailureCategory::Provider

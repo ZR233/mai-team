@@ -461,7 +461,7 @@ function reviewPage(reviews: PullRequestReviewSummary[], page: number) {
     page_size: 20,
     total_items: 21,
     total_pages: 2,
-    summary: { active: 0, succeeded: 1, skipped: 0, failed: 1 },
+    summary: { waiting_ci: 0, queued: 0, preparing: 0, running: 0, active: 0, succeeded: 1, skipped: 0, failed: 1 },
   }
 }
 

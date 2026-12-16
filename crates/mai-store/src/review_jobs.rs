@@ -14,6 +14,9 @@ use crate::review_ci_watches::upsert_project_review_ci_watch_on_connection;
 use crate::*;
 
 mod aggregation;
+mod head;
+pub(crate) use head::accept_pending_head;
+use head::{newer_head_exists, supersede_job};
 mod attempts;
 pub(crate) mod storage;
 
@@ -80,6 +83,7 @@ pub enum ProjectReviewCiPendingSkipResult {
 impl MaiStore {
     pub async fn admit_project_review_discovery(
         &self,
+        observed_at: DateTime<Utc>,
         candidates: Vec<ProjectReviewJobSummary>,
         watches: Vec<ProjectReviewCiWatch>,
     ) -> Result<ProjectReviewDiscoveryAdmission> {
@@ -91,6 +95,14 @@ impl MaiStore {
             let mut admission = ProjectReviewDiscoveryAdmission::default();
             for candidate in candidates {
                 validate_discovery_candidate(&candidate)?;
+                if newer_head_exists(&transaction,candidate.project_id,candidate.pr,&candidate.head_sha,observed_at)? {
+                    admission.suppressed.push(candidate.pr);
+                    continue;
+                }
+                transaction.execute(
+                    "DELETE FROM project_review_ci_watches WHERE project_id=?1 AND pr=?2 AND head_sha=?3",
+                    params![candidate.project_id.to_string(),u64_to_i64(candidate.pr),candidate.head_sha],
+                )?;
                 let has_active =
                     load_active_job(&transaction, candidate.project_id, candidate.pr)?.is_some();
                 if !has_active
@@ -169,8 +181,9 @@ impl MaiStore {
             }
             for watch in watches {
                 validate_discovery_watch(&watch)?;
-                admission.watched.push(watch.pr);
-                upsert_project_review_ci_watch_on_connection(&transaction, &watch)?;
+                if upsert_project_review_ci_watch_on_connection(&transaction, &watch)? {
+                    admission.watched.push(watch.pr);
+                }
             }
             transaction.commit()?;
             Ok(admission)
@@ -863,18 +876,16 @@ fn enqueue_in_transaction(
                 job,
             });
         }
-        transaction.execute(
-            "UPDATE project_review_jobs SET status = 'superseded', finished_at = ?1,
-             next_attempt_at=CASE WHEN submission_intent_json IS NOT NULL AND submission_receipt_json IS NULL THEN ?1 END,
-             updated_at = ?1 WHERE id = ?2",
-            params![candidate.created_at.to_rfc3339(), existing.id],
-        )?;
-        ensure_project_review_cleanup_tasks(
-            transaction,
-            parse_uuid(&existing.id)?,
-            candidate.created_at,
-        )?;
+        supersede_job(transaction, &existing, candidate.created_at)?;
     }
+    transaction.execute(
+        "DELETE FROM project_review_ci_watches WHERE project_id=?1 AND pr=?2 AND head_sha<>?3",
+        params![
+            candidate.project_id.to_string(),
+            u64_to_i64(candidate.pr),
+            candidate.head_sha
+        ],
+    )?;
     upsert_job(transaction, &candidate)?;
     Ok(ProjectReviewJobEnqueueResult {
         disposition: ProjectReviewJobEnqueueDisposition::Queued,

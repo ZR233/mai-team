@@ -267,6 +267,24 @@ async fn commit_time(
         .and_then(|person| person.date))
 }
 
+/// 详情按观察记录绑定的提交查询，不接受任意仓库或提交作为代理请求。
+pub(crate) async fn pending_checks(
+    ops: &impl ProjectReviewEligibilityOps,
+    project_id: ProjectId,
+    head: &str,
+) -> Result<Vec<mai_protocol::PendingReviewCheck>> {
+    let project = ops.project_summary(project_id).await?;
+    Ok(check_signals(
+        ops,
+        project_id,
+        &github_path_segment(&project.owner),
+        &github_path_segment(&project.repo),
+        head,
+    )
+    .await?
+    .pending)
+}
+
 async fn check_signals(
     ops: &impl ProjectReviewEligibilityOps,
     project_id: ProjectId,
@@ -278,21 +296,27 @@ async fn check_signals(
         "/repos/{owner}/{repo}/commits/{}/check-runs?per_page=100",
         github_path_segment(head_sha)
     );
-    let check_runs = decode_github_json::<GithubCheckRunResponse>(
-        ops.github_api_get_json(project_id, checks_path).await?,
-        "list check runs",
-    )?
-    .check_runs;
-    let mut checks = CandidateChecks {
-        signals: check_runs
-            .into_iter()
-            .map(|run| CheckSignal {
-                status: run.status,
-                conclusion: run.conclusion,
-            })
-            .collect(),
-        combined_status_state: None,
-    };
+    let mut checks = CandidateChecks::default();
+    let mut page = 1;
+    loop {
+        let path = if page == 1 {
+            checks_path.clone()
+        } else {
+            format!("{checks_path}&page={page}")
+        };
+        let response = decode_github_json::<GithubCheckRunResponse>(
+            ops.github_api_get_json(project_id, path).await?,
+            "list check runs",
+        )?;
+        let count = response.check_runs.len();
+        for run in response.check_runs {
+            checks.push(run.name, run.status, run.conclusion);
+        }
+        if count < 100 || checks.signals.len() >= response.total_count {
+            break;
+        }
+        page += 1;
+    }
     // Check run 已能证明 CI 未完成时，无需再查询 legacy status。
     if checks.has_running_ci() {
         return Ok(checks);
@@ -305,12 +329,9 @@ async fn check_signals(
         ops.github_api_get_json(project_id, status_path).await?,
         "get combined status",
     )?;
-    checks
-        .signals
-        .extend(combined_status.statuses.iter().map(|status| CheckSignal {
-            status: status.state.clone(),
-            conclusion: None,
-        }));
+    for status in combined_status.statuses {
+        checks.push(status.context, status.state, None);
+    }
     checks.combined_status_state = combined_status.state;
     Ok(checks)
 }
@@ -389,11 +410,22 @@ struct GithubCommitPerson {
 
 #[derive(Debug, Clone, Default)]
 struct CandidateChecks {
+    pending: Vec<mai_protocol::PendingReviewCheck>,
     signals: Vec<CheckSignal>,
     combined_status_state: Option<String>,
 }
 
 impl CandidateChecks {
+    fn push(&mut self, name: Option<String>, status: Option<String>, conclusion: Option<String>) {
+        if let Some(value) = status.as_ref().filter(|value| is_pending_ci_state(value)) {
+            self.pending.push(mai_protocol::PendingReviewCheck {
+                name: name.unwrap_or_default(),
+                status: value.clone(),
+            });
+        }
+        self.signals.push(CheckSignal { status, conclusion });
+    }
+
     fn has_running_ci(&self) -> bool {
         self.signals
             .iter()
@@ -404,11 +436,14 @@ impl CandidateChecks {
 #[derive(Debug, Clone, Deserialize)]
 struct GithubCheckRunResponse {
     #[serde(default)]
+    total_count: usize,
+    #[serde(default)]
     check_runs: Vec<GithubCheckRun>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubCheckRun {
+    name: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -425,6 +460,7 @@ struct GithubCombinedStatus {
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubStatusContext {
+    context: Option<String>,
     #[serde(default)]
     state: Option<String>,
 }

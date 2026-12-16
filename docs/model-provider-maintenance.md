@@ -64,6 +64,8 @@ HTTP transport，不增加专用 provider enum/runtime。
 Responses-compatible 网关的额外 header 保存在账号实例的 `http_headers` 中，HTTP 和 WebSocket
 使用同一账号路由配置。
 
+模型目录中的输出容量只描述供应商能力。角色执行、独立搜索和内置智谱视觉工具均不设置额外的输出 Token 上限。供应商仍可限制单次生成。自动审查遇到 SDK 的 OutputLimit 时，在原任务上按现有重试预算续接，保留提交核对。上下文超限不按输出截断处理。
+
 模型输出 token 字段使用类型化策略 `omit | max_output_tokens | max_completion_tokens | max_tokens`。
 产品投影必须同时携带 provider wire protocol：Responses 的 `omit` 不得回退成 Chat Completions 的
 `max_tokens`。这类策略属于模型 wire 元数据，不由 Web 根据模型或 provider ID 推断。

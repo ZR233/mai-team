@@ -2142,7 +2142,7 @@ async fn review_discovery_admission_rolls_back_the_whole_batch() {
     let invalid = test_review_job(project_id, 0, "", None);
 
     let error = store
-        .admit_project_review_discovery(vec![retry, valid, invalid], Vec::new())
+        .admit_project_review_discovery(Utc::now(), vec![retry, valid, invalid], Vec::new())
         .await
         .expect_err("invalid candidate must roll back recovery and insertion");
 
@@ -2185,6 +2185,7 @@ async fn review_discovery_admission_batches_jobs_and_ci_watches() {
 
     let initial = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 42, "head-a", None)],
             vec![watch.clone()],
         )
@@ -2205,6 +2206,7 @@ async fn review_discovery_admission_batches_jobs_and_ci_watches() {
 
     let repeated = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 42, "head-a", None)],
             Vec::new(),
         )
@@ -2222,6 +2224,7 @@ async fn review_discovery_admission_batches_jobs_and_ci_watches() {
 
     let new_head = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 42, "head-b", None)],
             Vec::new(),
         )
@@ -2291,7 +2294,7 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
     )
     .unwrap();
     let blocked = store
-        .admit_project_review_discovery(vec![candidate.clone()], Vec::new())
+        .admit_project_review_discovery(Utc::now(), vec![candidate.clone()], Vec::new())
         .await
         .unwrap();
     assert_eq!(vec![expected.clone()], blocked.deduped);
@@ -2316,7 +2319,7 @@ async fn review_discovery_requeues_same_logical_failed_job_until_attempts_exhaus
     expected.finished_at = None;
 
     let admission = store
-        .admit_project_review_discovery(vec![candidate], Vec::new())
+        .admit_project_review_discovery(Utc::now(), vec![candidate], Vec::new())
         .await
         .expect("requeue failed job with attempts remaining");
 
@@ -2375,6 +2378,7 @@ async fn review_discovery_suppresses_exhausted_failed_head_only() {
 
     let same_head = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 44, "failed-head", None)],
             Vec::new(),
         )
@@ -2385,6 +2389,7 @@ async fn review_discovery_suppresses_exhausted_failed_head_only() {
 
     let new_head = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 44, "new-head", None)],
             Vec::new(),
         )
@@ -2425,6 +2430,7 @@ async fn review_discovery_does_not_requeue_ambiguous_submission() {
 
     let admission = store
         .admit_project_review_discovery(
+            Utc::now(),
             vec![test_review_job(project_id, 45, "ambiguous-head", None)],
             Vec::new(),
         )
@@ -2605,7 +2611,7 @@ async fn review_ci_watch_persists_latest_head_and_recovers_pr_mapping() {
     assert_eq!(updated.head_sha, persisted.head_sha);
     assert_eq!(updated.delivery_id, persisted.delivery_id);
     assert_eq!(updated.reason, persisted.reason);
-    assert_eq!(now, persisted.created_at);
+    assert_eq!(updated.created_at, persisted.created_at);
     assert_eq!(
         vec![1520],
         store
@@ -2831,7 +2837,11 @@ async fn job_preflight_preserves_existing_ci_watch_generation_and_cooldown() {
             .expect("persist new head watch");
 
         assert_eq!(
-            ProjectReviewCiPendingSkipResult::Skipped,
+            if head_sha == "old-head" {
+                ProjectReviewCiPendingSkipResult::Skipped
+            } else {
+                ProjectReviewCiPendingSkipResult::LostLease
+            },
             store
                 .skip_claimed_project_review_job_for_ci_pending(
                     old_job.job.id,
@@ -4864,14 +4874,16 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
             reviews: vec![
                 ProjectPullRequestReviewSummary {
                     pr: 45,
-                    latest_job: active,
+                    progress: mai_protocol::ProjectReviewProgress::LatestJob(Box::new(active)),
                     history_count: 1,
                     lifecycle_state: ProjectPullRequestLifecycleState::Open,
                     state_changed_at: None,
                 },
                 ProjectPullRequestReviewSummary {
                     pr: 44,
-                    latest_job: second_succeeded,
+                    progress: mai_protocol::ProjectReviewProgress::LatestJob(Box::new(
+                        second_succeeded
+                    )),
                     history_count: 1,
                     lifecycle_state: ProjectPullRequestLifecycleState::Open,
                     state_changed_at: None,
@@ -4882,6 +4894,10 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
             total_items: 4,
             total_pages: 2,
             summary: ProjectPullRequestReviewStatusSummary {
+                waiting_ci: 0,
+                queued: 1,
+                preparing: 0,
+                running: 0,
                 active: 1,
                 succeeded: 1,
                 skipped: 1,
@@ -4899,14 +4915,16 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
             reviews: vec![
                 ProjectPullRequestReviewSummary {
                     pr: 43,
-                    latest_job: failed,
+                    progress: mai_protocol::ProjectReviewProgress::LatestJob(Box::new(failed)),
                     history_count: 1,
                     lifecycle_state: ProjectPullRequestLifecycleState::Open,
                     state_changed_at: None,
                 },
                 ProjectPullRequestReviewSummary {
                     pr: 42,
-                    latest_job: skipped.clone(),
+                    progress: mai_protocol::ProjectReviewProgress::LatestJob(Box::new(
+                        skipped.clone()
+                    )),
                     history_count: 3,
                     lifecycle_state: ProjectPullRequestLifecycleState::Open,
                     state_changed_at: None,
@@ -4917,6 +4935,10 @@ async fn pull_request_review_pages_aggregate_latest_jobs_and_preserve_attempt_hi
             total_items: 4,
             total_pages: 2,
             summary: ProjectPullRequestReviewStatusSummary {
+                waiting_ci: 0,
+                queued: 1,
+                preparing: 0,
+                running: 0,
                 active: 1,
                 succeeded: 1,
                 skipped: 1,
@@ -5395,6 +5417,7 @@ async fn review_recovery_never_updates_a_different_projects_broken_job() {
     );
 }
 
+mod review_ci_progress;
 mod review_consumers;
 mod reviewer_recovery;
 
@@ -5491,7 +5514,7 @@ async fn discovery_does_not_resubmit_a_permanent_failure_on_the_same_head() {
     store.save_project_review_job(job).await.unwrap();
     let candidate = test_review_job(project, 3225, "unchanged", None);
     let result = store
-        .admit_project_review_discovery(vec![candidate], vec![])
+        .admit_project_review_discovery(Utc::now(), vec![candidate], vec![])
         .await
         .unwrap();
     assert_eq!((vec![3225], 0), (result.suppressed, result.queued.len()));

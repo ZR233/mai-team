@@ -282,6 +282,10 @@ pub(crate) fn create_router(state: Arc<AppState>) -> Router {
             post(handlers::projects::refresh_project_pull_request_state),
         )
         .route(
+            "/projects/{id}/pull-request-reviews/{pr}/checks/{head}",
+            get(handlers::projects::pending_review_checks),
+        )
+        .route(
             "/projects/{id}/pull-request-reviews/{pr}/history",
             get(handlers::projects::list_project_pull_request_review_history),
         )

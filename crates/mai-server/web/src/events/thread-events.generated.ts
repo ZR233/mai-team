@@ -103,7 +103,7 @@ export type PendingInteractionState = { operationId: string, };
 
 export type PromptPrefixChangedReason = "initial" | "promptScopeChanged" | "providerChanged" | "modelChanged" | "baseInstructionsChanged" | "globalInstructionsChanged" | "modeRoleChanged" | "skillCatalogChanged" | "workspaceInstructionsChanged" | "requestPropertiesChanged" | "fixedPrefixChanged" | "toolSchemaChanged" | "contextCompacted" | "contextAppended" | "contextRecovered";
 
-export type ProviderFailureKind = "authentication" | "authorization" | "capacity" | "configuration" | "transport" | "protocol" | "unknown";
+export type ProviderFailureKind = "authentication" | "authorization" | "capacity" | "outputLimit" | "configuration" | "transport" | "protocol" | "unknown";
 
 export type QueuedThreadAgent = null;
 

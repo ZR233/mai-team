@@ -1,6 +1,6 @@
 use chrono::{TimeDelta, Utc};
 use mai_protocol::ProjectReviewJobSummary;
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::worker::ProjectReviewWorkerOps;
@@ -13,15 +13,21 @@ pub(super) async fn run_project_review_job_heartbeat(
     ops: impl ProjectReviewWorkerOps,
     project_id: mai_protocol::ProjectId,
     job_id: uuid::Uuid,
+    lease_expires_at: Option<chrono::DateTime<Utc>>,
     owner: String,
     cancellation_token: CancellationToken,
     attempt_cancellation_token: CancellationToken,
 ) {
     let mut completed_heartbeats = 0;
-    let mut consecutive_failures = 0;
+    // 只以已获确认的租约为准。等待写锁的时间也算在租期内。
+    let mut confirmed_until = Instant::now()
+        + lease_expires_at
+            .and_then(|end| (end - Utc::now()).to_std().ok())
+            .unwrap_or_default();
     loop {
         tokio::select! {
             _ = sleep(heartbeat_delay(completed_heartbeats)) => {
+                let started = Instant::now();
                 let current_time = Utc::now();
                 let heartbeat = wait_heartbeat_operation(
                     &cancellation_token,
@@ -36,7 +42,7 @@ pub(super) async fn run_project_review_job_heartbeat(
                 match heartbeat {
                     HeartbeatOperation::Completed(Ok(true)) => {
                         completed_heartbeats += 1;
-                        consecutive_failures = 0;
+                        confirmed_until = started + Duration::from_secs(super::job::REVIEW_JOB_LEASE_SECONDS as u64);
                     }
                     HeartbeatOperation::Completed(Ok(false)) => {
                         let current = wait_heartbeat_operation(
@@ -70,7 +76,9 @@ pub(super) async fn run_project_review_job_heartbeat(
                         break;
                     }
                     HeartbeatOperation::Completed(Err(error)) => {
-                        if heartbeat_error_requires_attempt_cancellation(&error) || consecutive_failures >= 1 {
+                        let next_completion = Instant::now() + REVIEW_JOB_HEARTBEAT_RETRY_DELAY
+                            + REVIEW_JOB_HEARTBEAT_OPERATION_TIMEOUT;
+                        if heartbeat_error_requires_attempt_cancellation(&error) || next_completion >= confirmed_until {
                             tracing::warn!(job_id = %job_id, "review job heartbeat failed: {error}");
                             attempt_cancellation_token.cancel();
                             break;
@@ -80,7 +88,6 @@ pub(super) async fn run_project_review_job_heartbeat(
                             retry_delay_ms = REVIEW_JOB_HEARTBEAT_RETRY_DELAY.as_millis(),
                             "review job heartbeat hit temporary SQLite contention; retrying"
                         );
-                        consecutive_failures += 1;
                         completed_heartbeats = 0;
                         if !wait_heartbeat_retry(&cancellation_token).await {
                             break;

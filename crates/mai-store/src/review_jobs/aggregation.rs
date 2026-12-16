@@ -74,45 +74,70 @@ impl MaiStore {
     }
 }
 
+// 先按 PR 选择当前状态，再计数和分页。观察记录不占执行槽，也不虚构审查历史。
+fn progress_cte() -> String {
+    let active = active_review_job_statuses_sql();
+    format!("WITH ranked AS (
+        SELECT id, pr, status, created_at, head_sha,
+               COUNT(*) OVER (PARTITION BY pr) AS history_count,
+               ROW_NUMBER() OVER (PARTITION BY pr ORDER BY status IN ({active}) DESC, created_at DESC, id DESC) AS rn
+        FROM project_review_jobs WHERE project_id=?1
+    ), latest AS (SELECT * FROM ranked WHERE rn=1),
+    waiting AS (
+        SELECT w.* FROM project_review_ci_watches w
+        LEFT JOIN latest l ON l.pr=w.pr
+        LEFT JOIN project_pull_request_states p ON p.project_id=w.project_id AND p.pr=w.pr
+        WHERE w.project_id=?1 AND COALESCE(p.state,'open')='open'
+        AND (l.id IS NULL OR (l.status NOT IN ({active}) AND (l.head_sha<>w.head_sha OR l.status<>'succeeded')))
+    ), progress AS (
+        SELECT l.pr,l.id,l.status,l.created_at,l.history_count,NULL AS waiting_head,NULL AS next_check_at
+        FROM latest l WHERE NOT EXISTS(SELECT 1 FROM waiting w WHERE w.pr=l.pr)
+        UNION ALL
+        SELECT w.pr,NULL,'waiting_ci',w.created_at,COALESCE(l.history_count,0),w.head_sha,w.next_check_at
+        FROM waiting w LEFT JOIN latest l ON l.pr=w.pr
+    )")
+}
+
 fn load_review_summary(
     transaction: &rusqlite::Transaction<'_>,
     project_id: ProjectId,
 ) -> Result<(usize, ProjectPullRequestReviewStatusSummary)> {
-    let active_statuses = active_review_job_statuses_sql();
-    let sql = format!(
-        "WITH ranked AS (
-             SELECT status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY pr ORDER BY created_at DESC, id DESC
-                    ) AS review_rank
-             FROM project_review_jobs
-             WHERE project_id = ?1
-         )
-         SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN status IN ({active_statuses}) THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
-         FROM ranked WHERE review_rank = 1"
-    );
-    let values = transaction.query_row(&sql, params![project_id.to_string()], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    Ok((
-        count_to_usize(values.0, "review total")?,
-        ProjectPullRequestReviewStatusSummary {
-            active: count_to_usize(values.1, "active review total")?,
-            succeeded: count_to_usize(values.2, "succeeded review total")?,
-            skipped: count_to_usize(values.3, "skipped review total")?,
-            failed: count_to_usize(values.4, "failed review total")?,
-        },
-    ))
+    let mut summary = ProjectPullRequestReviewStatusSummary::default();
+    let mut total = 0;
+    let mut query = transaction.prepare(&format!(
+        "{} SELECT status,COUNT(*) FROM progress GROUP BY status",
+        progress_cte()
+    ))?;
+    let mut rows = query.query([project_id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let count = count_to_usize(row.get(1)?, "review status total")?;
+        total += count;
+        let status: String = row.get(0)?;
+        if status == "waiting_ci" {
+            summary.waiting_ci = count;
+            continue;
+        }
+        use ProjectReviewJobStatus as Status;
+        let status =
+            Status::from_str(&status).map_err(|e| StoreError::InvalidConfig(e.to_string()))?;
+        if Status::ACTIVE.contains(&status) {
+            summary.active += count;
+        }
+        match status {
+            Status::Queued => summary.queued = count,
+            Status::Preparing => summary.preparing = count,
+            Status::Running => summary.running = count,
+            Status::Succeeded => summary.succeeded = count,
+            Status::Skipped => summary.skipped = count,
+            Status::Failed => summary.failed = count,
+            Status::Cancelled
+            | Status::Superseded
+            | Status::SubmissionPending
+            | Status::Reconciling
+            | Status::RetryWaiting => {}
+        }
+    }
+    Ok((total, summary))
 }
 
 fn load_review_page(
@@ -121,70 +146,55 @@ fn load_review_page(
     page_size: i64,
     offset: i64,
 ) -> Result<Vec<ProjectPullRequestReviewSummary>> {
-    let ranked_columns = PROJECT_REVIEW_JOB_COLUMNS
+    use mai_protocol::ProjectReviewProgress;
+    let columns = PROJECT_REVIEW_JOB_COLUMNS
         .split(',')
-        .map(|column| format!("ranked.{}", column.trim()))
+        .map(|column| format!("j.{}", column.trim()))
         .collect::<Vec<_>>()
         .join(", ");
-    let active_statuses = active_review_job_statuses_sql();
-    let sql = format!(
-        "WITH ranked AS (
-             SELECT {PROJECT_REVIEW_JOB_COLUMNS},
-                    COUNT(*) OVER (PARTITION BY pr) AS history_count,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY pr ORDER BY created_at DESC, id DESC
-                    ) AS review_rank
-             FROM project_review_jobs
-             WHERE project_id = ?1
-         )
-         SELECT {ranked_columns}, ranked.history_count,
-                lifecycle.state, lifecycle.state_changed_at
-         FROM ranked
-         LEFT JOIN project_pull_request_states lifecycle
-           ON lifecycle.project_id = ranked.project_id AND lifecycle.pr = ranked.pr
-         WHERE review_rank = 1
-         ORDER BY CASE
-                    WHEN lifecycle.state = 'closed' THEN 4
-                    WHEN lifecycle.state = 'merged' THEN 3
-                    WHEN ranked.status IN ({active_statuses}) THEN 0
-                    WHEN json_extract(ranked.submission_receipt_json, '$.event') = 'approve' THEN 1
-                    ELSE 2
-                  END ASC,
-                  ranked.created_at DESC, ranked.id DESC
-         LIMIT ?2 OFFSET ?3"
-    );
+    let active = active_review_job_statuses_sql();
+    let sql=format!("{} SELECT {columns}, p.pr AS number,p.history_count,p.waiting_head,p.created_at AS since,p.next_check_at,
+        lifecycle.state,lifecycle.state_changed_at
+        FROM progress p LEFT JOIN project_review_jobs j ON j.id=p.id
+        LEFT JOIN project_pull_request_states lifecycle ON lifecycle.project_id=?1 AND lifecycle.pr=p.pr
+        ORDER BY CASE WHEN lifecycle.state='closed' THEN 5 WHEN lifecycle.state='merged' THEN 4
+            WHEN p.status IN ({active}) THEN 0 WHEN p.status='waiting_ci' THEN 1
+            WHEN json_extract(j.submission_receipt_json,'$.event')='approve' THEN 2 ELSE 3 END,
+            p.created_at DESC,p.id DESC,p.pr DESC LIMIT ?2 OFFSET ?3",progress_cte());
     let mut statement = transaction.prepare(&sql)?;
-    let rows = statement.query_map(params![project_id.to_string(), page_size, offset], |row| {
-        Ok((
-            project_review_job_record(row)?,
-            row.get::<_, i64>(24)?,
-            row.get::<_, Option<String>>(25)?,
-            row.get::<_, Option<String>>(26)?,
-        ))
-    })?;
+    let mut rows = statement.query(params![project_id.to_string(), page_size, offset])?;
     let mut reviews = Vec::new();
-    for row in rows {
-        let (record, history_count, lifecycle_state, state_changed_at) = row?;
-        let latest_job = record.into_summary()?;
-        let lifecycle_state = lifecycle_state
-            .map(|value| {
-                ProjectPullRequestLifecycleState::from_str(&value).map_err(|error| {
-                    StoreError::InvalidConfig(format!(
-                        "invalid persisted pull request lifecycle state `{value}`: {error}"
-                    ))
-                })
+    while let Some(row) = rows.next()? {
+        let progress = match row.get::<_, Option<String>>("waiting_head")? {
+            Some(head_sha) => ProjectReviewProgress::WaitingCi {
+                head_sha,
+                since: DateTime::parse_from_rfc3339(&row.get::<_, String>("since")?)?
+                    .with_timezone(&Utc),
+                next_check_at: DateTime::parse_from_rfc3339(
+                    &row.get::<_, String>("next_check_at")?,
+                )?
+                .with_timezone(&Utc),
+            },
+            None => ProjectReviewProgress::LatestJob(Box::new(
+                project_review_job_record(row)?.into_summary()?,
+            )),
+        };
+        let lifecycle_state = row
+            .get::<_, Option<String>>("state")?
+            .map(|s| {
+                ProjectPullRequestLifecycleState::from_str(&s)
+                    .map_err(|e| StoreError::InvalidConfig(e.to_string()))
             })
             .transpose()?
             .unwrap_or_default();
-        let state_changed_at = state_changed_at
-            .map(|value| {
-                DateTime::parse_from_rfc3339(&value).map(|value| value.with_timezone(&Utc))
-            })
+        let state_changed_at = row
+            .get::<_, Option<String>>("state_changed_at")?
+            .map(|s| DateTime::parse_from_rfc3339(&s).map(|v| v.with_timezone(&Utc)))
             .transpose()?;
         reviews.push(ProjectPullRequestReviewSummary {
-            pr: latest_job.pr,
-            latest_job,
-            history_count: count_to_usize(history_count, "review history total")?,
+            pr: i64_to_u64(row.get("number")?),
+            progress,
+            history_count: count_to_usize(row.get("history_count")?, "review history total")?,
             lifecycle_state,
             state_changed_at,
         });

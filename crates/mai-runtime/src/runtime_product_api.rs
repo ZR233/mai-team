@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProjectReviewEnqueueAdmission {
-    RequireAutoReviewEnabled,
+    Automatic { observed_at: chrono::DateTime<Utc> },
     ManualRequest,
     Replacement(ProjectReviewJobSource),
 }
@@ -212,6 +212,23 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn pending_review_checks(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        pr: u64,
+        head: &str,
+    ) -> Result<Vec<mai_protocol::PendingReviewCheck>> {
+        let watch = self
+            .deps
+            .store
+            .load_project_review_ci_watch(project_id, pr)
+            .await?;
+        if !watch.is_some_and(|watch| watch.head_sha == head) {
+            return Ok(Vec::new());
+        }
+        projects::review::eligibility::pending_checks(self, project_id, head).await
+    }
+
     pub async fn list_project_pull_request_reviews(
         &self,
         project_id: ProjectId,
@@ -391,6 +408,7 @@ impl AgentRuntime {
                 ..Default::default()
             });
         }
+        let observed_at = Utc::now();
         let evaluated = projects::review::eligibility::evaluate_project_review_pr(
             self,
             project_id,
@@ -409,7 +427,7 @@ impl AgentRuntime {
                         delivery_id: request.delivery_id.clone(),
                         reason: request.reason.clone(),
                     }],
-                    ProjectReviewEnqueueAdmission::RequireAutoReviewEnabled,
+                    ProjectReviewEnqueueAdmission::Automatic { observed_at },
                     true,
                 )
                 .await?
@@ -429,7 +447,7 @@ impl AgentRuntime {
                                 + chrono::TimeDelta::seconds(
                                     projects::review::PROJECT_REVIEW_CI_WATCH_INTERVAL_SECS as i64,
                                 ),
-                            created_at: now,
+                            created_at: observed_at,
                             updated_at: now,
                         })
                         .await?;
@@ -484,35 +502,27 @@ impl AgentRuntime {
         self: &Arc<Self>,
         request: ProjectReviewQueueRequest,
     ) -> Result<ProjectReviewQueueSummary> {
-        let project_id = request.project_id;
-        let pr = request.pr;
-        let delivery_id = request.delivery_id.clone();
-        let reason = request.reason.clone();
-        let summary = self
-            .enqueue_project_review_signals_with_admission(
-                project_id,
-                vec![ProjectReviewSignalInput {
-                    pr,
-                    head_sha: request.head_sha,
-                    delivery_id: request.delivery_id,
-                    reason: request.reason,
-                }],
-                ProjectReviewEnqueueAdmission::RequireAutoReviewEnabled,
-                true,
-            )
-            .await?;
-        tracing::info!(
-            project_id = %project_id,
-            pr,
-            delivery_id = delivery_id.as_deref().unwrap_or_default(),
-            reason,
-            queued = ?summary.queued,
-            deduped = ?summary.deduped,
-            ignored = ?summary.ignored,
-            job_ids = ?summary.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
-            "queued completed check project review signal"
-        );
-        Ok(summary)
+        // 单个检查完成不能证明整组 CI 已结束，也不能证明这仍是当前提交。
+        // 已有观察由定时器合并复查，避免同批检查的回调逐条触发 GitHub 查询。
+        if self
+            .deps
+            .store
+            .load_project_review_ci_watch(request.project_id, request.pr)
+            .await?
+            .is_some()
+            || self
+                .deps
+                .store
+                .load_active_project_review_job_for_pr(request.project_id, request.pr)
+                .await?
+                .is_some_and(|job| Some(job.head_sha.as_str()) == request.head_sha.as_deref())
+        {
+            return Ok(ProjectReviewQueueSummary {
+                ignored: vec![request.pr],
+                ..Default::default()
+            });
+        }
+        self.enqueue_project_review_relay_signal(request).await
     }
 
     pub(crate) async fn enqueue_project_review_ci_watch(
@@ -606,7 +616,9 @@ impl AgentRuntime {
         self.enqueue_project_review_signals_with_admission(
             project_id,
             signals,
-            ProjectReviewEnqueueAdmission::RequireAutoReviewEnabled,
+            ProjectReviewEnqueueAdmission::Automatic {
+                observed_at: Utc::now(),
+            },
             start_worker,
         )
         .await
@@ -645,7 +657,7 @@ impl AgentRuntime {
                 delivery_id: None,
                 reason: "discovery".to_string(),
             });
-            candidates.push(projects::review::job::new_project_review_job(
+            let candidate = projects::review::job::new_project_review_job(
                 projects::review::job::NewProjectReviewJob {
                     project_id,
                     pr: selection.pr,
@@ -654,7 +666,8 @@ impl AgentRuntime {
                     delivery_id: None,
                     reason: "discovery".to_string(),
                 },
-            ));
+            );
+            candidates.push(candidate);
         }
         let discovered_at = now();
         let watches = input
@@ -673,7 +686,7 @@ impl AgentRuntime {
                             + chrono::TimeDelta::seconds(
                                 projects::review::PROJECT_REVIEW_CI_WATCH_INTERVAL_SECS as i64,
                             ),
-                        created_at: discovered_at,
+                        created_at: input.started_at,
                         updated_at: discovered_at,
                     })
             })
@@ -681,7 +694,7 @@ impl AgentRuntime {
         let admission = self
             .deps
             .store
-            .admit_project_review_discovery(candidates, watches)
+            .admit_project_review_discovery(input.started_at, candidates, watches)
             .await?;
         let queue = ProjectReviewQueueSummary {
             queued: admission.queued.iter().map(|job| job.pr).collect(),
@@ -747,9 +760,7 @@ impl AgentRuntime {
         let mut summary = ProjectReviewQueueSummary::default();
         let source = match &admission {
             ProjectReviewEnqueueAdmission::ManualRequest => ProjectReviewJobSource::Manual,
-            ProjectReviewEnqueueAdmission::RequireAutoReviewEnabled => {
-                ProjectReviewJobSource::Automatic
-            }
+            ProjectReviewEnqueueAdmission::Automatic { .. } => ProjectReviewJobSource::Automatic,
             ProjectReviewEnqueueAdmission::Replacement(source) => source.clone(),
         };
         for signal in signals {
@@ -816,6 +827,23 @@ impl AgentRuntime {
                     reason: signal.reason,
                 },
             );
+            if let ProjectReviewEnqueueAdmission::Automatic { observed_at } = admission {
+                let accepted = self
+                    .deps
+                    .store
+                    .admit_project_review_discovery(observed_at, vec![candidate], Vec::new())
+                    .await?;
+                summary
+                    .queued
+                    .extend(accepted.queued.iter().map(|job| job.pr));
+                summary
+                    .deduped
+                    .extend(accepted.deduped.iter().map(|job| job.pr));
+                summary.ignored.extend(accepted.suppressed);
+                summary.jobs.extend(accepted.queued);
+                summary.jobs.extend(accepted.deduped);
+                continue;
+            }
             let queued = if admission == ProjectReviewEnqueueAdmission::ManualRequest {
                 match self
                     .deps
