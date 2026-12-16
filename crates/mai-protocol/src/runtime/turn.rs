@@ -275,6 +275,7 @@ pub enum ProviderFailureKind {
     Authentication,
     Authorization,
     Capacity,
+    OutputLimit,
     Configuration,
     Transport,
     Protocol,

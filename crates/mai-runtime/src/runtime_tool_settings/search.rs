@@ -92,7 +92,6 @@ enum SearchPath {
     Standalone {
         endpoint: SearchEndpoint,
         model: String,
-        max_output_tokens: Option<u64>,
     },
 }
 
@@ -157,7 +156,6 @@ pub(super) fn plan_search(
                 http_headers: endpoint.http_headers,
             },
             model,
-            max_output_tokens: entry.model.extra.max_output_tokens,
         });
         break;
     }
@@ -174,15 +172,10 @@ impl SearchPlan {
     pub(super) fn bind(self, config: &WebSearchConfig) -> Result<SearchBinding> {
         let mut binding = SearchBinding::default();
         match self.path {
-            Some(SearchPath::Standalone {
-                endpoint,
-                model,
-                max_output_tokens,
-            }) => {
+            Some(SearchPath::Standalone { endpoint, model }) => {
                 let service = SearchTransport {
                     client: WebSearchClient::new(&endpoint).map_err(invalid_search)?,
                     model,
-                    max_output_tokens,
                     settings: SearchSettings {
                         user_location: config.user_location(),
                         search_context_size: config.context_size,
@@ -229,7 +222,6 @@ struct SearchTransport {
     client: WebSearchClient,
     model: String,
     settings: SearchSettings,
-    max_output_tokens: Option<u64>,
 }
 
 impl web_search::SearchService for SearchTransport {
@@ -246,7 +238,7 @@ impl web_search::SearchService for SearchTransport {
                 input: request.input,
                 commands: request.commands,
                 settings: self.settings.clone(),
-                max_output_tokens: self.max_output_tokens,
+                max_output_tokens: None,
             })
             .await
     }

@@ -274,7 +274,19 @@ pub(crate) fn project_review_cycle_result_for_wait_outcome(
                 retry_after_ms: None,
             },
         },
-        TurnState::Failed(state) => state.failure().clone().into(),
+        TurnState::Failed(state) => {
+            let cause = state.failure();
+            let mut failure = ProjectReviewFailure::from(cause.clone());
+            // 单次生成已结束。由同一审查任务发起续接轮，保留提交核对和真实重试预算。
+            if cause.provider_kind == Some(mai_protocol::ProviderFailureKind::OutputLimit)
+                && failure.retry == RetryDisposition::Permanent
+            {
+                failure.retry = RetryDisposition::Retryable {
+                    retry_after_ms: None,
+                };
+            }
+            failure
+        }
         TurnState::BudgetLimited(state) => {
             // 审查记录保留原有的预算名称，供 API 与已保存日志对照。
             let budget = match state.limit.kind {
@@ -504,6 +516,7 @@ fn is_github_pull_request_review_comment_path(method: &str, path: &str) -> bool 
 
 #[cfg(test)]
 mod tests {
+    mod output_limit;
     use super::*;
     use serde_json::json;
 

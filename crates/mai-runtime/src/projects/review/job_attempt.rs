@@ -19,7 +19,7 @@ use super::runs::FinishReviewRun;
 use super::target::ProjectReviewRequest;
 use crate::{Result, RuntimeError};
 
-const REVIEW_CONTINUATION_PROMPT: &str = "在可重试中断后继续同一个 Pull Request 审查。继续将既有会话笔记作为仅追加的发现台账使用。提交前重新核验固定 PR head，不必重复已完成的调查。仅当某条 GitHub 审查同时指向固定 head 且包含系统提示词指定的精确 `mai-review-job:<current job UUID>` 标记，或者本逻辑 Job 的终审提交调用返回了不确定的网络结果且你正在核对时，才可视为本逻辑 Job 已提交审查。缺少该精确标记的既有审查（包括来自其他 Job 或其他 head 的审查）仅作上下文参考，不能履行本 Job。除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`。请完成审查并仅返回要求的最终 JSON 对象。";
+const REVIEW_CONTINUATION_PROMPT: &str = "在可重试中断后继续同一个 Pull Request 审查。继续将既有会话笔记作为仅追加的发现台账使用。如果上次生成被截断，先核对已完成的工具结果，分段处理剩余工作，避免重复输出长文本。提交前重新核验固定 PR head，不必重复已完成的调查。仅当某条 GitHub 审查同时指向固定 head 且包含系统提示词指定的精确 `mai-review-job:<current job UUID>` 标记，或者本逻辑 Job 的终审提交调用返回了不确定的网络结果且你正在核对时，才可视为本逻辑 Job 已提交审查。缺少该精确标记的既有审查（包括来自其他 Job 或其他 head 的审查）仅作上下文参考，不能履行本 Job。除非本 Job 已提交审查，或你已核实其精确标记与 head，否则绝不要返回 `review_submitted`。请完成审查并仅返回要求的最终 JSON 对象。";
 const REVIEW_PREPARING_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const REVIEW_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 

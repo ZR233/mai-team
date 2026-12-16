@@ -88,9 +88,12 @@ pub fn resolve_selection(
     route: &ModelRouteConfig,
 ) -> Result<ResolvedModelRoute> {
     check_available(models, &role, route)?;
-    models.resolve_route(role, route).map_err(|_| {
+    let mut resolved = models.resolve_route(role, route).map_err(|_| {
         RuntimeError::InvalidInput("SDK could not resolve the selected account route".into())
-    })
+    })?;
+    // 目录记录供应商能力，执行时不把它转换为本次生成的请求预算。
+    resolved.model.extra.max_output_tokens = None;
+    Ok(resolved)
 }
 
 fn check_available(
@@ -148,6 +151,22 @@ mod tests {
 
     use super::*;
     use crate::config::MaiConfig;
+
+    #[test]
+    fn catalog_output_capacity_is_not_a_request_budget() {
+        let models = MaiConfig::default().models;
+        let role = role_id(AgentRole::Reviewer);
+        let route = models.resolve(&role).unwrap();
+        assert!(route.model.extra.max_output_tokens.is_some());
+        let resolved = resolve_role(&models, AgentRole::Reviewer).unwrap();
+        assert_eq!(
+            (
+                resolved.model.extra.max_output_tokens,
+                resolved.context.context_window
+            ),
+            (None, route.context.context_window)
+        );
+    }
 
     #[test]
     fn replacing_role_routes_is_atomic_and_retains_auxiliary_routes() {

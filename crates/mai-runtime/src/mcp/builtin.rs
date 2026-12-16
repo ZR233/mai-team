@@ -67,11 +67,7 @@ const BUILTIN_MCP_SERVERS: &[BuiltinMcpServerDefinition] = &[
         url: None,
         command: Some("npx"),
         args: &["-y", "@z_ai/mcp-server"],
-        env: &[
-            ("Z_AI_MODE", "ZHIPU"),
-            // npm server 默认 32768，会显著放大简单图片冒烟的延迟和上下文。
-            ("Z_AI_VISION_MODEL_MAX_TOKENS", "4096"),
-        ],
+        env: &[("Z_AI_MODE", "ZHIPU")],
         credential_env_var: Some("Z_AI_API_KEY"),
         // 首次运行可能需要由 npx 下载内置 server；后续 generation 会复用 npm cache。
         startup_timeout_secs: Some(60),
