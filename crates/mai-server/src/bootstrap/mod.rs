@@ -28,7 +28,9 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "mai_server=debug,mai_runtime=info,tower_http=info".into()),
+                .unwrap_or_else(|_| {
+                    "mai_server=debug,mai_runtime=info,mai_relay_client=info,tower_http=info".into()
+                }),
         )
         .init();
 

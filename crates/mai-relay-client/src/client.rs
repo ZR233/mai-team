@@ -33,6 +33,16 @@ use crate::protocol;
 const RELAY_CONNECT_WAIT_SECS: u64 = 10;
 const RELAY_RECONNECT_MAX_SECS: u64 = RELAY_CONNECT_WAIT_SECS / 2;
 const RELAY_RPC_TIMEOUT_SECS: u64 = 30;
+/// 建立 WebSocket 连接（含握手与 Hello 写入）的等待上限。
+///
+/// relay 主机失联或被中间设备黑洞时，对端可能接受 TCP 却不回应 HTTP 升级；
+/// 没有这个超时，重连循环会一直停在同一次尝试上，也就永远不会再重试。
+const RELAY_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
+const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(RELAY_HANDSHAKE_TIMEOUT_SECS);
+
+/// relay 侧完成握手之后的 WebSocket 套接字类型。
+type RelaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub struct RelayClient {
     config: RelayClientConfig,
@@ -334,9 +344,7 @@ impl RelayClient {
 
     async fn connect_once(&self) -> Result<(), RuntimeError> {
         let connect_url = protocol::relay_connect_url(&self.config.url);
-        let (stream, _) = connect_async(&connect_url).await.map_err(|err| {
-            RuntimeError::InvalidInput(format!("relay websocket connect failed: {err}"))
-        })?;
+        let stream = connect_with_timeout(&connect_url, RELAY_HANDSHAKE_TIMEOUT).await?;
         let (mut writer, mut reader) = stream.split();
         let hello = RelayEnvelope::Hello(RelayClientHello {
             node_id: self.config.node_id.clone(),
@@ -344,14 +352,19 @@ impl RelayClient {
             token: self.config.token.clone(),
             capabilities: vec!["github-app-relay".to_string()],
         });
-        writer
-            .send(Message::Text(
-                serde_json::to_string(&hello)
-                    .map_err(|err| RuntimeError::InvalidInput(err.to_string()))?
-                    .into(),
+        let hello_text = serde_json::to_string(&hello)
+            .map_err(|err| RuntimeError::InvalidInput(err.to_string()))?;
+        tokio::time::timeout(
+            RELAY_HANDSHAKE_TIMEOUT,
+            writer.send(Message::Text(hello_text.into())),
+        )
+        .await
+        .map_err(|_| {
+            RuntimeError::InvalidInput(format!(
+                "relay hello timed out after {RELAY_HANDSHAKE_TIMEOUT_SECS}s"
             ))
-            .await
-            .map_err(|err| RuntimeError::InvalidInput(format!("relay hello failed: {err}")))?;
+        })?
+        .map_err(|err| RuntimeError::InvalidInput(format!("relay hello failed: {err}")))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<RelayEnvelope>();
         {
             let mut state = self.state.lock().await;
@@ -493,6 +506,24 @@ impl RelayClient {
             ))),
         };
         protocol::relay_response(request.id, result)
+    }
+}
+
+/// 建立 relay 的 WebSocket 连接并完成握手，超过 `timeout` 按连接失败返回。
+///
+/// 只接受 TCP 却不回应 HTTP 升级的对端（relay 主机失联、被中间设备黑洞等）
+/// 会让没有上限的握手永久挂起；这里必须给出明确失败，`RelayClient::run`
+/// 才能退避重试并更新连接状态。
+async fn connect_with_timeout(url: &str, timeout: Duration) -> Result<RelaySocket, RuntimeError> {
+    match tokio::time::timeout(timeout, connect_async(url)).await {
+        Ok(Ok((stream, _))) => Ok(stream),
+        Ok(Err(err)) => Err(RuntimeError::InvalidInput(format!(
+            "relay websocket connect failed: {err}"
+        ))),
+        Err(_) => Err(RuntimeError::InvalidInput(format!(
+            "relay websocket handshake timed out after {}s",
+            timeout.as_secs()
+        ))),
     }
 }
 
@@ -947,5 +978,37 @@ mod tests {
         assert_eq!(response.token, "relay-token");
         client.stop();
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn handshake_times_out_when_peer_accepts_without_answering() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // 模拟失联的 relay：接受 TCP 但永不回应 HTTP 升级。
+            sleep(Duration::from_secs(30)).await;
+            drop(stream);
+        });
+
+        let started = std::time::Instant::now();
+        let err = connect_with_timeout(
+            &format!("ws://{addr}/relay/v1/connect"),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("对端不回包时握手必须以超时失败");
+        assert!(
+            err.to_string().contains("handshake timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "握手超时判定过慢: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }
