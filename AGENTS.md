@@ -58,7 +58,7 @@
 RUST_LOG=mai_server=info,mai_runtime=debug,tower_http=info cargo run -p mai-server
 ```
 
-- If the server is already running in a terminal, inspect that terminal first. The default filter is `mai_server=info,mai_runtime=info,tower_http=info` unless `RUST_LOG` is set.
+- If the server is already running in a terminal, inspect that terminal first. The default filter is `mai_server=debug,mai_runtime=info,mai_relay_client=info,tower_http=info` unless `RUST_LOG` is set. Keep `mai_relay_client` enabled so relay connection failures and reconnects show up in the journal.
 - Agent runtime logs are also persisted in the local store and exposed by:
 
 ```bash
