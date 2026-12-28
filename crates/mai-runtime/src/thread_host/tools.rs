@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use any_agent::{model::ResolvedModelRoute, tool::opaque::Registration};
+use any_agent::tool::opaque::Registration;
 use mai_references::AgentEnvironmentLease;
+use pl_model::config::ResolvedModelRoute;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MaiConfig;

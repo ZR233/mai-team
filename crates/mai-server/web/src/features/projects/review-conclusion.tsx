@@ -1,4 +1,4 @@
-import { CheckCircle2, CircleAlert } from "lucide-react"
+import { CheckCircle2, CircleAlert, Clock3 } from "lucide-react"
 
 import type { ReviewRunDetail } from "@/api/product-types"
 import { Markdown } from "@/components/markdown"
@@ -21,7 +21,9 @@ export function ReviewConclusion({ run }: { run: Pick<ReviewRunDetail, "status" 
   return (
     <section aria-label="Review conclusion" className="flex flex-col gap-2 border-t pt-4">
       <div className="flex flex-wrap items-center gap-2">
-        <CheckCircle2 className="size-4 text-muted-foreground" aria-hidden="true" />
+        {run.outcome === "ci_evidence_incomplete"
+          ? <Clock3 className="size-4 text-amber-600" aria-hidden="true" />
+          : <CheckCircle2 className="size-4 text-muted-foreground" aria-hidden="true" />}
         <h4 className="text-sm font-medium">Review conclusion</h4>
         {decision && <Badge variant="secondary">{decision}</Badge>}
       </div>
@@ -38,6 +40,8 @@ function decisionLabel(reviewEvent?: string | null, outcome?: string | null) {
   }
   switch (outcome) {
     case "review_submitted": return "Submitted"
+    case "closed_with_comment": return "Closed with comment"
+    case "ci_evidence_incomplete": return "Deferred for CI"
     case "no_eligible_pr": return "No eligible PR"
     case "failed": return "Failed"
     default: return outcome

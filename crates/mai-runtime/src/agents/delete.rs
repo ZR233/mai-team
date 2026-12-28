@@ -26,13 +26,7 @@ pub(crate) trait AgentDeleteOps: AgentPurgeOps {
     /// 关闭 canonical Thread；失败时必须保留原 owner，让调用方能用同一 id 重试。
     fn close_canonical_agent(&self, agent_id: AgentId) -> impl Future<Output = Result<()>> + Send;
 
-    /// 撤销并移除该 Agent 的固定环境租约，使残存句柄立即失效。
-    fn revoke_agent_environment_lease(
-        &self,
-        agent_id: AgentId,
-    ) -> impl Future<Output = Result<()>> + Send;
-
-    /// 按精确容器 ID 删除该 Agent 的容器与 MCP sidecar，并回收它自己的 workspace 卷。
+    /// 撤销并排空环境租约，按精确容器 ID 删除该 Agent 的容器与 MCP sidecar，并回收它自己的 workspace 卷。
     ///
     /// 调用方保证不会跨节点持有生命周期锁；实现必须在本节点范围内完成清理，不得顺手删除
     /// 其它 Agent 的容器、卷或记录。
@@ -108,7 +102,6 @@ async fn release_agent_resources_and_records(
     ops: &impl AgentDeleteOps,
     agent_id: AgentId,
 ) -> Result<()> {
-    ops.revoke_agent_environment_lease(agent_id).await?;
     ops.delete_agent_runtime_resources(agent_id).await?;
     purge_agent_records(ops, agent_id).await
 }
@@ -227,12 +220,6 @@ mod tests {
             Ok(())
         }
 
-        async fn revoke_agent_environment_lease(&self, agent_id: AgentId) -> Result<()> {
-            self.record(format!("lease:{agent_id}:locks={}", self.held_lifecycles()))
-                .await;
-            Ok(())
-        }
-
         async fn delete_agent_runtime_resources(&self, agent_id: AgentId) -> Result<()> {
             self.record(format!(
                 "resources:{agent_id}:locks={}",
@@ -265,7 +252,6 @@ mod tests {
         let mut expected = Vec::new();
         for agent_id in [grandchild, child, root] {
             expected.push(format!("close:{agent_id}:locks=1:retired=3"));
-            expected.push(format!("lease:{agent_id}:locks=1"));
             expected.push(format!("resources:{agent_id}:locks=1"));
             expected.push(format!("artifacts:{agent_id}"));
             expected.push(format!("store:{agent_id}"));
@@ -318,21 +304,18 @@ mod tests {
         assert_eq!(
             vec![
                 format!("close:{late_child}:locks=1:retired=3"),
-                format!("lease:{late_child}:locks=1"),
                 format!("resources:{late_child}:locks=1"),
                 format!("artifacts:{late_child}"),
                 format!("store:{late_child}"),
                 format!("memory:{late_child}"),
                 format!("event:{late_child}"),
                 format!("close:{child}:locks=1:retired=3"),
-                format!("lease:{child}:locks=1"),
                 format!("resources:{child}:locks=1"),
                 format!("artifacts:{child}"),
                 format!("store:{child}"),
                 format!("memory:{child}"),
                 format!("event:{child}"),
                 format!("close:{root}:locks=1:retired=3"),
-                format!("lease:{root}:locks=1"),
                 format!("resources:{root}:locks=1"),
                 format!("artifacts:{root}"),
                 format!("store:{root}"),
@@ -416,7 +399,6 @@ mod tests {
 
         assert_eq!(
             vec![
-                format!("lease:{agent_id}:locks=1"),
                 format!("resources:{agent_id}:locks=1"),
                 format!("artifacts:{agent_id}"),
                 format!("store:{agent_id}"),

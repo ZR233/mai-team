@@ -5,6 +5,7 @@ use mai_store::ProjectReviewCleanupTask;
 use tokio::time::{Duration, sleep};
 use uuid::Uuid;
 
+use super::{ownership::reconcile_orphan_reviewers, worker::ProjectReviewWorkerOps};
 use crate::{MaiRetentionConfig, Result};
 
 pub(crate) const PROJECT_REVIEW_PRODUCT_EVENT_LIMIT: usize = 50_000;
@@ -107,11 +108,31 @@ pub(crate) async fn run_project_review_cleanup_loop(ops: &impl ProjectReviewClea
     }
 }
 
-pub(crate) async fn run_project_review_resource_cleanup_loop(ops: &impl ProjectReviewCleanupOps) {
+pub(crate) async fn run_project_review_resource_cleanup_loop(
+    ops: &(impl ProjectReviewCleanupOps + ProjectReviewWorkerOps),
+) {
     let owner = format!("review-cleanup-{}", Uuid::new_v4());
     loop {
         if let Err(error) = cleanup_due_project_review_resources(ops, &owner).await {
             tracing::warn!(%error, "project review resource cleanup failed");
+        }
+        // 先消费已落盘的清理任务，再清理没有任务记录的孤儿。两条路径共用一个执行者。
+        for project_id in ops.project_ids().await {
+            if ops.review_shutdown_requested() {
+                return;
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(RESOURCE_CLEANUP_TIMEOUT_SECS),
+                reconcile_orphan_reviewers(ops, project_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%project_id,%error,"孤立审查员清理失败，保留待重试")
+                }
+                Err(_) => tracing::warn!(%project_id,"孤立审查员清理超时，保留待重试"),
+            }
         }
         sleep(Duration::from_secs(RESOURCE_CLEANUP_INTERVAL_SECS)).await;
     }

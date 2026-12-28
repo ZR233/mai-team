@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use any_agent::model::InferenceBillingRecord;
+use pl_model_wire::completion::InferenceBillingRecord;
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid as AgentId;
 

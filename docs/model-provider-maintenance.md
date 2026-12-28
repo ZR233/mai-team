@@ -2,10 +2,12 @@
 
 ## 单一来源
 
-`any_agent::model` 提供账号模板、模型目录、协议能力、推理参数、上下文限制和价格。Mai 的配置通过
+`pl_model` 提供账号模板、模型目录、协议能力、推理参数、上下文限制和价格。Mai 的配置通过
 `AgentModelConfig` 保存 `AccountConfig` 和角色路由。模板账号保存实例 ID、名称、endpoint 覆盖、
 凭据及 headers。模型声明与传输规则来自上游目录和用户显式配置。Mai 查询接口将这些事实投影为自有
 的无密钥 DTO。
+
+配置版本 12 按模型 ID 索引账号的 `catalog.models`。内置模型的覆盖值不会把模型改成手动添加。自定义账号写入时每个模型使用 `id` 与 `options`，例如 `{"id":"local","options":{"context_window":32768,"protocol":{"api":"responses"}}}`。模型请求头只能经凭据更新接口设置。运行时从 `CatalogModel.spec` 读取请求配置，从 `rates` 读取价格。
 
 ## 传输边界
 

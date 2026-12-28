@@ -94,9 +94,36 @@ pub(super) fn convert(
                     normalize_turn(turn);
                 }
             }
+            for record in [&mut effect, &mut view] {
+                if let Some(deliveries) = record.get_mut("deliveries").and_then(Value::as_array_mut)
+                {
+                    for delivery in deliveries {
+                        normalize_delivery(delivery);
+                    }
+                }
+            }
             super::normalize_pricing(&mut view, "/usageSummary/pricing")?;
             let typed: ThreadEffectBatch = checked_decode(&effect)?;
-            let state: ThreadSnapshot = checked_decode(&view)?;
+            // 旧队列计数是提交当时的诊断快照，原值保存在归档中。仅从 SDK 类型校验副本移除。
+            let mut current_view = view.clone();
+            if let Some(storage) = current_view
+                .get_mut("persistence")
+                .and_then(Value::as_object_mut)
+            {
+                for key in ["pendingStoreBytes", "pendingThreadBytes"] {
+                    ensure(
+                        storage.remove(key).is_none_or(|v| v.is_u64()),
+                        "旧队列计数无效",
+                    )?;
+                }
+                for key in ["pressurePaused", "pressureWarning"] {
+                    ensure(
+                        storage.remove(key).is_none_or(|v| v.is_boolean()),
+                        "旧压力标记无效",
+                    )?;
+                }
+            }
+            let state: ThreadSnapshot = checked_decode(&current_view)?;
             ensure(
                 typed.thread_id == id.to_string()
                     && typed.sequence == sequence
@@ -210,6 +237,9 @@ fn validate_records<T: serde::de::DeserializeOwned + Serialize>(
         if table == "terminal_turns" {
             normalize_turn(&mut value);
         }
+        if table == "tool_deliveries" {
+            normalize_delivery(&mut value);
+        }
         let typed: T = checked_decode(&value)?;
         validate(&identity, &serde_json::to_value(typed)?, row)?;
         db.execute(
@@ -228,5 +258,17 @@ fn normalize_turn(turn: &mut Value) {
                 fields.remove(key);
             }
         }
+    }
+}
+
+// SDK 已移除工具发现列表。只有明确为空时才可省略，非空和畸形值仍交给无损检查拒绝。
+fn normalize_delivery(delivery: &mut Value) {
+    if let Some(output) = delivery.get_mut("output").and_then(Value::as_object_mut)
+        && output
+            .get("revealedTools")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        output.remove("revealedTools");
     }
 }

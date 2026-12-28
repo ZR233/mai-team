@@ -70,7 +70,7 @@ async fn live_process_result_is_saved_and_survives_session_reopen() {
 }
 
 #[tokio::test]
-async fn failed_current_replacement_does_not_acknowledge_the_process() {
+async fn checkpoint_failure_preserves_observed_process_and_can_retry() {
     exercise_observation(Replacement::Blocked).await;
 }
 
@@ -125,7 +125,7 @@ async fn exercise_observation(replacement: Replacement) {
             ExternalProgram {
                 input: OpaquePayload::text(
                     r#"
-                local pid = tools.exec({command = "cat; printf err >&2", interactive = true})
+                local pid = tools.exec({purpose = "验证交互进程", command = "cat; printf err >&2", interactive = true})
                 assert(type(pid) == "string" and proc.ps({pid=pid}).pid == pid)
                 assert(proc.write(pid, 0, "hello").writtenBytes == 5)
                 proc.close(pid, 0)
@@ -150,37 +150,18 @@ async fn exercise_observation(replacement: Replacement) {
     .await
     .unwrap()
     .unwrap();
-    match replacement {
-        Replacement::Ready => {
-            assert!(
-                matches!(result.outcome, ToolOutcome::Succeeded),
-                "{result:?}"
-            );
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&current_path).unwrap()).unwrap();
-            // 成功的 Lua wait 已经过写入屏障；无需额外 save_current。
-            assert!(
-                saved["state"]["lastProcessObservationRevision"]
-                    .as_u64()
-                    .is_some()
-                    || saved["state"]["pendingProcessNotices"]
-                        .as_array()
-                        .is_some_and(|notices| notices
-                            .iter()
-                            .any(|notice| notice["receivedBy"].is_object()))
-            );
-        }
-        Replacement::Blocked => {
-            assert!(
-                matches!(result.outcome, ToolOutcome::Failed(_)),
-                "{result:?}"
-            );
-            std::fs::remove_dir(&current_path).unwrap();
-            lease.save_current().await.unwrap();
-            let current = lease.load_state().await.unwrap().unwrap().into_current();
-            assert_eq!(current.last_process_observation_revision(), None);
-        }
+    assert!(
+        matches!(result.outcome, ToolOutcome::Succeeded),
+        "{result:?}"
+    );
+    // 进程交付由 SDK 确认；独立的检查点失败不能重放已交付的命令。
+    if replacement == Replacement::Blocked {
+        assert!(lease.save_current().await.is_err());
+        std::fs::remove_dir(&current_path).unwrap();
     }
+    let receipt = lease.save_current().await.unwrap();
+    let current = lease.load_state().await.unwrap().unwrap().into_current();
+    assert_eq!(current.snapshot_revision, receipt.revision);
     let view = host.snapshot();
     let pid = view
         .tasks
@@ -194,14 +175,12 @@ async fn exercise_observation(replacement: Replacement) {
     let reopened = stores.open(id).await.unwrap();
     let saved = reopened.load_state().await.unwrap().unwrap().into_current();
     let restored = saved.activate_paused(&id.to_string()).unwrap();
-    if replacement == Replacement::Ready {
-        assert!(
-            restored
-                .state
-                .inbox
-                .iter()
-                .all(|report| report.message.source_id != pid)
-        );
-    }
+    assert!(
+        restored
+            .state
+            .inbox
+            .iter()
+            .all(|report| report.message.source_id != pid)
+    );
     reopened.close().await.unwrap();
 }

@@ -6,7 +6,6 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use any_agent::{
     Agent, WakePolicy,
     context::{ContextContent, OpaquePayload, ResourceReference},
-    model::InferenceBillingRecord,
     thread::{
         HistoryExport, ThreadEffectBatch, ThreadSnapshot, ToolDelivery, ToolDeliveryTarget,
         ToolOutcome, TurnRecord, TurnState, cold::OutputRepair, current::RuntimeEpoch,
@@ -14,6 +13,7 @@ use any_agent::{
     },
     tool::ToolOutput,
 };
+use pl_model_wire::completion::InferenceBillingRecord;
 use pretty_assertions::assert_eq;
 use rusqlite::Connection;
 use tokio::{sync::oneshot, time::timeout};
@@ -129,6 +129,15 @@ async fn restores_one_owner_and_pages_original_commits_across_epochs() {
         (durable_before + 1, epoch, 1)
     );
     assert_eq!(event.export.effect.inbox[0].message.id, "two");
+    let message = &event.export.effect.inbox[0];
+    let files = paths(root.path(), id);
+    assert_eq!(
+        (Some(message.clone()), None),
+        (
+            archive::originals::inbox(&files, epoch, message.sequence).unwrap(),
+            archive::originals::inbox(&files, first.runtime_epoch, message.sequence).unwrap()
+        )
+    );
     restored.close().await.unwrap();
 
     let mut query = HistoryQuery {
@@ -267,7 +276,10 @@ async fn shutdown_rejects_admission_and_drains_read_and_write_obligations() {
     let reopened = SessionStores::new(root.path().to_owned());
     let lease = reopened.open(id).await.unwrap();
     let current = lease.load_state().await.unwrap().unwrap().into_current();
-    assert_eq!(current.state.inbox[0].message.id, "persist-on-shutdown");
+    assert_eq!(
+        current.state.inbox.iter().next().unwrap().message.id,
+        "persist-on-shutdown"
+    );
     lease.close().await.unwrap();
 }
 
@@ -345,7 +357,10 @@ async fn current_file_fault_does_not_acknowledge_or_block_history() {
         .unwrap()
         .unwrap()
         .into_current();
-    assert_eq!(state.state.inbox[0].message.id, "committed-history");
+    assert_eq!(
+        state.state.inbox.iter().next().unwrap().message.id,
+        "committed-history"
+    );
     recovered.close().await.unwrap();
 }
 

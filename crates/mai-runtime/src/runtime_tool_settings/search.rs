@@ -1,16 +1,19 @@
 use any_agent::TypedTool;
 use any_agent::binding::{CallContext, Registration, ToolError, ToolOutput, prepare_native_tool};
 use any_agent::context::{ContextContent, ContextSource};
-use any_agent::model::{
-    AgentModelConfig, ResolvedModelRoute, ToolPresentationContract, WebSearchContextSize,
-    WebSearchFilters, WebSearchUserLocation, WebSearchUserLocationType,
-    openai_search::{
+use any_agent::model::ToolPresentationContract;
+use any_agent::tool::opaque::RuntimeTool;
+use mai_protocol::WebSearchResolutionDescriptor;
+use pl_model::{
+    completion::{
+        WebSearchContextSize, WebSearchFilters, WebSearchUserLocation, WebSearchUserLocationType,
+    },
+    config::{AgentModelConfig, ResolvedModelRoute},
+    runtime::openai_search::{
         ExternalWebAccess, ExternalWebAccessMode, SEARCH_DIALECT, SearchAllowedCaller,
         SearchEndpoint, SearchRequest, SearchSettings, WebSearchClient, WebSearchError,
     },
 };
-use any_agent::tool::opaque::RuntimeTool;
-use mai_protocol::WebSearchResolutionDescriptor;
 use pl_tool_search::tools::web_search;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -128,24 +131,24 @@ pub(super) fn plan_search(
             continue;
         }
         availability = "model_unsupported";
-        if !route.model.extra.capabilities.supports_function_calling() {
+        if !route.model.spec.capabilities.supports_function_calling() {
             continue;
         }
         let entries = account.effective_catalog(None).map_err(invalid_search)?;
         let model = entries
             .iter()
             .filter(|entry| entry.enabled)
-            .find(|entry| entry.model.base.slug == "gpt-6-sol")
+            .find(|entry| entry.model.spec.metadata.model_id == "gpt-6-sol")
             .or_else(|| entries.iter().find(|entry| entry.enabled));
         let Some(entry) = model else { continue };
         let model = entry
             .model
-            .extra
+            .spec
             .binding
             .request
             .api_model
             .clone()
-            .unwrap_or_else(|| entry.model.base.slug.clone());
+            .unwrap_or_else(|| entry.model.spec.metadata.model_id.clone());
         plan.descriptor.path = Some("standalone".into());
         plan.descriptor.provider_id = Some(id.to_string());
         plan.descriptor.model = Some(model.clone());
@@ -321,7 +324,7 @@ impl TypedTool for SearchTool {
 
 #[cfg(test)]
 mod tests {
-    use any_agent::model::{AccountCatalogRegistry, AccountId, AgentRoleId, ModelRouteConfig};
+    use pl_model::config::{AccountCatalogRegistry, AccountId, AgentRoleId, ModelRouteConfig};
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
 

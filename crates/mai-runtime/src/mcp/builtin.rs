@@ -2,8 +2,8 @@
 //!
 use std::collections::BTreeMap;
 
-use any_agent::model::{AccountConfig, AgentModelConfig};
 use mai_protocol::{McpServerConfig, McpServerTransport};
+use pl_model::config::{AccountConfig, AgentModelConfig};
 
 use super::config::{EffectiveMcpServer, McpAvailability};
 use crate::config::MaiBuiltinMcpServerState;

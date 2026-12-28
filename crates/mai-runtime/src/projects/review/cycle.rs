@@ -20,7 +20,7 @@ use super::target::ProjectReviewRequest;
 use crate::runtime_agent_api::ThreadWaitOutcome;
 use crate::{Result, RuntimeError};
 
-const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "上一条回复未包含要求的最终 JSON 对象，项目审查调度器因此无法记录结果。请基于当前审查状态继续：如果 GitHub 审查已经提交，请勿重复提交；如果尚未提交，请立即通过可用的 GitHub API 工具提交。随后仅回复一个严格符合以下结构的 JSON 对象，不要附带任何额外文本：{\"outcome\":\"review_submitted|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"简短结果说明\",\"error\":null|\"失败原因\"}";
+const REVIEWER_FINAL_JSON_REPAIR_PROMPT: &str = "上一条回复未包含要求的最终 JSON 对象，项目审查调度器因此无法记录结果。只修正调度结果，请勿重复提交正式审查、发表评论或关闭 PR。已按规则评论并关闭用 closed_with_comment，必要 CI 证据缺失时用 ci_evidence_incomplete。两者都填写目标 pr、结果 summary，review_event 和 error 设为 null。随后仅回复一个严格符合以下结构的 JSON 对象，不要附带任何额外文本：{\"outcome\":\"review_submitted|closed_with_comment|ci_evidence_incomplete|failed\",\"review_event\":\"approve|request_changes|comment\"|null,\"pr\":123|null,\"summary\":\"简短结果说明\",\"error\":null|\"失败原因\"}";
 const REVIEWER_FINAL_JSON_REPAIR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -895,7 +895,9 @@ mod tests {
         let messages = ops.started_messages.lock().await.clone();
         assert_eq!(2, messages.len());
         assert!(messages[1].contains("上一条回复未包含要求的最终 JSON 对象"));
-        assert!(messages[1].contains("请勿重复提交"));
+        assert!(messages[1].contains("请勿重复提交正式审查、发表评论或关闭 PR"));
+        assert!(messages[1].contains("closed_with_comment"));
+        assert!(messages[1].contains("ci_evidence_incomplete"));
         let finished = ops.finished_runs.lock().await.clone();
         assert_eq!(1, finished.len());
         assert_eq!(ProjectReviewRunStatus::Completed, finished[0].status);

@@ -1,8 +1,7 @@
 //! 在执行边界发布整套模型、工具与工作区绑定。
 
-use any_agent::{
-    model::ResolvedModelRoute,
-    thread::{RuntimeBinding, RuntimeBundle, RuntimeModel, RuntimeTools, ThreadLifecycle},
+use any_agent::thread::{
+    RuntimeBinding, RuntimeBundle, RuntimeModel, RuntimeTools, ThreadLifecycle,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
 use mai_references::AgentEnvironmentLease;
@@ -103,7 +102,7 @@ impl AgentRuntime {
         let mut updated = previous.clone();
         updated.provider_id = selection.account_id.to_string();
         updated.provider_name = selection.endpoint.name.clone();
-        updated.model = selection.model.base.slug.clone();
+        updated.model = selection.model.spec.metadata.model_id.clone();
         let same_model =
             updated.provider_id == previous.provider_id && updated.model == previous.model;
         let previous_effort = previous.reasoning_effort.as_deref().filter(|_| same_model);

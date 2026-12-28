@@ -189,7 +189,7 @@ pub enum RuntimeError {
     #[error("docker error: {0}")]
     Docker(#[from] mai_docker::DockerError),
     #[error("model error: {0}")]
-    Model(#[from] any_agent::model::PureError),
+    Model(#[from] pl_model::PureError),
     #[error("store error: {0}")]
     Store(#[from] mai_store::StoreError),
     #[error("Thread error: {0}")]

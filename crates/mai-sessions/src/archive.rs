@@ -6,9 +6,7 @@ use any_agent::{
     AgentCommittedEvent,
     thread::{
         HistoryExport, ThreadEffectBatch, ThreadSnapshot, ToolDelivery, TurnRecord, TurnState,
-        cold::DurableToolTask,
-        current::RuntimeEpoch,
-        task::{TaskRecord, TaskStatus},
+        cold::DurableToolTask, current::RuntimeEpoch, task::TaskRecord,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -19,6 +17,7 @@ use crate::{
     layout::{Paths, SqliteFormat, read_cursor, sqlite_cursor},
 };
 
+pub(super) mod originals;
 mod timeline;
 pub use timeline::{TimelineDetailEffect, TimelineEffect, TimelineEffects, TimelineWindow};
 pub(super) use timeline::{timeline_detail, timeline_range, timeline_window};
@@ -119,6 +118,7 @@ pub struct LatestExport {
 
 pub(super) fn initialize(paths: &Paths) -> Result<u64> {
     let db = FORMAT.create(&paths.archive())?;
+    originals::initialize(&db)?;
     watermark(&db)
 }
 
@@ -209,11 +209,7 @@ pub(super) fn append(
             params![turn.turn_id, cursor, serde_json::to_vec(turn)?],
         )?;
     }
-    for task in effect
-        .tasks
-        .iter()
-        .filter(|task| task.status != TaskStatus::Running)
-    {
+    for task in effect.tasks.iter().filter(|task| task.status.is_terminal()) {
         tx.execute("INSERT INTO terminal_tasks VALUES (?1, ?2, ?3)
             ON CONFLICT(task_id) DO UPDATE SET record=excluded.record WHERE call_id=excluded.call_id",
             params![task.id, task.call_id, serde_json::to_vec(task)?])?;
@@ -225,6 +221,7 @@ pub(super) fn append(
             params![delivery.call_id, serde_json::to_vec(delivery)?],
         )?;
     }
+    originals::index(&tx, epoch, effect)?;
     for repair in effect.delivery_repairs.iter() {
         if let Some(mut delivery) = delivery(&tx, &repair.call_id)? {
             let content = any_agent::context::ContextContent::Resource {
@@ -380,7 +377,7 @@ pub(super) fn tool_task(paths: &Paths, id: &str) -> Result<Option<DurableToolTas
     let Some(task) = decode::<TaskRecord>(row)? else {
         return Ok(None);
     };
-    if task.status == TaskStatus::Running || (task.id != id && task.call_id != id) {
+    if !task.status.is_terminal() || (task.id != id && task.call_id != id) {
         return Err(invalid("归档中的任务原始身份无效"));
     }
     let delivery = delivery(&tx, &task.call_id)?;

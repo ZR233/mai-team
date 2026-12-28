@@ -1,7 +1,7 @@
 //! 从已经冻结的产品账号和模型选择解析 SDK 路由。
 
-use any_agent::model::{AgentModelConfig, AgentRoleId, ResolvedModelRoute};
 use mai_protocol::{AgentModelPreference, AgentSummary};
+use pl_model::config::{AgentModelConfig, AgentRoleId, ResolvedModelRoute};
 
 use crate::{Result, config};
 

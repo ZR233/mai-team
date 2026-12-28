@@ -1,6 +1,8 @@
 # any-agent 离线副本升级与接口交接
 
-本入口对 Mai `config.toml` schema 10 和产品 SQLite schema 38 的私有副本执行升级。
+已有版本 11 配置和当前产品库的部署只使用 `mai-migrate-any-agent config` 生成版本 12 的新文件。账号目录、启用状态、连接模式和自动压缩覆盖项按模型 ID 转换。服务只读取当前格式。步骤见 [README](../README.md#从配置版本-11-升级)。
+
+完整副本迁移入口对 Mai `config.toml` schema 10 和产品 SQLite schema 38 的私有副本执行升级。
 源目录可以同时包含旧会话和资源。仅迁移产品数据时，可用真实配置和在线 SQLite backup
 制作独立源目录。该方式升级产品库和配置，旧会话仍留在源部署目录。
 

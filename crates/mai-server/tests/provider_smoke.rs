@@ -141,7 +141,7 @@ impl SmokeServer {
         let tool_turn = self
             .send_message(
                 agent_id,
-                "Discover exec and use run_code with Lua to inspect the workspace (for example `local r = proc.wait(tools.exec{command=\"pwd\"}); assert(r.code == 0, r.stderr); return r.stdout`). After the tool result, reply with exactly: tool-smoke-ok",
+                "Discover exec and use run_code with Lua to inspect the workspace (for example `local r = proc.wait(tools.exec{purpose=\"Inspect the workspace\", command=\"pwd\"}); assert(r.code == 0, r.stderr); return r.stdout`). After the tool result, reply with exactly: tool-smoke-ok",
             )
             .await?;
         let tool_turn_id = required_string(&tool_turn, "/turn_id", provider)?;

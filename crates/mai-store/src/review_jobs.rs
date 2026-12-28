@@ -18,6 +18,7 @@ mod head;
 pub(crate) use head::accept_pending_head;
 use head::{newer_head_exists, supersede_job};
 mod attempts;
+mod business;
 pub(crate) mod storage;
 
 use storage::*;
@@ -95,7 +96,8 @@ impl MaiStore {
             let mut admission = ProjectReviewDiscoveryAdmission::default();
             for candidate in candidates {
                 validate_discovery_candidate(&candidate)?;
-                if newer_head_exists(&transaction,candidate.project_id,candidate.pr,&candidate.head_sha,observed_at)? {
+                if business::awaiting_evidence(&transaction, &candidate)?
+                    || newer_head_exists(&transaction,candidate.project_id,candidate.pr,&candidate.head_sha,observed_at)? {
                     admission.suppressed.push(candidate.pr);
                     continue;
                 }
@@ -448,20 +450,12 @@ impl MaiStore {
             let mut connection = open_review_job_connection(&path)?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let persisted_head = transaction
-                .query_row(
-                    "SELECT head_sha FROM project_review_ci_watches WHERE id = ?1",
-                    params![format!("{}:{}", watch.project_id, watch.pr)],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if persisted_head.as_deref() != Some(watch.head_sha.as_str()) {
-                transaction.commit()?;
-                return Ok(ProjectReviewCiWatchEnqueueResult::SignalChanged);
+            if candidate.project_id != watch.project_id || candidate.pr != watch.pr {
+                return Err(StoreError::InvalidConfig("观察记录与入队目标不匹配".into()));
             }
             let deleted = transaction.execute(
-                "DELETE FROM project_review_ci_watches WHERE id = ?1 AND head_sha = ?2",
-                params![format!("{}:{}", watch.project_id, watch.pr), watch.head_sha],
+                "DELETE FROM project_review_ci_watches WHERE id = ?1 AND head_sha = ?2 AND created_at = ?3",
+                params![format!("{}:{}", watch.project_id, watch.pr), watch.head_sha, watch.created_at.to_rfc3339()],
             )?;
             if deleted != 1 {
                 transaction.commit()?;

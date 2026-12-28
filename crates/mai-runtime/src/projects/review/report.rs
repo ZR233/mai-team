@@ -34,6 +34,20 @@ pub(crate) fn parse_project_review_cycle_report(text: &str) -> Result<ProjectRev
             })?
         }
     };
+    if matches!(
+        value.outcome,
+        ProjectReviewOutcome::ClosedWithComment | ProjectReviewOutcome::CiEvidenceIncomplete
+    ) && (value.pr.is_none_or(|pr| pr == 0)
+        || value.error.is_some()
+        || value
+            .summary
+            .as_deref()
+            .is_none_or(|summary| summary.trim().is_empty()))
+    {
+        return Err(RuntimeError::InvalidInput(
+            "评论关闭和等待 CI 必须提供目标 PR、结果摘要且 error 为 null".into(),
+        ));
+    }
     let review_event = match (value.outcome.clone(), value.review_event) {
         (ProjectReviewOutcome::ReviewSubmitted, Some(review_event)) => Some(review_event),
         (ProjectReviewOutcome::ReviewSubmitted, None) => {
@@ -42,8 +56,20 @@ pub(crate) fn parse_project_review_cycle_report(text: &str) -> Result<ProjectRev
                     .to_string(),
             ));
         }
-        (ProjectReviewOutcome::NoEligiblePr | ProjectReviewOutcome::Failed, None) => None,
-        (ProjectReviewOutcome::NoEligiblePr | ProjectReviewOutcome::Failed, Some(_)) => {
+        (
+            ProjectReviewOutcome::ClosedWithComment
+            | ProjectReviewOutcome::CiEvidenceIncomplete
+            | ProjectReviewOutcome::NoEligiblePr
+            | ProjectReviewOutcome::Failed,
+            None,
+        ) => None,
+        (
+            ProjectReviewOutcome::ClosedWithComment
+            | ProjectReviewOutcome::CiEvidenceIncomplete
+            | ProjectReviewOutcome::NoEligiblePr
+            | ProjectReviewOutcome::Failed,
+            Some(_),
+        ) => {
             return Err(RuntimeError::InvalidInput(
                 "invalid project review final JSON: review_event must be null unless review_submitted"
                     .to_string(),
@@ -216,6 +242,53 @@ mod tests {
                     }),
                 )
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod business_results {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn business_outcomes_preserve_the_reason_without_claiming_a_review() {
+        for name in ["closed_with_comment", "ci_evidence_incomplete"] {
+            let raw = format!(
+                r#"{{"outcome":"{name}","pr":42,"summary":"说明","review_event":null,"error":null}}"#
+            );
+            let result =
+                parse_project_review_cycle_report(&raw).expect("应识别非 Review 的业务结果");
+            assert_eq!(
+                (
+                    name.to_string(),
+                    Some(42),
+                    Some("说明".to_string()),
+                    None,
+                    None,
+                    None
+                ),
+                (
+                    result.outcome.to_string(),
+                    result.pr,
+                    result.summary,
+                    result.review_event,
+                    result.error,
+                    result.failure
+                )
+            );
+            for invalid in [
+                raw.replace(":42", ":null"),
+                raw.replace(":42", ":0"),
+                raw.replace("说明", " "),
+                raw.replace("null", r#""approve""#),
+                raw.replace(r#""error":null"#, r#""error":"出错""#),
+            ] {
+                assert!(
+                    parse_project_review_cycle_report(&invalid).is_err(),
+                    "{invalid}"
+                );
+            }
         }
     }
 }

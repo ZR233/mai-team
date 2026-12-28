@@ -438,7 +438,7 @@ impl MaiStore {
                         ReviewRunFinalizationMode::ActiveAttempt | ReviewRunFinalizationMode::ExpiredRecovery => finished_at,
                     };
                     let terminal_job = if let Some(job_id) = run.summary.job_id {
-                        let job = load_job(&transaction, job_id)?
+                        let mut job = load_job(&transaction, job_id)?
                             .ok_or_else(|| {
                                 StoreError::DataIntegrity(format!(
                                     "review run {} references missing job {job_id}",
@@ -465,6 +465,9 @@ impl MaiStore {
                                     job.active_run_id, run.summary.id
                                 )));
                             }
+                        }
+                        if owns_run && matches!(mode, ReviewRunFinalizationMode::ActiveAttempt) {
+                            super::business::finish_business_outcome(&transaction, &mut job, &run.summary, finished_at)?;
                         }
                         (owns_run && job.status.is_terminal()).then_some(job_id)
                     } else {

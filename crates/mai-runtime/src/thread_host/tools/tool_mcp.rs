@@ -4,9 +4,9 @@ use std::{fmt::Debug, sync::Arc};
 
 use any_agent::binding::{CallContext, Registration, ToolError, ToolOutput, prepare_native_tool};
 use any_agent::context::{ContextContent, OpaquePayload, ResourceReference};
-use any_agent::model::{AttachmentModality, tool_projection};
 use any_agent::tool::opaque::{RuntimeTool, ToolAuthorization};
 use any_agent::{Tool, ToolDefinition, TypedTool};
+use pl_model::completion::{AttachmentModality, tool_projection};
 use pl_tool_mcp::{
     list_resource_templates::ListMcpResourceTemplates,
     list_resources::ListMcpResources,
@@ -115,7 +115,7 @@ impl Tool for DynamicMcp {
         }
         let context = project_call(call)?;
         self.0
-            .execute(input.content().to_owned(), context)
+            .execute(input.content().to_owned(), (context, None))
             .await
             .map(project_output)
             .map_err(project_error)
@@ -285,7 +285,7 @@ impl MediaHost for MaiToolMediaHost {
                             .map_err(MaiResourceStoreError::tool_error)?
                     };
                 vec![
-                    any_agent::model::attachment_content(projected, AttachmentModality::Image)
+                    pl_model::runtime::attachment_content(projected, AttachmentModality::Image)
                         .map_err(ToolError::new)?,
                 ]
             }
@@ -421,7 +421,7 @@ mod tests {
                 retained.projection
             );
         };
-        let attachment = any_agent::model::decode_attachment(payload)
+        let attachment = pl_model::runtime::decode_attachment(payload)
             .expect("attachment projection decodes")
             .expect("mai emits the PL attachment projection");
         assert_eq!(attachment.modality, AttachmentModality::Image);
@@ -459,7 +459,7 @@ mod tests {
                 retained.projection
             );
         };
-        let attachment = any_agent::model::decode_attachment(payload)
+        let attachment = pl_model::runtime::decode_attachment(payload)
             .expect("attachment projection decodes")
             .expect("mai emits the PL attachment projection");
         assert_eq!(attachment.reference, retained.reference);

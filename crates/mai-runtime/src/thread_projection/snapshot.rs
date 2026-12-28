@@ -243,7 +243,6 @@ pub(crate) fn storage_state(persistence: &PersistenceState) -> ThreadStorageStat
             StorageExecutionPhase::PausingForStorage => ThreadStorageExecution::Pausing,
             StorageExecutionPhase::PausedForStorage => ThreadStorageExecution::Paused,
         },
-        pressure_paused: persistence.pressure_paused,
         // 显式继续闩是 core 的安全点事实，不是从故障类别猜出来的。
         resume_required: persistence.resume_required,
         can_resume: persistence.resume_ready,
@@ -283,7 +282,9 @@ pub(crate) fn project_runtime(
     }));
     // Lua `run_code` 内嵌调用的 `skill_view` 记录在已完成的 `state.tasks` 中，一并汇总。
     active_skills.extend(state.tasks.values().filter_map(|task| {
-        if task.tool_id != "skill_view" || task.status != any_agent::thread::task::TaskStatus::Succeeded {
+        if task.tool_id != "skill_view"
+            || task.status != any_agent::thread::task::TaskStatus::Succeeded
+        {
             return None;
         }
         let args = task.invocation.as_ref()?.arguments.content();
@@ -410,7 +411,6 @@ fn project_user_input(
 /// core 的 typed 存储故障 → 产品故障类别。
 fn storage_fault(fault: StorageFaultKind) -> HistoryFault {
     match fault {
-        StorageFaultKind::QueueFull => HistoryFault::QueueFull,
         StorageFaultKind::WriteFailed => HistoryFault::WriteFailed,
         StorageFaultKind::WriterUnavailable => HistoryFault::WriterUnavailable,
         StorageFaultKind::NoProgress => HistoryFault::NoProgress,

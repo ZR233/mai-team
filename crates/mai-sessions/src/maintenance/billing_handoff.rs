@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use any_agent::model::InferenceBillingRecord;
+use pl_model_wire::completion::InferenceBillingRecord;
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
 

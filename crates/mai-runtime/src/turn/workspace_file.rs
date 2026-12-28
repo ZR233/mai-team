@@ -1,7 +1,7 @@
 //! Mai 容器文件能力：只接受冻结许可，在词法和容器物理解析后各检查一次。
 
-use any_agent::model::PureError;
 use mai_docker::shell_quote_word;
+use pl_model::PureError;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,

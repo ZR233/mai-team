@@ -25,7 +25,7 @@ use any_agent::control::api::binding_kind;
 use pl_tool::{command::CommandProcessManager, execution_domain::ThreadExecutionDomains};
 use pl_tool_lua::{TOOL_RUN_CODE, ValidatedRunCodeInput};
 
-pub const PRESENTATION_CONTRACT: &str = "builtin.run_code@3";
+use pl_tool::lua::PRESENTATION_CONTRACT;
 
 #[derive(Debug)]
 pub(crate) struct MaiLuaTool {
@@ -45,7 +45,7 @@ impl MaiLuaTool {
         }
     }
 
-    /// Prepares the framework control from this Lua author and its frozen process capability.
+    /// 注册和 Docker 进程共享执行域的 Lua 控制工具。
     pub fn registration(self) -> Result<Registration, BindingError> {
         let prepared =
             prepare_registration(TOOL_RUN_CODE, self.definition(), ToolCallPolicy::DirectOnly)?;

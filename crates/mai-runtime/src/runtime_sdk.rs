@@ -4,8 +4,9 @@ use std::num::NonZeroU64;
 
 use any_agent::{
     Agent, AgentBuildError, CompactionOptions, ModelStepLimit, ModelTarget,
-    context::ResourceAccess, model::ResolvedModelRoute, thread::input::InputDriverOptions,
+    context::ResourceAccess, thread::input::InputDriverOptions,
 };
+use pl_model::config::ResolvedModelRoute;
 
 use super::*;
 use crate::agent_registry::{AgentLaunchFailure, ResidentAgent};
@@ -220,8 +221,8 @@ impl AgentRuntime {
                 cleanup: cleanup.map(Box::new),
             });
         }
-    // 写端已接回、工具已注册、owner 已发布，此时才按恢复点决定是否继续执行。
-    self.continue_saved_session(id, &resident, recovery).await;
+        // 写端已接回、工具已注册、owner 已发布，此时才按恢复点决定是否继续执行。
+        self.continue_saved_session(id, &resident, recovery).await;
         Ok(resident)
     }
 }

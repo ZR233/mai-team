@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use any_agent::model::AgentModelConfig;
 use mai_docker::DockerClient;
 use mai_protocol::{McpServerConfig, McpServerTransport, McpStartupStatus};
+use pl_model::config::AgentModelConfig;
 
 use super::McpServerStatus;
 use super::config::{EffectiveMcpServer, effective_servers};
@@ -328,7 +328,7 @@ mod tests {
     }
     #[test]
     fn zhipu_coding_plan_account_supplies_builtin_http_and_stdio_credentials() {
-        use any_agent::model::{AccountCatalogRegistry, AccountId};
+        use pl_model::config::{AccountCatalogRegistry, AccountId};
 
         let catalog = AccountCatalogRegistry::builtin().unwrap();
         let mut account = catalog

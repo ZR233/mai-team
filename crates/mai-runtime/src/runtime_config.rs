@@ -59,7 +59,7 @@ impl AgentRuntime {
         role: AgentRole,
         requested_provider: Option<&str>,
         requested_model: Option<&str>,
-    ) -> Result<any_agent::model::ResolvedModelRoute> {
+    ) -> Result<pl_model::config::ResolvedModelRoute> {
         let config = self.mai_config.read().await;
         let route = config::resolve_role(&config.models, role)?;
         if requested_provider
@@ -67,7 +67,7 @@ impl AgentRuntime {
             .is_some_and(|provider| provider != route.account_id.as_str())
             || requested_model
                 .filter(|value| !value.trim().is_empty())
-                .is_some_and(|model| model != route.model.base.slug)
+                .is_some_and(|model| model != route.model.spec.metadata.model_id)
         {
             return Err(RuntimeError::InvalidInput(format!(
                 "agent model is configured by the `{role}` role route"

@@ -431,6 +431,7 @@ for line in sys.stdin:
                 "fixture".into(),
                 "first".into(),
                 args.clone(),
+                None,
                 cancellation.clone(),
             )
             .await
@@ -454,7 +455,7 @@ for line in sys.stdin:
         assert!(!second.authorization().is_active());
         assert!(
             first
-                .call_tool("fixture".into(), "first".into(), args, cancellation)
+                .call_tool("fixture".into(), "first".into(), args, None, cancellation)
                 .await
                 .is_err()
         );

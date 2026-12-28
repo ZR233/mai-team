@@ -7,7 +7,7 @@ use super::{identity::ReviewTurnIdentity, runs::FinishReviewRun, worker::Project
 use crate::{Result, RuntimeError};
 
 /// 所有权来自 durable Job；项目展示字段与 Run 记录都不能授予 Reviewer 所有权。
-pub(super) async fn repair_project_review_ownership(
+pub(super) async fn reconcile_orphan_reviewers(
     ops: &impl ProjectReviewWorkerOps,
     project_id: ProjectId,
 ) -> Result<()> {
@@ -17,7 +17,6 @@ pub(super) async fn repair_project_review_ownership(
     let jobs = ops
         .load_project_review_ownership_jobs(project_id, Utc::now())
         .await?;
-    let protected_jobs: HashSet<_> = jobs.iter().map(|job| job.id).collect();
     let mut retained = HashSet::new();
     for job in jobs {
         // 未回写 ID 的 Reviewer 也必须按精确 marker 保护，直到 Job 结束且租约释放。
@@ -31,14 +30,10 @@ pub(super) async fn repair_project_review_ownership(
         .filter(|id| !retained.contains(id))
         .collect();
     // 有 Job 的过期 Run 由带租约条件写入的恢复流程处理；修复只处理旧版孤立 Run。
-    for run in runs
-        .into_iter()
-        .filter(|run| run.job_id.is_none_or(|id| !protected_jobs.contains(&id)))
-    {
-        if run.job_id.is_some()
-            || run
-                .reviewer_agent_id
-                .is_some_and(|id| retained.contains(&id))
+    for run in runs.into_iter().filter(|run| run.job_id.is_none()) {
+        if run
+            .reviewer_agent_id
+            .is_some_and(|id| retained.contains(&id))
         {
             continue;
         }
@@ -62,13 +57,14 @@ pub(super) async fn repair_project_review_ownership(
         })
         .await?;
     }
+    // 即使清理卡住或失败，也能显示真实的活跃任务与等待重试状态。
+    ops.refresh_project_review_projection(project_id, None)
+        .await?;
     for id in orphan_ids {
         match ops.delete_agent(id).await {
             Ok(()) | Err(RuntimeError::AgentNotFound(_)) => {}
             Err(error) => return Err(error),
         }
     }
-    ops.refresh_project_review_projection(project_id, None)
-        .await?;
     Ok(())
 }

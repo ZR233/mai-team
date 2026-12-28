@@ -20,6 +20,7 @@ pub(crate) mod eligibility;
 pub(crate) mod history;
 pub(crate) mod identity;
 pub(crate) use identity::ReviewTurnIdentity;
+pub(crate) mod closure;
 mod consumer_pool;
 pub(crate) mod job;
 pub(crate) mod job_attempt;
@@ -176,10 +177,12 @@ pub(crate) fn project_review_loop_decision_for_result(
     result: ProjectReviewCycleResult,
 ) -> ProjectReviewLoopDecision {
     match result.outcome {
-        ProjectReviewOutcome::ReviewSubmitted => ProjectReviewLoopDecision {
+        outcome @ (ProjectReviewOutcome::ReviewSubmitted
+        | ProjectReviewOutcome::ClosedWithComment
+        | ProjectReviewOutcome::CiEvidenceIncomplete) => ProjectReviewLoopDecision {
             delay: Duration::ZERO,
             status: ProjectReviewStatus::Idle,
-            outcome: Some(ProjectReviewOutcome::ReviewSubmitted),
+            outcome: Some(outcome),
             summary: result.summary,
             error: None,
         },

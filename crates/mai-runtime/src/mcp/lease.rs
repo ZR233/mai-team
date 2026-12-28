@@ -58,6 +58,7 @@ impl McpLease {
 }
 
 impl FrozenMcpLease for McpLease {
+    type Interaction = std::convert::Infallible;
     type Error = io::Error;
 
     fn generation(&self) -> u64 {
@@ -77,6 +78,7 @@ impl FrozenMcpLease for McpLease {
         server: String,
         raw_name: String,
         arguments: Value,
+        _interaction: Option<Self::Interaction>,
         cancellation: CancellationToken,
     ) -> io::Result<CallToolResult> {
         let connection =

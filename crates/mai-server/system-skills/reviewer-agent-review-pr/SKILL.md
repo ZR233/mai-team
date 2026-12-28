@@ -7,7 +7,7 @@ metadata:
 
 # 审查代理 — 单 PR 深度审查
 
-为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
+为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{purpose="检查工作区", command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
 
 本技能启动前，Mai 已准备好两个固定视图：
 
@@ -240,7 +240,20 @@ Mai 会自动在提交的审查正文中追加 `<!-- mai-review-job:CURRENT_JOB_
 
 `review_event` 设为 `approve`、`request_changes` 或 `comment`，与实际提交的 GitHub 审查事件一致。
 
-只有当本 Job 的终审提交成功，或在不确定网络结果后通过对账确认了带精确隐藏 Job 标记且匹配固定 head 的提交记录时，才可返回 `review_submitted`；否则返回 `failed`（调度器会拒绝没有真实提交回执的成功声明）。
+只有当本 Job 的终审提交成功，或在不确定网络结果后通过对账确认了带精确隐藏 Job 标记且匹配固定 head 的提交记录时，才可返回 `review_submitted`。调度器会拒绝没有真实提交回执的成功声明。
+
+以下两种分支都不要补交正式 Review，必须填写正整数 pr 和非空 summary。
+
+- 只有项目规则明确要求普通评论并关闭时才走关闭分支。核对固定提交，使用 `POST /repos/OWNER/REPO/issues/PR/comments` 说明原因，服务会加入本任务的隐藏标记。关闭后回读确认 head 未变、已关闭且未合并。续跑时先核对本任务的评论和关闭记录，避免重复操作。只有评论、关闭均成功才能上报。只评论、他人关闭和提交被拒绝都不能算完成。
+- 项目认定 CI_EVIDENCE_INCOMPLETE 或 CI_DEFERRED 时，报告缺少的证据，让调度器等待同一提交的新 CI 结果。被取消的必要检查和仅通过预检不构成完整证据。正常跳过的矩阵项不阻塞审查。已确认需要请求修改时按项目规则提交，不用此分支掩盖真实失败。
+
+```json
+{"outcome":"closed_with_comment","review_event":null,"pr":123,"summary":"已按项目受理规则说明原因并确认关闭。","error":null}
+```
+
+```json
+{"outcome":"ci_evidence_incomplete","review_event":null,"pr":123,"summary":"承担当前提交验证的 push 流水线已取消，需要等待新的测试结果。","error":null}
+```
 
 失败示例：
 

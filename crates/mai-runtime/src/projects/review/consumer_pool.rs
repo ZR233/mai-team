@@ -5,7 +5,6 @@ use tokio::{task::JoinSet, time::Duration};
 use super::{
     job::REVIEW_JOB_LEASE_SECONDS,
     job_worker::run_claimed_project_review_job,
-    ownership::repair_project_review_ownership,
     worker::{
         ProjectReviewTaskContext, ProjectReviewWorkerOps, project_still_ready,
         recover_expired_project_review_lifecycles, wait_for_project_review_signal, wait_or_cancel,
@@ -25,16 +24,20 @@ pub(super) async fn consume_reviews(
         while let Some(completed) = consumers.try_join_next() {
             retain_drain_failure(&mut drain_failure, completed);
         }
-        let pass = async {
-            recover_expired_project_review_lifecycles(&context.ops, context.project_id, Utc::now())
-                .await?
-                .log();
-            repair_project_review_ownership(&context.ops, context.project_id).await
-        };
-        if let Err(error) = pass.await {
-            tracing::warn!(project_id = %context.project_id, %error, "修复审查所有权失败，暂缓领取");
-            wait_or_cancel(token, Duration::from_secs(1)).await;
-            continue;
+        // 领取只依赖持久租约及执行恢复。删除旧容器由资源清理循环独立负责。
+        match recover_expired_project_review_lifecycles(
+            &context.ops,
+            context.project_id,
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(recovery) => recovery.log(),
+            Err(error) => {
+                tracing::warn!(project_id=%context.project_id,%error,"恢复审查租约失败，暂缓领取");
+                wait_or_cancel(token, Duration::from_secs(1)).await;
+                continue;
+            }
         }
         if token.is_cancelled() || context.ops.review_shutdown_requested() {
             break;

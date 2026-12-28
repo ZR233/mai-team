@@ -1,9 +1,9 @@
 //! 账号与角色设置的运行时读写入口。
 
-use any_agent::model::{AgentModelConfig, ResolvedModelRoute};
 use mai_protocol::{
     AgentConfigRequest, AgentConfigResponse, ProvidersConfigRequest, ProvidersResponse,
 };
+use pl_model::config::{AgentModelConfig, ResolvedModelRoute};
 
 use crate::{AgentRuntime, Result};
 

@@ -28,7 +28,7 @@ impl AgentRuntime {
     ) -> Result<ThreadWaitOutcome> {
         let storage = async {
             match self.resident_thread(reviewer_id) {
-                Some(resident) => storage::monitor(resident.handle).await,
+                Some(resident) => storage::monitor(resident).await,
                 None => std::future::pending().await,
             }
         };

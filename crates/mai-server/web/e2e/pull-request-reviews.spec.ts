@@ -314,7 +314,7 @@ test("等待 CI 与执行分开统计，详情只查询当前提交的检查", a
         pr: 3404 - i, lifecycle_state: "open", history_count: 1,
         latest_job: { ...reviewJob("job-" + i, 3404 - i, status, i === 0 ? 1 : 0), head_sha: ["d0db7683f4", "4ca755cc20", "79c0bd012f"][i] },
       })),
-      { pr: 3389, lifecycle_state: "open", history_count: 0, waiting_ci: { head_sha: head, since: "2026-12-15T06:00:00Z", next_check_at: new Date(Date.now() + 60000).toISOString() } },
+      { pr: 3389, lifecycle_state: "open", history_count: 0, waiting_ci: { reason: "checks_pending", head_sha: head, since: "2026-12-15T06:00:00Z", next_check_at: new Date(Date.now() + 60000).toISOString() } },
     ],
   }))
   await page.route("**" + checks, route => {

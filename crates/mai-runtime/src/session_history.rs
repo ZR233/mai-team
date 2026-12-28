@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use any_agent::model::InferenceAttemptOutcome;
+use pl_model::completion::InferenceAttemptOutcome;
 
 mod billing_projection;
 use billing_projection::project_billing;

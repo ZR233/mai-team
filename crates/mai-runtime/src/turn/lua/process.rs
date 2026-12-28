@@ -127,11 +127,8 @@ impl ProcessBackend {
                         let content = output.content().to_vec();
                         return Ok(ProcessOutput::new(value).with_frame_observation(
                             observation.wait_lifetime(),
-                            move |handoffs, running| async move {
-                                observation
-                                    .observed_in_frame(&handoffs, &running)
-                                    .await
-                                    .map_err(thread_error)?;
+                            move |_, _| async move {
+                                observation.observed().await.map_err(thread_error)?;
                                 host.retain_resources(content.iter().chain(&captures));
                                 Ok(())
                             },
@@ -163,16 +160,10 @@ impl ProcessBackend {
                 }
             }
             ProcessCall::Kill { pid, domain } => {
-                let domain = domain.as_deref();
-                processes
-                    .ps(&authorize_args(&pid, domain))
+                let cancellation = processes
+                    .kill(&pid, domain.as_deref())
                     .await
                     .map_err(backend_error)?;
-                let cancellation = host
-                    .tasks
-                    .cancel_process(&pid, domain)
-                    .await
-                    .map_err(thread_error)?;
                 json!({"id": pid, "cancellation": cancellation})
             }
             ProcessCall::Read {
