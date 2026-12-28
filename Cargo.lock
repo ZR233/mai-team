@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "any-agent"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "hex",
@@ -3165,7 +3165,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 [[package]]
 name = "pl-agent-tool"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "pl-agent-tool-macros",
@@ -3179,7 +3179,7 @@ dependencies = [
 [[package]]
 name = "pl-agent-tool-macros"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3190,7 +3190,7 @@ dependencies = [
 [[package]]
 name = "pl-bus"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "tokio",
 ]
@@ -3198,7 +3198,7 @@ dependencies = [
 [[package]]
 name = "pl-git"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "git2",
  "libz-sys",
@@ -3211,7 +3211,7 @@ dependencies = [
 [[package]]
 name = "pl-lsp"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "lsp-server",
@@ -3232,7 +3232,7 @@ dependencies = [
 [[package]]
 name = "pl-model"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "hex",
  "pl-model-auth",
@@ -3257,7 +3257,7 @@ dependencies = [
 [[package]]
 name = "pl-model-auth"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "axum",
  "fs4",
@@ -3279,7 +3279,7 @@ dependencies = [
 [[package]]
 name = "pl-model-gemini"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-gemini-schema",
  "pl-model-types",
@@ -3293,7 +3293,7 @@ dependencies = [
 [[package]]
 name = "pl-model-gemini-schema"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3302,7 +3302,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -3322,7 +3322,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-deepseek"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "base64 0.23.1",
  "pl-model-openai-schema",
@@ -3340,7 +3340,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-glm"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-openai-wire",
  "pl-model-wire",
@@ -3351,7 +3351,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-mimo"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-openai-wire",
  "pl-model-wire",
@@ -3360,7 +3360,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-minimax"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-openai-schema",
  "pl-model-openai-wire",
@@ -3374,7 +3374,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-schema"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3383,7 +3383,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-wire"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-openai-schema",
  "pl-model-types",
@@ -3398,7 +3398,7 @@ dependencies = [
 [[package]]
 name = "pl-model-openai-xai"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-model-openai-wire",
  "pl-model-wire",
@@ -3409,7 +3409,7 @@ dependencies = [
 [[package]]
 name = "pl-model-runtime"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -3435,7 +3435,7 @@ dependencies = [
 [[package]]
 name = "pl-model-types"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "hex",
@@ -3457,7 +3457,7 @@ dependencies = [
 [[package]]
 name = "pl-model-wire"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -3480,7 +3480,7 @@ dependencies = [
 [[package]]
 name = "pl-output"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "serde",
 ]
@@ -3488,7 +3488,7 @@ dependencies = [
 [[package]]
 name = "pl-patch"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -3497,7 +3497,7 @@ dependencies = [
 [[package]]
 name = "pl-protocol"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -3508,7 +3508,7 @@ dependencies = [
 [[package]]
 name = "pl-remote-helper"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "bytes",
  "dunce",
@@ -3535,7 +3535,7 @@ dependencies = [
 [[package]]
 name = "pl-skill-core"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "gray_matter",
  "serde",
@@ -3545,7 +3545,7 @@ dependencies = [
 [[package]]
 name = "pl-tool"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "any-agent",
  "base64 0.23.1",
@@ -3603,7 +3603,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-bots"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "schemars 1.2.3",
@@ -3613,7 +3613,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-command"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "pl-output",
@@ -3628,7 +3628,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-filesystem"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "pl-patch",
@@ -3640,7 +3640,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-git"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "pl-git",
@@ -3649,7 +3649,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-lsp"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "pl-output",
@@ -3663,7 +3663,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-lua"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "mlua",
@@ -3679,7 +3679,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-mcp"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "base64 0.23.1",
  "pl-agent-tool",
@@ -3694,7 +3694,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-media"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "image",
  "pl-agent-tool",
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-media-support"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "image",
  "serde",
@@ -3721,7 +3721,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-search"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "futures",
  "pl-agent-tool",
@@ -3737,7 +3737,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-session-note"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "any-agent",
  "base64 0.23.1",
@@ -3756,7 +3756,7 @@ dependencies = [
 [[package]]
 name = "pl-tool-skill"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/anywork.git?rev=fd8904624fdb41869c2c4a75dff035473eb0c006#fd8904624fdb41869c2c4a75dff035473eb0c006"
+source = "git+https://github.com/ZR233/anywork.git?rev=7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4#7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4"
 dependencies = [
  "pl-agent-tool",
  "pl-skill-core",
