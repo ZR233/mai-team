@@ -5,6 +5,9 @@ use mai_protocol::{ProjectId, ProjectReviewSkipReason, ProjectSummary};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod evidence;
+pub(crate) use evidence::evaluate_watch;
+
 use super::selection::{
     CheckSignal, PullRequestCandidate, PullRequestReview, ReviewEligibilityDecision,
     is_pending_ci_state, review_eligibility,
@@ -78,6 +81,16 @@ pub(crate) async fn evaluate_project_review_pr(
     pr: u64,
     head_sha_hint: Option<String>,
 ) -> Result<EvaluatedProjectReviewPr> {
+    let (candidate, identity) = fetch_candidate(ops, project_id, pr, head_sha_hint).await?;
+    Ok(classify(identity.user_id, candidate))
+}
+
+async fn fetch_candidate(
+    ops: &impl ProjectReviewEligibilityOps,
+    project_id: ProjectId,
+    pr: u64,
+    head_sha_hint: Option<String>,
+) -> Result<(PullRequestCandidate, ProjectReviewIdentity)> {
     if pr == 0 {
         return Err(RuntimeError::InvalidInput(
             "pull request number must be greater than zero".to_string(),
@@ -95,20 +108,7 @@ pub(crate) async fn evaluate_project_review_pr(
         head: head_sha_hint.map(|sha| GithubPullRequestHead { sha: Some(sha) }),
     };
     let candidate = pull_request_candidate(ops, project_id, &owner, &repo, &pull_request).await?;
-    let head_sha = candidate.head_sha.clone();
-    let decision = review_eligibility(identity.user_id, candidate);
-    Ok(match decision {
-        ReviewEligibilityDecision::Eligible(selection) => EvaluatedProjectReviewPr {
-            pr: selection.pr,
-            head_sha: selection.head_sha,
-            skip_reason: None,
-        },
-        ReviewEligibilityDecision::Ineligible(reason) => EvaluatedProjectReviewPr {
-            pr,
-            head_sha,
-            skip_reason: Some(reason),
-        },
-    })
+    Ok((candidate, identity))
 }
 
 pub(super) async fn list_open_pull_requests(
@@ -149,6 +149,7 @@ pub(super) async fn pull_request_candidate(
             head_sha,
             latest_commit_at: None,
             reviews: Vec::new(),
+            latest_ci_evidence_at: None,
             check_signals: Vec::new(),
             combined_status_state: None,
         });
@@ -166,6 +167,7 @@ pub(super) async fn pull_request_candidate(
         head_sha,
         latest_commit_at: None,
         reviews: Vec::new(),
+        latest_ci_evidence_at: checks.latest_evidence_at,
         check_signals: checks.signals,
         combined_status_state: checks.combined_status_state,
     };
@@ -190,9 +192,13 @@ pub(super) async fn evaluate_project_review_pull_request(
     pull_request: &GithubPullRequest,
 ) -> Result<EvaluatedProjectReviewPr> {
     let candidate = pull_request_candidate(ops, project_id, owner, repo, pull_request).await?;
+    Ok(classify(reviewer_user_id, candidate))
+}
+
+fn classify(reviewer_user_id: u64, candidate: PullRequestCandidate) -> EvaluatedProjectReviewPr {
     let pr = candidate.number;
     let head_sha = candidate.head_sha.clone();
-    Ok(match review_eligibility(reviewer_user_id, candidate) {
+    match review_eligibility(reviewer_user_id, candidate) {
         ReviewEligibilityDecision::Eligible(selection) => EvaluatedProjectReviewPr {
             pr: selection.pr,
             head_sha: selection.head_sha,
@@ -203,7 +209,7 @@ pub(super) async fn evaluate_project_review_pull_request(
             head_sha,
             skip_reason: Some(reason),
         },
-    })
+    }
 }
 
 async fn pull_request_detail(
@@ -310,7 +316,7 @@ async fn check_signals(
         )?;
         let count = response.check_runs.len();
         for run in response.check_runs {
-            checks.push(run.name, run.status, run.conclusion);
+            checks.observe_run(run);
         }
         if count < 100 || checks.signals.len() >= response.total_count {
             break;
@@ -330,7 +336,7 @@ async fn check_signals(
         "get combined status",
     )?;
     for status in combined_status.statuses {
-        checks.push(status.context, status.state, None);
+        checks.observe_status(status);
     }
     checks.combined_status_state = combined_status.state;
     Ok(checks)
@@ -410,6 +416,7 @@ struct GithubCommitPerson {
 
 #[derive(Debug, Clone, Default)]
 struct CandidateChecks {
+    latest_evidence_at: Option<DateTime<Utc>>,
     pending: Vec<mai_protocol::PendingReviewCheck>,
     signals: Vec<CheckSignal>,
     combined_status_state: Option<String>,
@@ -443,6 +450,7 @@ struct GithubCheckRunResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubCheckRun {
+    completed_at: Option<DateTime<Utc>>,
     name: Option<String>,
     #[serde(default)]
     status: Option<String>,
@@ -460,6 +468,7 @@ struct GithubCombinedStatus {
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubStatusContext {
+    updated_at: Option<DateTime<Utc>>,
     context: Option<String>,
     #[serde(default)]
     state: Option<String>,

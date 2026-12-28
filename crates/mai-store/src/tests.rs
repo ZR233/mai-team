@@ -5531,3 +5531,6 @@ async fn discovery_does_not_resubmit_a_permanent_failure_on_the_same_head() {
         .unwrap();
     assert_eq!((vec![3225], 0), (result.suppressed, result.queued.len()));
 }
+
+#[path = "review_business_tests.rs"]
+mod review_business_tests;

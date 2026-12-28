@@ -90,10 +90,10 @@ fn progress_cte() -> String {
         WHERE w.project_id=?1 AND COALESCE(p.state,'open')='open'
         AND (l.id IS NULL OR (l.status NOT IN ({active}) AND (l.head_sha<>w.head_sha OR l.status<>'succeeded')))
     ), progress AS (
-        SELECT l.pr,l.id,l.status,l.created_at,l.history_count,NULL AS waiting_head,NULL AS next_check_at
+        SELECT l.pr,l.id,l.status,l.created_at,l.history_count,NULL AS waiting_head,NULL AS next_check_at,NULL AS wait_reason
         FROM latest l WHERE NOT EXISTS(SELECT 1 FROM waiting w WHERE w.pr=l.pr)
         UNION ALL
-        SELECT w.pr,NULL,'waiting_ci',w.created_at,COALESCE(l.history_count,0),w.head_sha,w.next_check_at
+        SELECT w.pr,NULL,'waiting_ci',w.created_at,COALESCE(l.history_count,0),w.head_sha,w.next_check_at,w.reason
         FROM waiting w LEFT JOIN latest l ON l.pr=w.pr
     )")
 }
@@ -153,7 +153,7 @@ fn load_review_page(
         .collect::<Vec<_>>()
         .join(", ");
     let active = active_review_job_statuses_sql();
-    let sql=format!("{} SELECT {columns}, p.pr AS number,p.history_count,p.waiting_head,p.created_at AS since,p.next_check_at,
+    let sql=format!("{} SELECT {columns}, p.pr AS number,p.history_count,p.waiting_head,p.created_at AS since,p.next_check_at,p.wait_reason,
         lifecycle.state,lifecycle.state_changed_at
         FROM progress p LEFT JOIN project_review_jobs j ON j.id=p.id
         LEFT JOIN project_pull_request_states lifecycle ON lifecycle.project_id=?1 AND lifecycle.pr=p.pr
@@ -167,6 +167,13 @@ fn load_review_page(
     while let Some(row) = rows.next()? {
         let progress = match row.get::<_, Option<String>>("waiting_head")? {
             Some(head_sha) => ProjectReviewProgress::WaitingCi {
+                reason: if row.get::<_, String>("wait_reason")?
+                    == crate::review_ci_watches::EVIDENCE_WAIT
+                {
+                    mai_protocol::ReviewCiWaitReason::EvidenceIncomplete
+                } else {
+                    mai_protocol::ReviewCiWaitReason::ChecksPending
+                },
                 head_sha,
                 since: DateTime::parse_from_rfc3339(&row.get::<_, String>("since")?)?
                     .with_timezone(&Utc),

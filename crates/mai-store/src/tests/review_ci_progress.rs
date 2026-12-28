@@ -66,7 +66,7 @@ async fn pending_head_supersedes_active_review_before_ci_finishes() {
             1,
             0,
             json!(1),
-            json!({"head_sha":"new","since":now,"next_check_at":now}),
+            json!({"head_sha":"new","since":now,"next_check_at":now,"reason":"checks_pending"}),
             None
         ),
         (

@@ -70,7 +70,7 @@ function ProgressBadge({ review }: { review: PullRequestReviewSummary }) {
 }
 
 function ProgressInfo({ review }: { review: PullRequestReviewSummary }) {
-  if (review.waiting_ci) return <span className="block text-xs text-muted-foreground">Checks pending · Not queued</span>
+  if (review.waiting_ci) return <span className="block text-xs text-muted-foreground">{review.waiting_ci.reason === "evidence_incomplete" ? "Awaiting new CI evidence" : "Checks pending · Not queued"}</span>
   const job = review.latest_job
   return <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
     <ReviewOutcome job={job} lifecycleState={review.lifecycle_state} />

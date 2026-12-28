@@ -16,6 +16,7 @@ pub(crate) struct PullRequestCandidate {
     pub(crate) head_sha: Option<String>,
     pub(crate) latest_commit_at: Option<DateTime<Utc>>,
     pub(crate) reviews: Vec<PullRequestReview>,
+    pub(crate) latest_ci_evidence_at: Option<DateTime<Utc>>,
     pub(crate) check_signals: Vec<CheckSignal>,
     pub(crate) combined_status_state: Option<String>,
 }
@@ -146,6 +147,7 @@ mod tests {
             head_sha: Some(format!("head-{number}")),
             latest_commit_at: Some(Utc::now()),
             reviews: Vec::new(),
+            latest_ci_evidence_at: None,
             check_signals: Vec::new(),
             combined_status_state: None,
         }

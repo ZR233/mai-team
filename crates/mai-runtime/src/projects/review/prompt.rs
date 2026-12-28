@@ -21,6 +21,8 @@ pub(crate) fn project_reviewer_system_prompt(context: &context::ProjectReviewCon
 
 Mai 会自动在本 Job 的审查正文末尾附加隐藏标记 `<!-- mai-review-job:{job_id} -->`，请勿自行添加或修改。已有 GitHub 审查仅在同时包含该精确标记且指向 `{head_sha}` 时，才算履行了本 Job；无该标记或针对其他 head 的审查仅作上下文参考。除非本 Job 的终审提交已成功，或已核实该精确标记与 head，否则绝不能上报 `review_submitted`。
 
+项目规则明确要求发表普通说明评论并关闭时，先核对目标 head，完成评论和关闭后回读确认。已由本任务评论、关闭且未合并，返回 closed_with_comment。必要 CI 仍在运行、被取消或证据不足，按项目规则需要暂缓且没有可提交的阻塞结论时，返回 ci_evidence_incomplete，说明缺少的检查。正常跳过的矩阵项不影响判定。这两种结果均填写目标 pr 和 summary，review_event 和 error 设为 null，不补发正式审查。
+
 严禁在 `/project/repo` 中修改、检出、拉取、清理或运行 Git 命令（其 `.git` 元数据被刻意移除）。不要在 `/workspace/repo` 检出其他提交、不要在环境中查找 GitHub token、不要写入凭据。仅通过可见的 Mai GitHub API 工具访问与写入 GitHub。审查推进期间可在关键里程碑随工具调用同轮输出 1–3 句简洁中文进展；最终无工具调用的回复必须仅输出要求的原始 JSON 对象，供项目调度器决定下一轮调度。"#,
         pr = context.target.pr,
         head_sha = context.target.head_sha,

@@ -91,7 +91,7 @@ export interface ProjectSummary {
   [key: string]: unknown
 }
 
-export type ReviewRunOutcome = "review_submitted" | "no_eligible_pr" | "failed"
+export type ReviewRunOutcome = "review_submitted" | "closed_with_comment" | "ci_evidence_incomplete" | "no_eligible_pr" | "failed"
 export type ReviewDecision = "approve" | "request_changes" | "comment"
 export type ReviewHistoryStatus = "available" | "not_started" | "pl_v2_archived" | "unavailable"
 
@@ -213,6 +213,7 @@ export interface ProjectReviewDiscoverySnapshot {
 }
 
 export interface ReviewCiWait {
+  reason: "checks_pending" | "evidence_incomplete"
   head_sha: string
   since: string
   next_check_at: string

@@ -201,7 +201,17 @@ async fn execute_claim(
             current = reloaded;
         }
         release_terminal_lease(ops, &mut current, &owner).await;
-        project_job_state_projection(ops, &current, None, None).await;
+        let outcome = attempt
+            .ok()
+            .filter(|_| {
+                matches!(
+                    current.status,
+                    mai_protocol::ProjectReviewJobStatus::Succeeded
+                        | mai_protocol::ProjectReviewJobStatus::Skipped
+                )
+            })
+            .map(|result| result.outcome);
+        project_job_state_projection(ops, &current, outcome, None).await;
         return Ok(true);
     }
     if current.lease_owner.as_deref() != Some(owner.as_str()) || current.status.is_terminal() {
@@ -367,6 +377,17 @@ fn apply_review_cycle_result(
                             .to_string(),
                     retry: mai_protocol::RetryDisposition::Permanent,
                 },
+                Utc::now(),
+            );
+        }
+        // 两类结果必须与执行历史一起落盘。不能仅凭最终文本把任务判为成功。
+        ProjectReviewOutcome::ClosedWithComment | ProjectReviewOutcome::CiEvidenceIncomplete => {
+            super::job::fail_job(
+                job,
+                permanent_failure(
+                    ProjectReviewFailureCategory::Internal,
+                    "审查结果未随执行归档提交".into(),
+                ),
                 Utc::now(),
             );
         }

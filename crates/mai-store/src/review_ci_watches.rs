@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::*;
 
+pub(crate) const EVIDENCE_WAIT: &str = "ci_evidence_incomplete";
+
 const CI_WATCH_SQLITE_BUSY_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,13 @@ pub struct ProjectReviewCiWatch {
     pub next_check_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ProjectReviewCiWatch {
+    /// 仅对已实际进入审查却缺少 CI 证据的提交，要求观察到后续有效终态。
+    pub fn evidence_since(&self) -> Option<DateTime<Utc>> {
+        (self.reason == EVIDENCE_WAIT).then_some(self.created_at)
+    }
 }
 
 impl MaiStore {
@@ -150,7 +159,7 @@ impl MaiStore {
             let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let changed=tx.execute(
                 "UPDATE project_review_ci_watches
-                 SET head_sha = ?1, next_check_at = ?2, updated_at = ?3, created_at = ?3, delivery_id=NULL
+                 SET head_sha = ?1, next_check_at = ?2, updated_at = ?3, created_at = ?3, delivery_id=NULL, reason='ci_pending'
                  WHERE id = ?4 AND head_sha = ?5",
                 params![
                     head_sha,
@@ -255,6 +264,7 @@ pub(crate) fn upsert_project_review_ci_watch_on_connection(
             delivery_id = CASE
                 WHEN project_review_ci_watches.head_sha != excluded.head_sha
                     THEN excluded.delivery_id
+                WHEN project_review_ci_watches.reason = ?10 THEN NULL
                 ELSE COALESCE(
                     project_review_ci_watches.delivery_id,
                     excluded.delivery_id
@@ -287,6 +297,7 @@ pub(crate) fn upsert_project_review_ci_watch_on_connection(
             watch.next_check_at.to_rfc3339(),
             watch.created_at.to_rfc3339(),
             watch.updated_at.to_rfc3339(),
+            EVIDENCE_WAIT,
         ],
     )?;
     Ok(true)

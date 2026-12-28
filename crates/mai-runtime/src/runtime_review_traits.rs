@@ -1016,20 +1016,11 @@ impl projects::review::ci_watch::ProjectReviewCiWatchOps for Arc<AgentRuntime> {
             .await?)
     }
 
-    fn evaluate_project_review_pr(
+    async fn evaluate_ci_watch(
         &self,
-        project_id: ProjectId,
-        pr: u64,
-        head_sha_hint: Option<String>,
-    ) -> impl std::future::Future<
-        Output = Result<projects::review::eligibility::EvaluatedProjectReviewPr>,
-    > + Send {
-        projects::review::eligibility::evaluate_project_review_pr(
-            self,
-            project_id,
-            pr,
-            head_sha_hint,
-        )
+        watch: &mai_store::ProjectReviewCiWatch,
+    ) -> Result<projects::review::eligibility::EvaluatedProjectReviewPr> {
+        projects::review::eligibility::evaluate_watch(self, watch).await
     }
 
     fn enqueue_project_review_ci_watch(

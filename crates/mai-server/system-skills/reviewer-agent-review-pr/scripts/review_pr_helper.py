@@ -44,7 +44,7 @@ def main() -> int:
     final_json.add_argument(
         "--outcome",
         required=True,
-        choices=["review_submitted", "failed"],
+        choices=["review_submitted", "closed_with_comment", "ci_evidence_incomplete", "failed"],
     )
     final_json.add_argument("--review-event", choices=["approve", "request_changes", "comment"])
     final_json.add_argument("--pr", type=int)
@@ -337,6 +337,9 @@ def final_result(
     summary: str,
     error: str | None,
 ) -> dict[str, Any]:
+    if outcome in ("closed_with_comment", "ci_evidence_incomplete"):
+        if not pr or pr < 1 or not summary.strip() or error is not None:
+            raise SystemExit("评论关闭或等待 CI 需要目标 PR、结果摘要且不能包含错误")
     if outcome == "review_submitted" and pr is None:
         raise SystemExit("review_submitted requires --pr")
     if outcome == "review_submitted" and review_event is None:
@@ -435,6 +438,17 @@ class ReviewPrHelperTests(unittest.TestCase):
         self.assertEqual(result["pr_ref"], "refs/remotes/origin/pr/7")
         self.assertEqual(result["base_ref"], "origin/main")
         self.assertEqual(result["action"], "verified")
+
+    def test_business_outcomes(self) -> None:
+        for outcome in ("closed_with_comment", "ci_evidence_incomplete"):
+            self.assertEqual(
+                final_result(outcome, None, 9, "说明", None),
+                {"outcome": outcome, "review_event": None, "pr": 9, "summary": "说明", "error": None},
+            )
+            for args in [(None, None, "说明", None), ("approve", 9, "说明", None),
+                         (None, 9, "", None), (None, 9, "说明", "出错")]:
+                with self.assertRaises(SystemExit):
+                    final_result(outcome, *args)
 
     def test_final_json_shape(self) -> None:
         result = final_result("review_submitted", "approve", 9, "Submitted APPROVE.", None)

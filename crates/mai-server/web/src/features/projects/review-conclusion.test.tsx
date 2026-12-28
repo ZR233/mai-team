@@ -11,6 +11,15 @@ describe("Review conclusion", () => {
     expect(conclusion).toHaveTextContent("Review completed")
   })
 
+  it.each([
+    ["closed_with_comment", "Closed with comment"],
+    ["ci_evidence_incomplete", "Deferred for CI"],
+  ] as const)("renders %s without a false review decision or error", (outcome, label) => {
+    render(<ReviewConclusion run={{ status: "completed", outcome, summary: "Details" }} />)
+    expect(screen.getByRole("region", { name: "Review conclusion" })).toHaveTextContent(label)
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
   it("does not render a conclusion while running", () => {
     render(<ReviewConclusion run={{ status: "running", outcome: "review_submitted", review_event: "approve" }} />)
     expect(screen.queryByLabelText("Review conclusion")).not.toBeInTheDocument()

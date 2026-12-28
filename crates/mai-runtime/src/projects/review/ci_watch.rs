@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use mai_protocol::{ProjectId, ProjectReviewSkipReason};
+use mai_protocol::ProjectReviewSkipReason;
 use mai_store::ProjectReviewCiWatch;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -30,11 +30,9 @@ pub(crate) trait ProjectReviewCiWatchOps: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<ProjectReviewCiWatch>>> + Send;
 
-    fn evaluate_project_review_pr(
+    fn evaluate_ci_watch(
         &self,
-        project_id: ProjectId,
-        pr: u64,
-        head_sha_hint: Option<String>,
+        watch: &ProjectReviewCiWatch,
     ) -> impl Future<Output = Result<EvaluatedProjectReviewPr>> + Send;
 
     fn enqueue_project_review_ci_watch(
@@ -152,10 +150,7 @@ async fn reconcile_project_review_ci_watch(
     watch: ProjectReviewCiWatch,
     now: DateTime<Utc>,
 ) {
-    let evaluated = match ops
-        .evaluate_project_review_pr(watch.project_id, watch.pr, Some(watch.head_sha.clone()))
-        .await
-    {
+    let evaluated = match ops.evaluate_ci_watch(&watch).await {
         Ok(evaluated) => evaluated,
         Err(error) => {
             tracing::warn!(
@@ -325,11 +320,9 @@ mod tests {
                 .collect())
         }
 
-        async fn evaluate_project_review_pr(
+        async fn evaluate_ci_watch(
             &self,
-            _project_id: ProjectId,
-            _pr: u64,
-            _head_sha_hint: Option<String>,
+            _watch: &ProjectReviewCiWatch,
         ) -> Result<EvaluatedProjectReviewPr> {
             self.evaluations
                 .lock()

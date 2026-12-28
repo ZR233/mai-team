@@ -100,7 +100,9 @@ pub(crate) fn recovery_ownership(
 }
 
 /// 为持久化 review job 执行一次 continuation turn 所需的边界。
-pub(crate) trait ProjectReviewJobAttemptOps: ProjectReviewCycleOps {
+pub(crate) trait ProjectReviewJobAttemptOps:
+    ProjectReviewCycleOps + super::eligibility::ProjectReviewEligibilityOps
+{
     /// 读取审查会话装配前的保存态恢复点；装配会刷新 SDK 的恢复点身份与运行代。
     fn saved_project_reviewer_recovery(
         &self,
@@ -374,7 +376,9 @@ pub(crate) async fn run_project_review_job_attempt(
     }
     match &result {
         Ok(cycle) => {
-            let status = if cycle.outcome == ProjectReviewOutcome::Failed {
+            let status = if cycle.outcome == ProjectReviewOutcome::CiEvidenceIncomplete {
+                ProjectReviewRunStatus::Completed
+            } else if cycle.outcome == ProjectReviewOutcome::Failed {
                 if cycle
                     .failure
                     .as_ref()
@@ -518,7 +522,7 @@ async fn execute_turn(
             parse_reviewer_final_response(ops, reviewer_id, &identity, cancellation_token).await?
         }
     };
-    let validated = validate_attempt_result(ops, reviewer_id, &prepared, result).await;
+    let validated = validate_attempt_result(ops, reviewer_id, job, result).await;
     if cancellation_token.is_cancelled() {
         // 终态读取与停服也可能交错；仍须检查该轮是否留下正在收尾的工具。
         ops.cancel_reviewer_turn(reviewer_id, &identity).await?;
@@ -530,25 +534,25 @@ async fn execute_turn(
 async fn validate_attempt_result(
     ops: &impl ProjectReviewJobAttemptOps,
     reviewer_id: AgentId,
-    prepared: &PreparedProjectReviewer,
+    job: &ProjectReviewJobSummary,
     result: ProjectReviewCycleResult,
 ) -> Result<ProjectReviewCycleResult> {
     if ops.reviewer_target_is_stale(reviewer_id).await? {
         return Err(RuntimeError::InvalidInput(format!(
             "{} for PR #{}",
             super::REVIEW_TARGET_HEAD_CHANGED,
-            prepared.target.pr
+            job.pr
         )));
     }
-    if result
-        .pr
-        .is_some_and(|reported_pr| reported_pr != prepared.target.pr)
-    {
+    if result.pr.is_some_and(|reported_pr| reported_pr != job.pr) {
         return Err(RuntimeError::InvalidInput(format!(
             "reviewer reported PR #{} while the prepared target is PR #{}",
             result.pr.unwrap_or_default(),
-            prepared.target.pr
+            job.pr
         )));
+    }
+    if result.outcome == ProjectReviewOutcome::ClosedWithComment {
+        super::closure::verify(ops, job).await?;
     }
     Ok(result)
 }

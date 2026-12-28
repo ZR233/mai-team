@@ -101,6 +101,8 @@ pub enum ProjectReviewStatus {
 #[strum(serialize_all = "snake_case")]
 pub enum ProjectReviewOutcome {
     ReviewSubmitted,
+    ClosedWithComment,
+    CiEvidenceIncomplete,
     NoEligiblePr,
     Failed,
 }
@@ -772,9 +774,17 @@ pub enum ProjectPullRequestLifecycleState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum ReviewCiWaitReason {
+    ChecksPending,
+    EvidenceIncomplete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ProjectReviewProgress {
     LatestJob(Box<ProjectReviewJobSummary>),
     WaitingCi {
+        reason: ReviewCiWaitReason,
         head_sha: String,
         since: DateTime<Utc>,
         next_check_at: DateTime<Utc>,

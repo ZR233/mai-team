@@ -123,6 +123,15 @@ impl AgentRuntime {
             summary.role.as_ref(),
             &summary.model,
         )?;
+        if let (Some(context), Some(body)) = (review_context.as_ref(), body.as_mut()) {
+            projects::review::closure::mark_comment(
+                &method,
+                &path,
+                context.target.pr,
+                context.run_id,
+                body,
+            );
+        }
         let mut submission = None;
         if let Some(submitted_pr) = projects::review::project_review_submission_pr(&method, &path) {
             let context = review_context.as_ref().ok_or_else(|| {
