@@ -21,31 +21,29 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
+pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
 mai-workspace-git = { path = "crates/mai-workspace-git" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-skill = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
 
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-skill-core = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
-pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "7d5c09dda7d9ef367e947cdaf8fffb833c6d47b4" }
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
 
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"

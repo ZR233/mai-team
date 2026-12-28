@@ -6,6 +6,7 @@ use crate::projects::review::context::{
     ReviewCollectionSummary, ReviewConstraintSource, ReviewGithubSummary, ReviewManifestSnapshot,
     ReviewSummaryItem,
 };
+use crate::projects::review::skill_policy;
 
 const MAX_MANIFEST_CHANGED_FILES: usize = 80;
 const MAX_MANIFEST_CHANGED_FILE_CHARS: usize = 240;
@@ -88,6 +89,7 @@ impl AgentRuntime {
                     &target,
                     &skill_sources,
                     &instruction_sources,
+                    &skills_cache_dir,
                 )
                 .await?;
             let workspace_instructions = if instruction_sources.is_empty() {
@@ -434,7 +436,9 @@ impl AgentRuntime {
         target: &projects::review::target::ResolvedProjectReviewTarget,
         skill_sources: &[projects::skills::ProjectSkillSourceDir],
         instruction_sources: &[projects::instructions::ProjectInstructionSourceFile],
+        skills_cache_dir: &std::path::Path,
     ) -> Result<ReviewManifestSnapshot> {
+        let required_skills = skill_policy::read_required_skills(skills_cache_dir)?;
         let changed_files_output = self
             .capture_project_repository_command(
                 project_id,
@@ -485,6 +489,7 @@ impl AgentRuntime {
             changed_files_hash: any_agent::context::content_hash(changed_files_output.as_bytes()),
             constraint_sources,
             skill_sources,
+            required_skills,
             github,
         })
     }

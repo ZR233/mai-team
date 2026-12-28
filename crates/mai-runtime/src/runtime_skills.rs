@@ -1,3 +1,6 @@
+use pl_tool::skill::{FrozenSkillCatalog, SkillSourceKind};
+use std::collections::BTreeMap;
+
 use super::*;
 
 impl AgentRuntime {
@@ -72,82 +75,46 @@ impl AgentRuntime {
         .await
     }
 
-    pub(super) async fn skill_catalog_for_agent(
+    /// 普通项目的读锁只覆盖快照复制，不阻塞此 Thread 生命周期内的项目刷新。
+    pub(super) async fn snapshot_project_skills(
         &self,
-        agent: &AgentRecord,
-    ) -> Result<SkillCatalogService> {
-        // Review 身份来自创建时写入的 `AgentSummary::review_run_id`；Review Context 在 Thread
-        // 装配之后才附加，因此首帧装配也要按该身份选择 Review 技能目录。
-        let review_context_skills_cache_dir = agent
-            .review_context
-            .read()
-            .await
-            .as_ref()
-            .map(|context| context.skills_cache_dir.clone());
-        let (summary_review_run_id, project_id) = {
-            let summary = agent.summary.read().await;
-            (summary.review_run_id, summary.project_id)
-        };
-        let catalog = match agent_skill_extra_roots(
-            &self.cache_root,
-            review_context_skills_cache_dir.as_deref(),
-            summary_review_run_id,
-            project_id,
-        ) {
-            Some(roots) => self.deps.skills.clone_with_extra_roots(roots),
-            None => self.deps.skills.clone(),
-        };
-        Ok(catalog)
-    }
-
-    pub(super) async fn project_skill_read_guard(
-        &self,
-        agent: &AgentRecord,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        if agent.review_context.read().await.is_some() {
-            return None;
-        }
-        let summary = agent.summary.read().await;
-        // Review Thread 的技能目录按 Review Run 隔离，不参与项目 sidecar 技能缓存的刷新锁。
-        if summary.review_run_id.is_some() {
-            return None;
-        }
-        let project_id = summary.project_id?;
-        drop(summary);
-        let lock = self.project_skill_lock(project_id).await;
-        Some(lock.read_owned().await)
-    }
-
-    pub(super) async fn refresh_project_skills_for_agent(&self, agent: &AgentRecord) -> Result<()> {
-        let summary = agent.summary.read().await;
-        if summary.role == Some(AgentRole::Reviewer) {
-            return Ok(());
-        }
-        let Some(project_id) = summary.project_id else {
-            return Ok(());
-        };
-        drop(summary);
-        self.refresh_project_skills_from_project_sidecar_if_ready(project_id)
-            .await
+        project_id: ProjectId,
+    ) -> Result<tempfile::TempDir> {
+        let guard = self.project_skill_lock(project_id).await.read_owned().await;
+        let cache = projects::skills::cache_dir(&self.cache_root, project_id);
+        let parent = self.cache_root.join("thread-skill-snapshots");
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            std::fs::create_dir_all(&parent)?;
+            let snapshot = tempfile::tempdir_in(parent)?;
+            projects::skills::snapshot_cache_dir(&cache, snapshot.path())?;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?
     }
 
     pub(super) async fn sync_agent_skills_to_container(
         &self,
         container_id: &str,
-        response: &SkillsListResponse,
-    ) -> Result<()> {
-        let skills = response
+        catalog: &FrozenSkillCatalog,
+    ) -> Result<BTreeMap<PathBuf, PathBuf>> {
+        let mounts = catalog
+            .snapshot()
             .skills
             .iter()
-            .filter(|skill| {
-                skill.enabled
-                    && matches!(skill.scope, SkillScope::System | SkillScope::Project)
-                    && skill.path.parent().is_some()
+            .filter_map(|skill| {
+                let scope = match skill.source {
+                    SkillSourceKind::Project => SkillScope::Project,
+                    SkillSourceKind::System => SkillScope::System,
+                    SkillSourceKind::External | SkillSourceKind::User => return None,
+                };
+                Some((
+                    skill.path.clone(),
+                    instructions::container_skill_dir(scope, &skill.name),
+                ))
             })
-            .collect::<Vec<_>>();
-        if skills.is_empty() {
-            return Ok(());
-        }
+            .collect::<BTreeMap<_, _>>();
 
         let cleanup = self
             .deps
@@ -174,25 +141,18 @@ impl AgentRuntime {
             )));
         }
 
-        let mut copied_dirs = HashSet::new();
-        for skill in skills {
-            let Some(skill_dir) = skill.path.parent() else {
-                continue;
-            };
-            let container_dir = instructions::container_skill_dir(skill);
-            if copied_dirs.insert(container_dir.clone()) {
-                self.deps
-                    .docker
-                    .copy_to_container(container_id, skill_dir, &container_dir.to_string_lossy())
-                    .await
-                    .map_err(|err| {
-                        RuntimeError::InvalidInput(format!(
-                            "failed to sync skills into agent container: {err}"
-                        ))
-                    })?;
-            }
+        for (skill_dir, container_dir) in &mounts {
+            self.deps
+                .docker
+                .copy_to_container(container_id, skill_dir, &container_dir.to_string_lossy())
+                .await
+                .map_err(|err| {
+                    RuntimeError::InvalidInput(format!(
+                        "failed to sync skills into agent container: {err}"
+                    ))
+                })?;
         }
-        Ok(())
+        Ok(mounts)
     }
 
     pub(super) async fn refresh_project_skills_from_project_sidecar_if_ready(
@@ -212,31 +172,6 @@ impl AgentRuntime {
 
     pub(super) fn project_skill_cache_dir(&self, project_id: ProjectId) -> PathBuf {
         projects::skills::cache_dir(&self.cache_root, project_id)
-    }
-
-    pub(super) fn apply_project_skill_source_paths(
-        &self,
-        project_id: ProjectId,
-        response: &mut SkillsListResponse,
-    ) {
-        projects::skills::apply_project_source_paths(&self.cache_root, project_id, response);
-    }
-
-    pub(super) async fn apply_project_skill_source_paths_for_agent(
-        &self,
-        agent: &AgentRecord,
-        project_id: ProjectId,
-        response: &mut SkillsListResponse,
-    ) {
-        if let Some(context) = agent.review_context.read().await.as_ref() {
-            projects::skills::apply_source_paths_with_workspace_root(
-                &context.skills_cache_dir,
-                &context.repository_view.container_path,
-                response,
-            );
-        } else {
-            self.apply_project_skill_source_paths(project_id, response);
-        }
     }
 
     pub(super) async fn refresh_project_skill_cache(
@@ -413,8 +348,18 @@ fn container_skills_cleanup_command() -> String {
 }
 
 #[cfg(test)]
-mod cleanup_tests {
+mod tests {
+    use std::fs;
+
+    use mai_protocol::{SkillScope, SkillsConfigRequest};
+    use pl_tool::skill::{SKILL_FILE_NAME, SkillLoadInvocation};
+    use pretty_assertions::assert_eq;
+    use tokio_util::sync::CancellationToken;
+
     use super::container_skills_cleanup_command;
+    use crate::config::MaiSkillsConfig;
+    use crate::projects::skills;
+    use crate::skills::SkillCatalogService;
 
     #[test]
     fn skill_cleanup_preserves_container_root() {
@@ -424,89 +369,71 @@ mod cleanup_tests {
         assert!(command.contains("-exec rm -rf -- {} +"));
         assert!(!command.starts_with("rm -rf /tmp/.mai-team/skills"));
     }
+
+    #[tokio::test]
+    async fn refreshed_project_cache_cannot_change_a_frozen_threads_content() {
+        let shared_cache = tempfile::tempdir().unwrap();
+        let thread_snapshot = tempfile::tempdir().unwrap();
+        let source = shared_cache.path().join("agents/project-guide");
+        let support = "references/guide.md";
+        fs::create_dir_all(source.join("references")).unwrap();
+        let original = "---\nname: project-guide\ndescription: 项目指南\n---\n旧版正文\n";
+        fs::write(source.join(SKILL_FILE_NAME), original).unwrap();
+        fs::write(source.join(support), "旧版参考").unwrap();
+        skills::snapshot_cache_dir(shared_cache.path(), thread_snapshot.path()).unwrap();
+        let catalog = SkillCatalogService::with_roots(skills::roots(thread_snapshot.path()))
+            .discover(
+                &SkillsConfigRequest { disabled: vec![] },
+                &MaiSkillsConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        fs::remove_dir_all(&source).unwrap();
+        fs::create_dir_all(source.join("references")).unwrap();
+        fs::write(
+            source.join(SKILL_FILE_NAME),
+            original.replace("旧版", "新版"),
+        )
+        .unwrap();
+        fs::write(source.join(support), "新版参考").unwrap();
+        let entry = catalog
+            .load(
+                "project-guide",
+                SkillLoadInvocation::Model,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let reference = catalog
+            .read_resource(
+                "project-guide",
+                support,
+                SkillLoadInvocation::Model,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                skills::roots(thread_snapshot.path()),
+                entry.content,
+                reference
+            ),
+            (
+                vec![(thread_snapshot.path().join("agents"), SkillScope::Project)],
+                original.to_owned(),
+                "旧版参考".to_owned(),
+            )
+        );
+    }
 }
 
-/// Review Run 的隔离技能目录。
-///
-/// 与 `prepare_project_review_context` 在 host cache 中生成的 `skills` 目录一致：Review Thread
-/// 在 Review Context 附加前就要冻结同一目录，不能退回项目 sidecar 技能缓存。
-fn review_run_skill_roots(cache_root: &Path, run_id: Uuid) -> Vec<(PathBuf, SkillScope)> {
-    let skills_cache_dir = cache_root
+/// Review Context 晚于 Thread 装配，首帧也必须使用同一 Run 的独立目录。
+pub(crate) fn review_run_skills_cache_dir(cache_root: &Path, run_id: Uuid) -> PathBuf {
+    cache_root
         .join(projects::review::context::PROJECT_REVIEW_CONTEXT_CACHE_DIR)
         .join(run_id.to_string())
-        .join("skills");
-    projects::skills::roots(&skills_cache_dir)
-}
-
-/// 按 Agent 的产品身份选择本 Thread 冻结的额外 Skill 目录。
-///
-/// 顺序：已附加 Review Context 的 run 技能目录、创建时写入的 `review_run_id`（首帧装配）、
-/// 普通项目 sidecar 技能缓存、仅系统目录；`None` 表示没有额外目录。
-fn agent_skill_extra_roots(
-    cache_root: &Path,
-    review_context_skills_cache_dir: Option<&Path>,
-    summary_review_run_id: Option<Uuid>,
-    project_id: Option<ProjectId>,
-) -> Option<Vec<(PathBuf, SkillScope)>> {
-    if let Some(skills_cache_dir) = review_context_skills_cache_dir {
-        return Some(projects::skills::roots(skills_cache_dir));
-    }
-    if let Some(run_id) = summary_review_run_id {
-        return Some(review_run_skill_roots(cache_root, run_id));
-    }
-    project_id.map(|project_id| projects::skills::roots_for_project(cache_root, project_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use crate::projects::review::context::PROJECT_REVIEW_CONTEXT_CACHE_DIR;
-    use mai_protocol::SkillScope;
-    use pretty_assertions::assert_eq;
-    use uuid::Uuid;
-
-    use super::*;
-
-    #[test]
-    fn review_run_id_selects_isolated_review_skill_root() {
-        let cache_root = Path::new("/cache");
-        let run_id = Uuid::from_u128(1);
-        let project_id = Uuid::from_u128(2);
-
-        assert_eq!(
-            agent_skill_extra_roots(cache_root, None, Some(run_id), Some(project_id)),
-            Some(vec![(
-                cache_root
-                    .join(PROJECT_REVIEW_CONTEXT_CACHE_DIR)
-                    .join(run_id.to_string())
-                    .join("skills")
-                    .join("agents"),
-                SkillScope::Project,
-            )]),
-        );
-        assert_eq!(
-            agent_skill_extra_roots(cache_root, None, None, Some(project_id)),
-            Some(crate::projects::skills::roots_for_project(
-                cache_root, project_id,
-            )),
-        );
-        assert_eq!(agent_skill_extra_roots(cache_root, None, None, None), None);
-    }
-
-    #[test]
-    fn attached_review_context_skill_root_wins_over_summary_identity() {
-        let cache_root = Path::new("/cache");
-        let context_skills_cache_dir = Path::new("/cache/project-review-contexts/ctx/skills");
-
-        assert_eq!(
-            agent_skill_extra_roots(
-                cache_root,
-                Some(context_skills_cache_dir),
-                Some(Uuid::from_u128(9)),
-                None,
-            ),
-            Some(crate::projects::skills::roots(context_skills_cache_dir)),
-        );
-    }
+        .join("skills")
 }

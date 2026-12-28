@@ -7,14 +7,15 @@ use crate::shell_quote_word;
 use chrono::{DateTime, Utc};
 use mai_docker::{SidecarParams, project_agent_workspace_volume};
 use mai_protocol::{
-    GitProvider, ProjectId, ProjectReviewDecision, ProjectReviewFailure,
-    ProjectReviewFailureCategory, ProjectReviewSubmissionIntent, ProjectReviewSubmissionReceipt,
-    ProjectSummary, now,
+    AgentResourceState, AgentRole, GitProvider, ProjectId, ProjectReviewDecision,
+    ProjectReviewFailure, ProjectReviewFailureCategory, ProjectReviewSubmissionIntent,
+    ProjectReviewSubmissionReceipt, ProjectSummary, now,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::github::GitAccountToken;
+use crate::projects::review::skill_policy;
 use crate::state::AgentRecord;
 use crate::turn::product_tools::{GithubApiExecution, GithubOutputKind};
 use crate::{AgentRuntime, Result, RuntimeError, github, projects, redact_secret, turn};
@@ -102,13 +103,38 @@ impl AgentRuntime {
                 )
             })?;
         let token = &account.token;
-        let review_context = if summary.role == Some(mai_protocol::AgentRole::Reviewer) {
+        let review_context = if summary.role == Some(AgentRole::Reviewer) {
             Some(agent.review_context.read().await.clone().ok_or_else(|| {
                 RuntimeError::InvalidInput(
                     "reviewer GitHub API request is missing its review context snapshot"
                         .to_string(),
                 )
             })?)
+        } else {
+            None
+        };
+        let caller = if let Some(job_id) = summary.review_run_id.filter(|_| method != "GET") {
+            let context = review_context
+                .as_ref()
+                .filter(|context| {
+                    context.run_id == job_id && summary.resource.state == AgentResourceState::Ready
+                })
+                .ok_or_else(|| {
+                    RuntimeError::InvalidInput(
+                        "GitHub 写入未授权：Review 上下文与当前 Job 身份不符或尚未就绪".to_string(),
+                    )
+                })?;
+            let caller = self
+                .review_github_write_caller(project_id, summary.id, context, call)
+                .await?;
+            let catalog = agent.skill_catalog.read().await;
+            skill_policy::validate_write_receipts(
+                &context.skills_cache_dir,
+                &context.manifest.required_skills,
+                catalog.as_deref(),
+                &call.extensions,
+            )?;
+            Some(caller)
         } else {
             None
         };
@@ -192,9 +218,9 @@ impl AgentRuntime {
             append_review_job_marker(body_object, context.run_id)?;
             let intent =
                 review_submission_intent(context.run_id, &context.target.head_sha, body_object)?;
-            let caller = self
-                .review_submission_caller(project_id, summary.id, context.run_id, call)
-                .await?;
+            let caller = caller.ok_or_else(|| {
+                RuntimeError::InvalidInput("GitHub 审查提交缺少可信的 Job 调用者".to_string())
+            })?;
             submission = Some((caller, intent));
             tracing::info!(
                 project_id = %project_id,
@@ -553,7 +579,7 @@ pub(super) fn select_github_fields(value: Value, requested: &[String]) -> Value 
 
 #[cfg(test)]
 mod tests {
-    use mai_protocol::{ProjectReviewFailure, ProjectReviewFailureCategory};
+    use mai_protocol::{AgentRole, ProjectReviewFailure, ProjectReviewFailureCategory};
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -561,6 +587,29 @@ mod tests {
         INVALID_INLINE_POSITION_CODE, github_inline_position_is_invalid,
         invalid_inline_position_failure, select_github_fields,
     };
+
+    #[test]
+    fn reviewer_get_stays_repository_scoped_and_product_route_does_not_expose_graphql() {
+        use crate::projects::review::resolve_project_reviewer_github_api_path;
+
+        let route = |method: &str, path: &str| {
+            let method = crate::github::normalize_github_api_method(method)?;
+            let path = crate::github::normalize_github_api_get_path(path)?;
+            resolve_project_reviewer_github_api_path(
+                &method,
+                path,
+                Some(&AgentRole::Reviewer),
+                "owner",
+                "repo",
+            )
+        };
+        let project_path = "/repos/owner/repo/pulls/42";
+        assert_eq!(route("GET", project_path).unwrap(), project_path);
+        assert!(route("GET", "/repos/other/repo/pulls/42").is_err());
+        assert!(route("GET", "//host/repos/owner/repo/pulls/42").is_err());
+        assert!(route("GET", "/graphql").is_err());
+        assert!(route("POST", "/graphql").is_err());
+    }
 
     #[test]
     fn github_field_projection_keeps_requested_and_protocol_metadata() {

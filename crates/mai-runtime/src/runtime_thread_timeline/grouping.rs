@@ -35,6 +35,7 @@ pub(super) enum RawFragment {
         title: String,
         category: ToolCategory,
         summary: String,
+        loaded_skill: Option<String>,
         turn_id: Option<String>,
         identity_scope: Option<String>,
         parent_call_id: Option<String>,
@@ -213,7 +214,11 @@ impl PendingGroup {
                 count,
             })
             .collect();
-        highlights.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.category.cmp(&b.category)));
+        highlights.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.category.cmp(&b.category))
+        });
         highlights.truncate(3);
 
         let duration_ms = match (started_at, finished_at) {
@@ -303,9 +308,9 @@ pub(super) fn assemble_page(
                     source_sequence,
                     source_position,
                     call_id,
-                    tool_id,
                     category,
                     summary,
+                    loaded_skill,
                     turn_id,
                     identity_scope,
                     status,
@@ -314,20 +319,13 @@ pub(super) fn assemble_page(
                     has_arguments,
                     ..
                 } => {
-                    if tool_id == "skill_view"
-                        && status != ToolStatus::Failed
-                        && status != ToolStatus::Cancelled
-                        && !summary.is_empty()
-                        && summary != "读取技能"
-                    {
-                        loaded_skills.insert(summary.clone());
+                    if let Some(name) = loaded_skill {
+                        loaded_skills.insert(name);
                     }
                     let needs_flush = pending.as_ref().is_some_and(|group| {
                         !group.compatible(turn_id.as_deref(), identity_scope.as_deref())
                     });
-                    if needs_flush
-                        && let Some(group) = pending.take()
-                    {
+                    if needs_flush && let Some(group) = pending.take() {
                         let group_anchor = group.oldest_anchor;
                         let item = group.into_item(source, cut);
                         let size = json_len(&item)? + 1;
@@ -391,8 +389,8 @@ pub(super) fn assemble_page(
                     if page.items.len() == limit || wire_bytes + size > ROW_BUDGET {
                         break 'effects;
                     }
-                    context_changed |= after.is_some_and(|frontier| sequence > frontier)
-                        && is_context_change;
+                    context_changed |=
+                        after.is_some_and(|frontier| sequence > frontier) && is_context_change;
                     page.items.push(item);
                     page.coverage.scanned_through.get_or_insert(sequence);
                     page.coverage.scanned_from = Some(sequence);
@@ -486,7 +484,11 @@ fn build_boundary_item(source: &Source, raw: RawFragment) -> Result<TimelineItem
             source_position,
             committed_at,
             reason,
-            detail: has_detail.then(|| source.detail(DetailRef::Deferred { sequence: source_sequence })),
+            detail: has_detail.then(|| {
+                source.detail(DetailRef::Deferred {
+                    sequence: source_sequence,
+                })
+            }),
         },
         RawFragment::Tool { .. } => unreachable!("tool is handled in group accumulator"),
     };
@@ -668,10 +670,11 @@ pub(super) fn assemble_work_group(
                     has_cycle = true;
                     break;
                 }
-                match calls
-                    .get(anc)
-                    .and_then(|c| c.parent_known.then_some(c.parent_call_id.as_deref()).flatten())
-                {
+                match calls.get(anc).and_then(|c| {
+                    c.parent_known
+                        .then_some(c.parent_call_id.as_deref())
+                        .flatten()
+                }) {
                     Some(next) if calls.contains_key(next) => {
                         anc = next;
                         visited += 1;

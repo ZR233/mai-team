@@ -400,22 +400,26 @@ impl TurnAccumulator {
     }
 
     fn push_skill_activation(&mut self, delivery: &any_agent::thread::ToolDelivery) {
-        if delivery.tool_id != "skill_view"
-            || !matches!(delivery.outcome, any_agent::thread::ToolOutcome::Succeeded)
-        {
+        let Some(saved) = super::delivered_skill(delivery, &self.turn_id) else {
             return;
-        }
-        let Some(saved) = crate::skills::saved_skill_activation(delivery.output.data()) else {
-            return;
+        };
+        let resource_base = match saved.resource_base {
+            pl_tool::skill::SkillActivationResourceBase::Directory { path } => {
+                mai_protocol::SkillActivationResourceBase::Directory { path }
+            }
+            pl_tool::skill::SkillActivationResourceBase::Url { url } => {
+                mai_protocol::SkillActivationResourceBase::Url { url }
+            }
+            pl_tool::skill::SkillActivationResourceBase::Opaque { description } => {
+                mai_protocol::SkillActivationResourceBase::Opaque { description }
+            }
         };
         let activation = mai_protocol::SkillActivation {
             name: saved.name,
             source: saved.source,
             provider_id: saved.provider_id,
-            resource_base: mai_protocol::SkillActivationResourceBase::Directory {
-                path: saved.directory.to_string_lossy().into_owned(),
-            },
-            turn_id: self.turn_id.clone(),
+            resource_base,
+            turn_id: saved.turn_id,
             cause: mai_protocol::SkillActivationCause::Tool {
                 tool_call_id: delivery.call_id.clone(),
             },

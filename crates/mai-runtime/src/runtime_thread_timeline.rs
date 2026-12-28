@@ -29,6 +29,7 @@ use crate::{
     AgentRuntime, Result, RuntimeError,
     runtime_thread_events::{ensure_readable_product_thread, parse_thread_agent_id},
     thread_projection::{
+        delivered_skill,
         timeline::{Fragment, Parent, fragments},
         tool_presentation::describe_tool,
     },
@@ -94,7 +95,11 @@ impl AgentRuntime {
         let group_ref = GroupRef::parse(&source.anchor_scope, group_token)?;
         let reader = self.session_history.read(id).await?;
         let window = reader
-            .timeline_range(group_ref.cut, group_ref.from_sequence, group_ref.to_sequence)
+            .timeline_range(
+                group_ref.cut,
+                group_ref.from_sequence,
+                group_ref.to_sequence,
+            )
             .await?;
         Ok(effect_group(
             &source,
@@ -183,10 +188,9 @@ fn effect_page(
     selection: Selection<'_>,
 ) -> Result<TimelinePage> {
     let events = window.events.into_iter().map(|entry| match entry {
-        TimelineEffect::Selected(event) => (
-            event.cursor,
-            raw_fragments_for_effect(&event, &selection),
-        ),
+        TimelineEffect::Selected(event) => {
+            (event.cursor, raw_fragments_for_effect(&event, &selection))
+        }
         TimelineEffect::Deferred { cursor } => (
             cursor,
             if matches!(selection, Selection::All) {
@@ -228,10 +232,9 @@ fn effect_group(
     failures_only: bool,
 ) -> TimelineWorkGroupPage {
     let events = window.events.into_iter().map(|entry| match entry {
-        TimelineEffect::Selected(event) => (
-            event.cursor,
-            raw_fragments_for_effect(&event, &selection),
-        ),
+        TimelineEffect::Selected(event) => {
+            (event.cursor, raw_fragments_for_effect(&event, &selection))
+        }
         TimelineEffect::Deferred { cursor } => (cursor, Vec::new()),
     });
     assemble_work_group(source, group_ref, events, cursor, limit, failures_only)
@@ -393,12 +396,12 @@ fn raw_fragments_for_effect(
                     delivery,
                 } => {
                     let mut meta = describe_tool(name, arguments.unwrap_or(""));
-                    if name == "skill_view"
-                        && let Some(viewed) = delivery
-                            .and_then(|d| d.output.data())
-                            .and_then(crate::skills::viewed_skill_name)
-                    {
-                        meta.summary = viewed.to_owned();
+                    let loaded_skill = delivery
+                        .zip(turn)
+                        .and_then(|(delivery, turn)| delivered_skill(delivery, turn))
+                        .map(|skill| skill.name);
+                    if let Some(name) = &loaded_skill {
+                        meta.summary = name.clone();
                     }
                     let exit_code = delivery
                         .and_then(|d| d.output.data())
@@ -413,6 +416,7 @@ fn raw_fragments_for_effect(
                         title: meta.title,
                         category: meta.category,
                         summary: meta.summary,
+                        loaded_skill,
                         turn_id: turn.map(str::to_owned),
                         identity_scope: Some(scope.clone()),
                         parent_call_id: match parent {
@@ -441,11 +445,7 @@ fn raw_fragments_for_effect(
         .collect()
 }
 
-fn validate_l1_request(
-    before: Option<&str>,
-    after: Option<&str>,
-    limit: usize,
-) -> Result<()> {
+fn validate_l1_request(before: Option<&str>, after: Option<&str>, limit: usize) -> Result<()> {
     if before.is_some() && after.is_some() {
         return Err(invalid("时间线 before 与 after 互斥"));
     }
