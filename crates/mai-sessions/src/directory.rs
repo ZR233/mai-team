@@ -11,9 +11,9 @@ use std::{
 
 use any_agent::{
     context::ResourceReference,
-    model::InferenceBillingRecord,
     thread::{ToolDelivery, TurnRecord, cold::DurableToolTask},
 };
+use pl_model_wire::completion::InferenceBillingRecord;
 use tokio::sync::watch;
 use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock};
 use uuid::Uuid as AgentId;
@@ -24,7 +24,6 @@ use crate::{
     layout::{LAYOUT, Paths},
     lease::{SessionLease, Writer},
     read::ReadGuard,
-    sink::Budget,
 };
 
 /// 新布局的会话目录。Agent 装配者应先获取独占租约，再创建 SDK owner。
@@ -35,7 +34,6 @@ pub struct SessionStores {
     closing: AtomicBool,
     admission: Arc<RwLock<()>>,
     slots: Mutex<HashMap<AgentId, Arc<Slot>>>,
-    budget: Arc<Budget>,
 }
 
 #[derive(Debug, Default)]
@@ -91,7 +89,6 @@ impl SessionStores {
             closing: AtomicBool::new(false),
             admission: Arc::default(),
             slots: Mutex::default(),
-            budget: Arc::default(),
         }
     }
 
@@ -100,7 +97,6 @@ impl SessionStores {
         let admitted = self.admit().await?;
         let slot = self.slot(id);
         let paths = self.paths(id);
-        let budget = Arc::clone(&self.budget);
         let published = Arc::clone(&slot.published);
         tokio::spawn(async move {
             let _admitted = admitted;
@@ -109,7 +105,7 @@ impl SessionStores {
             if active.is_some() {
                 return Err(SessionStoreError::Busy(id));
             }
-            let writer = Arc::new(Writer::open(paths, budget, published).await?);
+            let writer = Arc::new(Writer::open(paths, published).await?);
             *active = Some(Arc::clone(&writer));
             Ok(SessionLease::new(Arc::clone(&slot), writer))
         })

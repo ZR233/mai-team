@@ -17,7 +17,6 @@ pub mod maintenance;
 mod read;
 mod recovery;
 mod sink;
-mod usage;
 
 use any_agent::{CurrentError, ThreadError};
 use uuid::Uuid as AgentId;

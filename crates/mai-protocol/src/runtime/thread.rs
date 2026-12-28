@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const THREAD_SCHEMA_VERSION: u32 = 15;
+pub const THREAD_SCHEMA_VERSION: u32 = 16;
 
 /// 会话的工作目录是当前项目根目录还是独立 Git worktree。
 ///

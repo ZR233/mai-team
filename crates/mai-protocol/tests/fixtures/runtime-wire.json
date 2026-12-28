@@ -83,6 +83,11 @@
         "updatedAt": 105
       }
     ],
+    "observation": {
+      "durableThrough": 7,
+      "epoch": "018fa111-1111-7111-8111-111111111111",
+      "kind": "live"
+    },
     "revision": 8,
     "runtime": {
       "activeLspServers": [],
@@ -126,7 +131,7 @@
         "updatedAt": 105
       }
     },
-    "schemaVersion": 14,
+    "schemaVersion": 16,
     "storage": {
       "acceptedSequence": 8,
       "canResume": false,
@@ -134,7 +139,6 @@
       "execution": "paused",
       "fault": "writeFailed",
       "faultGeneration": 2,
-      "pressurePaused": true,
       "resumeRequired": true
     },
     "thread": {
@@ -212,6 +216,11 @@
             "updatedAt": 105
           }
         ],
+        "observation": {
+          "durableThrough": 7,
+          "epoch": "018fa111-1111-7111-8111-111111111111",
+          "kind": "live"
+        },
         "revision": 8,
         "runtime": {
           "activeLspServers": [],
@@ -255,7 +264,7 @@
             "updatedAt": 105
           }
         },
-        "schemaVersion": 14,
+        "schemaVersion": 16,
         "storage": {
           "acceptedSequence": 8,
           "canResume": false,
@@ -263,7 +272,6 @@
           "execution": "paused",
           "fault": "writeFailed",
           "faultGeneration": 2,
-          "pressurePaused": true,
           "resumeRequired": true
         },
         "thread": {
@@ -288,88 +296,38 @@
     {
       "notification": {
         "baseRevision": 8,
-        "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "turn": {
-            "id": "turn-1",
-            "inputId": "input-1",
-            "revision": 9,
-            "state": {
-              "data": {
-                "completedAt": 110,
-                "failure": {
-                  "category": "providerCapacity",
-                  "code": "RATE_LIMIT",
-                  "httpStatus": 429,
-                  "message": "Synthetic capacity error",
-                  "providerKind": "capacity",
-                  "retry": {
-                    "kind": "retryable",
-                    "retry_after_ms": 1500
-                  }
-                },
-                "startedAt": 100
-              },
-              "kind": "failed"
-            },
-            "threadId": "thread-1",
-            "updatedAt": 110
-          },
-          "type": "turnCompleted"
-        },
-        "revision": 9,
-        "threadId": "thread-1"
-      },
-      "type": "notification"
-    },
-    {
-      "notification": {
-        "baseRevision": 8,
-        "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "interaction": {
-            "content": {
-              "data": {
-                "questions": [
-                  {
-                    "header": "Choice",
-                    "id": "choice-1",
-                    "isOther": false,
-                    "isSecret": false,
-                    "options": [
-                      {
-                        "description": "Proceed",
-                        "label": "Yes"
-                      }
-                    ],
-                    "question": "Continue?"
-                  }
-                ],
-                "state": {
-                  "data": {
-                    "operationId": "operation-1"
+        "changes": [
+          {
+            "turn": {
+              "id": "turn-1",
+              "inputId": "input-1",
+              "revision": 9,
+              "state": {
+                "data": {
+                  "completedAt": 110,
+                  "failure": {
+                    "category": "providerCapacity",
+                    "code": "RATE_LIMIT",
+                    "httpStatus": 429,
+                    "message": "Synthetic capacity error",
+                    "providerKind": "capacity",
+                    "retry": {
+                      "kind": "retryable",
+                      "retry_after_ms": 1500
+                    }
                   },
-                  "kind": "pending"
-                }
-              },
-              "kind": "userInput"
-            },
-            "createdAt": 104,
-            "interactionId": "interaction-1",
-            "revision": 1,
-            "scope": {
-              "purpose": {
-                "kind": "general"
+                  "startedAt": 100
+                },
+                "kind": "failed"
               },
               "threadId": "thread-1",
-              "turnId": "turn-1"
+              "updatedAt": 110
             },
-            "updatedAt": 105
-          },
-          "type": "interactionChanged"
-        },
+            "type": "turnCompleted"
+          }
+        ],
+        "emittedAt": 110,
+        "epoch": "018fa111-1111-7111-8111-111111111111",
         "revision": 9,
         "threadId": "thread-1"
       },
@@ -378,53 +336,52 @@
     {
       "notification": {
         "baseRevision": 8,
-        "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "runtime": {
-            "activeLspServers": [],
-            "activeMcpServers": [
-              "sample-server"
-            ],
-            "activeSkills": [],
-            "modelRoute": {
-              "available": true,
-              "model": "sample-model",
-              "providerId": "sample-provider",
-              "revision": 2
-            },
-            "threadId": "thread-1",
-            "turnCompletionTokens": 0,
-            "turnDecodeMillis": 0,
-            "updatedAt": 105,
-            "usage": {
-              "cacheUsage": {
-                "cacheReadTokens": 0,
-                "hasIncompleteUsage": false,
-                "inputTokens": 0
+        "changes": [
+          {
+            "interaction": {
+              "content": {
+                "data": {
+                  "questions": [
+                    {
+                      "header": "Choice",
+                      "id": "choice-1",
+                      "isOther": false,
+                      "isSecret": false,
+                      "options": [
+                        {
+                          "description": "Proceed",
+                          "label": "Yes"
+                        }
+                      ],
+                      "question": "Continue?"
+                    }
+                  ],
+                  "state": {
+                    "data": {
+                      "operationId": "operation-1"
+                    },
+                    "kind": "pending"
+                  }
+                },
+                "kind": "userInput"
               },
-              "cacheWriteTokens": 0,
-              "cachedPromptTokens": 5,
-              "completionTokens": 4,
-              "estimatedCosts": [
-                {
-                  "amount": 0.032,
-                  "currency": "USD"
-                }
-              ],
-              "hasIncompleteUsage": false,
-              "hasUnpricedUsage": false,
-              "inferenceCount": 0,
-              "latestContextTokens": 19,
-              "model": "sample-model",
-              "promptTokens": 15,
-              "reasoningTokens": 0,
-              "totalTokens": 19,
+              "createdAt": 104,
+              "interactionId": "interaction-1",
+              "revision": 1,
+              "scope": {
+                "purpose": {
+                  "kind": "general"
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1"
+              },
               "updatedAt": 105
-            }
-          },
-          "type": "threadRuntimeUpdated"
-        },
+            },
+            "type": "interactionChanged"
+          }
+        ],
+        "emittedAt": 110,
+        "epoch": "018fa111-1111-7111-8111-111111111111",
         "revision": 9,
         "threadId": "thread-1"
       },
@@ -433,12 +390,55 @@
     {
       "notification": {
         "baseRevision": 8,
+        "changes": [
+          {
+            "runtime": {
+              "activeLspServers": [],
+              "activeMcpServers": [
+                "sample-server"
+              ],
+              "activeSkills": [],
+              "modelRoute": {
+                "available": true,
+                "model": "sample-model",
+                "providerId": "sample-provider",
+                "revision": 2
+              },
+              "threadId": "thread-1",
+              "turnCompletionTokens": 0,
+              "turnDecodeMillis": 0,
+              "updatedAt": 105,
+              "usage": {
+                "cacheUsage": {
+                  "cacheReadTokens": 0,
+                  "hasIncompleteUsage": false,
+                  "inputTokens": 0
+                },
+                "cacheWriteTokens": 0,
+                "cachedPromptTokens": 5,
+                "completionTokens": 4,
+                "estimatedCosts": [
+                  {
+                    "amount": 0.032,
+                    "currency": "USD"
+                  }
+                ],
+                "hasIncompleteUsage": false,
+                "hasUnpricedUsage": false,
+                "inferenceCount": 0,
+                "latestContextTokens": 19,
+                "model": "sample-model",
+                "promptTokens": 15,
+                "reasoningTokens": 0,
+                "totalTokens": 19,
+                "updatedAt": 105
+              }
+            },
+            "type": "threadRuntimeUpdated"
+          }
+        ],
         "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "activity": null,
-          "type": "activityChanged"
-        },
+        "epoch": "018fa111-1111-7111-8111-111111111111",
         "revision": 9,
         "threadId": "thread-1"
       },
@@ -447,12 +447,14 @@
     {
       "notification": {
         "baseRevision": 8,
+        "changes": [
+          {
+            "activity": null,
+            "type": "activityChanged"
+          }
+        ],
         "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "storage": null,
-          "type": "storageChanged"
-        },
+        "epoch": "018fa111-1111-7111-8111-111111111111",
         "revision": 9,
         "threadId": "thread-1"
       },
@@ -461,16 +463,23 @@
     {
       "notification": {
         "baseRevision": 8,
+        "changes": [
+          {
+            "storage": null,
+            "type": "storageChanged"
+          }
+        ],
         "emittedAt": 110,
-        "epoch": 1,
-        "notification": {
-          "dropped": 2,
-          "type": "lagged"
-        },
+        "epoch": "018fa111-1111-7111-8111-111111111111",
         "revision": 9,
         "threadId": "thread-1"
       },
       "type": "notification"
+    },
+    {
+      "durableThrough": 8,
+      "threadId": "thread-1",
+      "type": "historyAdvanced"
     }
   ],
   "turnPage": {

@@ -85,7 +85,6 @@ async fn execute_claim(
                 && current.status.is_terminal()
                 && current.lease_owner.as_deref() == Some(owner.as_str())
             {
-                cleanup_terminal_reviewer(ops, &current).await;
                 release_terminal_lease(ops, &mut current, &owner).await;
             }
             return Ok(true);
@@ -167,7 +166,6 @@ async fn execute_claim(
             };
         }
         if current.lease_owner.as_deref() == Some(owner.as_str()) {
-            cleanup_terminal_reviewer(ops, &current).await;
             release_terminal_lease(ops, &mut current, &owner).await;
         }
         project_job_state_projection(
@@ -202,7 +200,6 @@ async fn execute_claim(
             };
             current = reloaded;
         }
-        cleanup_terminal_reviewer(ops, &current).await;
         release_terminal_lease(ops, &mut current, &owner).await;
         project_job_state_projection(ops, &current, None, None).await;
         return Ok(true);
@@ -296,7 +293,6 @@ async fn execute_claim(
         }
     }
     if current.status.is_terminal() && current.lease_owner.as_deref() == Some(owner.as_str()) {
-        cleanup_terminal_reviewer(ops, &current).await;
         release_terminal_lease(ops, &mut current, &owner).await;
     }
     project_job_state_projection(ops, &current, outcome, summary).await;
@@ -319,7 +315,6 @@ async fn settle_cancelled_claim(
         return false;
     }
     if job.status.is_terminal() {
-        cleanup_terminal_reviewer(ops, &job).await;
         release_terminal_lease(ops, &mut job, owner).await;
     } else {
         // 不重复执行可能已经发出的提交；只释放租约，恢复原 Job 的准备或对账。
@@ -407,7 +402,6 @@ async fn run_claimed_project_review_reconciliation(
                 .await
             {
                 if current.lease_owner.as_deref() == Some(owner.as_str()) {
-                    cleanup_terminal_reviewer(ops, &current).await;
                     release_terminal_lease(ops, &mut current, &owner).await;
                 }
                 project_job_state_projection(
@@ -433,7 +427,6 @@ async fn run_claimed_project_review_reconciliation(
                     && current.status.is_terminal()
                     && current.lease_owner.as_deref() == Some(owner.as_str())
                 {
-                    cleanup_terminal_reviewer(ops, &current).await;
                     release_terminal_lease(ops, &mut current, &owner).await;
                 }
                 project_job_state_projection(ops, &job, None, None).await;
@@ -699,7 +692,7 @@ pub(super) fn runtime_failure(error: &RuntimeError) -> ProjectReviewFailure {
 }
 
 fn model_runtime_failure(
-    error: &any_agent::model::PureError,
+    error: &pl_model::PureError,
 ) -> (
     ProjectReviewFailureCategory,
     Option<String>,
@@ -707,49 +700,49 @@ fn model_runtime_failure(
     mai_protocol::RetryDisposition,
 ) {
     match error {
-        any_agent::model::PureError::Provider(failure) => (
+        pl_model::PureError::Provider(failure) => (
             ProjectReviewFailureCategory::Provider,
             failure.code.clone(),
             failure.http_status,
             match failure.retry {
-                any_agent::model::RetryDisposition::Retryable { retry_after_ms } => {
+                pl_protocol::RetryDisposition::Retryable { retry_after_ms } => {
                     retryable_disposition(retry_after_ms)
                 }
-                any_agent::model::RetryDisposition::Permanent
-                | any_agent::model::RetryDisposition::WaitUnrepresentable => {
+                pl_protocol::RetryDisposition::Permanent
+                | pl_protocol::RetryDisposition::WaitUnrepresentable => {
                     mai_protocol::RetryDisposition::Permanent
                 }
             },
         ),
-        any_agent::model::PureError::ProviderCapacity { .. } => (
+        pl_model::PureError::ProviderCapacity { .. } => (
             ProjectReviewFailureCategory::ProviderCapacity,
             Some("provider_capacity".to_string()),
             None,
             retryable_disposition(None),
         ),
-        any_agent::model::PureError::Io(_) | any_agent::model::PureError::HttpError(_) => (
+        pl_model::PureError::Io(_) | pl_model::PureError::HttpError(_) => (
             ProjectReviewFailureCategory::Provider,
             Some("provider_transport".to_string()),
             None,
             retryable_disposition(None),
         ),
-        any_agent::model::PureError::Protocol(_) => (
+        pl_model::PureError::Protocol(_) => (
             ProjectReviewFailureCategory::Protocol,
             Some("model_protocol_error".to_string()),
             None,
             mai_protocol::RetryDisposition::Permanent,
         ),
-        any_agent::model::PureError::LlmError(_)
-        | any_agent::model::PureError::ContextOverflow(_)
-        | any_agent::model::PureError::ToolNotFound(_)
-        | any_agent::model::PureError::ToolExecutionFailed { .. }
-        | any_agent::model::PureError::AgentLimitReached { .. }
-        | any_agent::model::PureError::AgentDepthLimitReached { .. }
-        | any_agent::model::PureError::PermissionDenied(_)
-        | any_agent::model::PureError::SandboxError(_)
-        | any_agent::model::PureError::MemoryError(_)
-        | any_agent::model::PureError::ConfigError(_)
-        | any_agent::model::PureError::SerdeJson(_) => (
+        pl_model::PureError::LlmError(_)
+        | pl_model::PureError::ContextOverflow(_)
+        | pl_model::PureError::ToolNotFound(_)
+        | pl_model::PureError::ToolExecutionFailed { .. }
+        | pl_model::PureError::AgentLimitReached { .. }
+        | pl_model::PureError::AgentDepthLimitReached { .. }
+        | pl_model::PureError::PermissionDenied(_)
+        | pl_model::PureError::SandboxError(_)
+        | pl_model::PureError::MemoryError(_)
+        | pl_model::PureError::ConfigError(_)
+        | pl_model::PureError::SerdeJson(_) => (
             ProjectReviewFailureCategory::Validation,
             Some("permanent_model_error".to_string()),
             None,
@@ -790,35 +783,6 @@ fn permanent_failure(
         http_status: None,
         message,
         retry: mai_protocol::RetryDisposition::Permanent,
-    }
-}
-
-async fn cleanup_terminal_reviewer(
-    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
-    job: &ProjectReviewJobSummary,
-) {
-    let reviewer_id = match ops.ops.find_project_review_job_reviewer(job.clone()).await {
-        Ok(reviewer_id) => reviewer_id,
-        Err(error) => {
-            tracing::warn!(job_id = %job.id, "failed to locate terminal reviewer's owner: {error}");
-            return;
-        }
-    };
-    if let Some(reviewer_id) = reviewer_id {
-        match tokio::time::timeout(
-            Duration::from_secs(2 * 60),
-            ops.ops.delete_agent(reviewer_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(job_id = %job.id, reviewer_id = %reviewer_id, "failed to clean up terminal reviewer: {error}");
-            }
-            Err(_) => {
-                tracing::warn!(job_id = %job.id, reviewer_id = %reviewer_id, "terminal reviewer cleanup exceeded two minutes");
-            }
-        }
     }
 }
 
@@ -948,10 +912,10 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_structured_provider_capacity_retry() {
-        let mut failure = any_agent::model::ProviderFailure::new(
-            any_agent::model::ProviderFailureKind::ServiceBusy,
+        let mut failure = pl_protocol::ProviderFailure::new(
+            pl_protocol::ProviderFailureKind::ServiceBusy,
             "server is overloaded",
-            any_agent::model::RetryDisposition::Retryable {
+            pl_protocol::RetryDisposition::Retryable {
                 retry_after_ms: Some(12_000),
             },
         );
@@ -975,7 +939,7 @@ mod tests {
 
     #[test]
     fn runtime_failure_preserves_model_protocol_category() {
-        let error = RuntimeError::Model(any_agent::model::PureError::Protocol(
+        let error = RuntimeError::Model(pl_model::PureError::Protocol(
             "response.failed is missing error.message".to_string(),
         ));
 

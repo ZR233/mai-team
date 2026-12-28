@@ -475,7 +475,7 @@ function usageSnapshot() {
 
 function threadSnapshot(threadId: string, title: string) {
   return {
-    schemaVersion: 15,
+    schemaVersion: 16,
     revision: 1,
     observation: { kind: "live", epoch: "00000000-0000-0000-0000-000000000001", durableThrough: 0 },
     thread: thread(threadId, title),

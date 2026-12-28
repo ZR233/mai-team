@@ -1,7 +1,7 @@
 use super::*;
 
 impl MaiStore {
-    /// 加载所有非终态 Job，以及仍持有执行租约的终态 Job（包含提交后收尾）。
+    /// 加载所有非终态 Job，以及仍持有执行租约或等待清理的终态 Job，避免孤儿扫描越过清理任务的重试期限。
     pub async fn load_project_review_ownership_jobs(
         &self,
         project_id: ProjectId,
@@ -15,6 +15,9 @@ impl MaiStore {
                     status IN ('queued','preparing','running','retry_waiting','submission_pending','reconciling')
                     OR active_run_id IS NOT NULL
                     OR (lease_owner IS NOT NULL AND julianday(lease_expires_at)>julianday(?2))
+                    OR id IN (SELECT job_id FROM project_review_cleanup_tasks
+                              WHERE project_id=?1 AND resource_kind='reviewer_agent'
+                              AND status IN ('pending','running','retry_waiting'))
                  )"
             ))?;
             let rows = stmt.query_map(params![project_id.to_string(), now.to_rfc3339()], project_review_job_record)?;

@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, HashMap};
 
-use any_agent::model::{
-    AccountAuthenticationMethod, AccountCatalogRegistry, AccountConfig, AccountId,
-    AccountModelCatalogConfig, AccountTemplate, AgentModelConfig, AgentRoleId, ModelRouteConfig,
-    ReasoningEffort, ResolvedModelRoute, WireApi,
-};
 use mai_protocol::{
     AgentRole, CredentialChange, CustomProviderConfig, ProviderConfig, ProviderConfigSource,
     ProviderCredentialChanges, ProvidersConfigRequest,
 };
-use serde_json::{Value, json};
+use pl_model::config::{
+    AccountAuthenticationMethod, AccountCatalogRegistry, AccountConfig, AccountId,
+    AccountModelConfig, AccountTemplate, AgentModelConfig, AgentRoleId, ModelRouteConfig,
+    ReasoningEffort, ResolvedModelRoute,
+};
+use pl_model::protocol::WireApi;
+use serde_json::json;
 
 use crate::{Result, RuntimeError};
 
-use super::{projection::text_model_type, routes};
+use super::routes;
+use pl_model::model::ModelType;
 
 pub fn replace_accounts(
     current: &AgentModelConfig,
@@ -87,7 +89,7 @@ fn custom_account(
             serde_json::from_value(json!({
                 "name": config.name,
                 "base_url": config.base_url,
-                "catalog": { "source": "explicit", "models": [] },
+                "catalog": {},
             }))
             .map_err(|_| invalid("Invalid custom account declaration"))?
         };
@@ -95,36 +97,24 @@ fn custom_account(
     account.base_url = config.base_url;
     account.protocol = protocol;
     if let Some(catalog) = config.catalog {
-        let models = catalog
-            .models
-            .into_iter()
-            .map(|model| {
-                let mut metadata = model.metadata;
-                if metadata
-                    .insert("slug".into(), Value::String(model.id))
-                    .is_some()
-                    || model
-                        .options
-                        .get("binding")
-                        .and_then(|binding| binding.pointer("/request/headers"))
-                        .is_some()
-                {
-                    return Err(invalid(
-                        "Model IDs and model headers must use their dedicated fields",
-                    ));
-                }
-                serde_json::from_value(json!({ "base": metadata, "extra": model.options }))
-                    .map_err(|_| invalid("Invalid custom model declaration"))
-            })
-            .collect::<Result<_>>()?;
-        match &mut account.catalog {
-            AccountModelCatalogConfig::Bundled {
-                additional_models, ..
-            } => *additional_models = models,
-            AccountModelCatalogConfig::Explicit {
-                models: declared, ..
-            } => *declared = models,
+        let mut models = BTreeMap::new();
+        for model in catalog.models {
+            if model.id.trim().is_empty()
+                || model.options.contains_key("headers")
+                || model.options.contains_key("manual")
+            {
+                return Err(invalid(
+                    "Model ID, membership and headers must use their dedicated fields",
+                ));
+            }
+            let mut config: AccountModelConfig = serde_json::from_value(json!(model.options))
+                .map_err(|_| invalid("Invalid custom model declaration"))?;
+            config.manual = true;
+            if models.insert(model.id, config).is_some() {
+                return Err(invalid("Duplicate custom model ID"));
+            }
         }
+        account.catalog.models = models;
     }
     Ok(account)
 }
@@ -153,7 +143,7 @@ pub fn resolve_provider_model(
         Some(model) => model.to_owned(),
         None => {
             let catalog = account
-                .selectable_catalog(Some(text_model_type!()))
+                .selectable_catalog(Some(ModelType::Text))
                 .map_err(|_| invalid("SDK could not resolve the account catalog"))?;
             let executor = models
                 .routes
@@ -168,8 +158,16 @@ pub fn resolve_provider_model(
             executor
                 .into_iter()
                 .chain(suggested)
-                .find(|id| catalog.iter().any(|entry| entry.model.base.slug == *id))
-                .or_else(|| catalog.first().map(|entry| entry.model.base.slug.clone()))
+                .find(|id| {
+                    catalog
+                        .iter()
+                        .any(|entry| entry.model.spec.metadata.model_id == *id)
+                })
+                .or_else(|| {
+                    catalog
+                        .first()
+                        .map(|entry| entry.model.spec.metadata.model_id.clone())
+                })
                 .ok_or_else(|| invalid("Account has no selectable text model"))?
         }
     };
@@ -187,7 +185,7 @@ pub fn resolve_provider_model(
         .http_headers
         .as_ref()
         .is_some_and(|headers| !headers.is_empty());
-    let has_model_headers = !route.model.extra.binding.request.headers.is_empty();
+    let has_model_headers = !route.model.spec.binding.request.headers.is_empty();
     if route.endpoint.bearer_token.is_none()
         && route.endpoint.authorization.is_none()
         && !has_account_headers
@@ -251,66 +249,22 @@ fn apply_credentials(
         .transpose()?
         .unwrap_or_default();
     let mut changes = changes.model_headers;
-    let models = match &mut account.catalog {
-        AccountModelCatalogConfig::Bundled {
-            additional_models, ..
-        } => additional_models,
-        AccountModelCatalogConfig::Explicit { models, .. } => models,
-    };
-    for model in models {
-        let id = &model.base.slug;
+    for (id, model) in &mut account.catalog.models {
         let previous = existing
             .filter(|_| {
                 old_protocols
                     .get(id)
                     .is_some_and(|wire| Some(wire) == next_protocols.get(id))
             })
-            .and_then(|account| {
-                account
-                    .model_overrides()
-                    .iter()
-                    .find(|model| model.base.slug == *id)
-            })
-            .and_then(|model| model.extra.get("binding"))
-            .and_then(|binding| binding.pointer("/request/headers"))
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| invalid("Invalid saved model headers"))?;
-        if let Some(headers) = update_secret(changes.remove(id), previous, valid_headers)? {
-            let binding = model
-                .extra
-                .entry("binding".to_owned())
-                .or_insert_with(|| json!({}));
-            let request = binding
-                .as_object_mut()
-                .and_then(|binding| {
-                    binding
-                        .entry("request")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                })
-                .ok_or_else(|| invalid("Invalid model request declaration"))?;
-            request.insert("headers".into(), json!(headers));
-        } else if let Some(request) = model
-            .extra
-            .get_mut("binding")
-            .and_then(|binding| binding.pointer_mut("/request"))
-            .and_then(Value::as_object_mut)
-        {
-            request.remove("headers");
-            if request.is_empty()
-                && let Some(binding) = model
-                    .extra
-                    .get_mut("binding")
-                    .and_then(Value::as_object_mut)
-            {
-                binding.remove("request");
-                if binding.is_empty() {
-                    model.extra.remove("binding");
-                }
-            }
-        }
+            .and_then(|account| account.catalog.models.get(id))
+            .and_then(|model| model.headers.clone())
+            .map(BTreeMap::from_iter);
+        let change = if model.manual {
+            changes.remove(id)
+        } else {
+            None
+        };
+        model.headers = update_secret(change, previous, valid_headers)?.map(HashMap::from_iter);
     }
     if !changes.is_empty() {
         return Err(invalid(
@@ -329,8 +283,8 @@ fn model_protocols(account: &AccountConfig) -> Result<BTreeMap<String, WireApi>>
                 .into_iter()
                 .map(|entry| {
                     (
-                        entry.model.base.slug,
-                        entry.model.extra.binding.transport.protocol,
+                        entry.model.spec.metadata.model_id,
+                        entry.model.spec.binding.api(),
                     )
                 })
                 .collect()
@@ -367,6 +321,7 @@ fn invalid(message: &str) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use serde_json::Value;
 
     use super::*;
     use crate::config::projection::providers_response_from_models;
@@ -483,9 +438,18 @@ mod tests {
         let saved = replace_accounts(&empty, request(endpoint, protocol, json!({
             "model_headers": { "local-model": { "op": "set", "value": { "x-model-private": "model-private-value" } } },
         }), json!([{ "id": "local-model" }]))).unwrap();
-        let swapped = replace_accounts(&saved, request(endpoint, protocol, json!({}), json!([{
-            "id": "local-model", "options": { "binding": { "transport": { "protocol": "responses" } } },
-        }]))).unwrap();
+        let swapped = replace_accounts(
+            &saved,
+            request(
+                endpoint,
+                protocol,
+                json!({}),
+                json!([{
+                    "id": "local-model", "options": { "protocol": { "api": "responses" } },
+                }]),
+            ),
+        )
+        .unwrap();
         let view = providers_response_from_models(&swapped).unwrap();
         assert_eq!(view.providers[0].models[0].transport.protocol, "responses");
         assert_eq!(

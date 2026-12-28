@@ -37,7 +37,7 @@ async fn sdk_smoke_uses_the_resolved_http_route_and_keeps_turn_history() {
     )]));
     route
         .model
-        .extra
+        .spec
         .binding
         .request
         .headers

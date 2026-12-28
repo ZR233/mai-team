@@ -199,13 +199,13 @@ fn failure(
     description: &str,
 ) -> TurnFailure {
     if let Some(error) = attempt_failure {
-        return match any_agent::model::model_failure_receipt(error) {
+        return match pl_model::runtime::model_failure_receipt(error) {
             Ok(Some(receipt)) => match receipt.provider_failure {
                 Some(failure) => {
-                    use any_agent::model::{
+                    use mai_protocol::{ProviderFailureKind as Kind, RetryDisposition};
+                    use pl_protocol::{
                         ProviderFailureKind as SdkKind, RetryDisposition as SdkRetry,
                     };
-                    use mai_protocol::{ProviderFailureKind as Kind, RetryDisposition};
                     let kind = match failure.kind {
                         SdkKind::Authentication => Kind::Authentication,
                         SdkKind::Authorization => Kind::Authorization,
@@ -257,7 +257,8 @@ fn failure(
         };
     }
     let category = match model_failure.map(|failure| failure.kind) {
-        Some(any_agent::model::ModelFailureKind::Unavailable)
+        Some(any_agent::model::ModelFailureKind::OutputLimit)
+        | Some(any_agent::model::ModelFailureKind::Unavailable)
         | Some(any_agent::model::ModelFailureKind::ContextLimit) => TurnFailureCategory::Provider,
         Some(any_agent::model::ModelFailureKind::InvalidResponse)
         | Some(any_agent::model::ModelFailureKind::UnsupportedContent)
@@ -265,6 +266,8 @@ fn failure(
             TurnFailureCategory::Protocol
         }
         Some(any_agent::model::ModelFailureKind::Cancelled)
+        | Some(any_agent::model::ModelFailureKind::LocalOutputLimit)
+        | Some(any_agent::model::ModelFailureKind::LocalCapacity)
         | Some(any_agent::model::ModelFailureKind::ImplementationPanicked)
         | None => TurnFailureCategory::Internal,
     };

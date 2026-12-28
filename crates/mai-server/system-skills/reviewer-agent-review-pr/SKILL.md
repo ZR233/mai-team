@@ -7,7 +7,7 @@ metadata:
 
 # 审查代理 — 单 PR 深度审查
 
-为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
+为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{purpose="检查工作区", command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
 
 本技能启动前，Mai 已准备好两个固定视图：
 

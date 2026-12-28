@@ -1,7 +1,7 @@
 // 由 `cargo xtask generate thread-types` 从 mai-protocol 生成。
 
 // 协议 schema 版本：严格校验必须引用本常量，不得另写版本值。
-export const THREAD_SCHEMA_VERSION: number = 15;
+export const THREAD_SCHEMA_VERSION: number = 16;
 
 export type AgentSessionPlanConfirmationPurpose = { expectedRevision: number, operationId: string, argumentHash: string, planHash: string, };
 
@@ -73,7 +73,7 @@ export type FailedThreadTool = { failedAt: number, failure: ThreadToolFailure, o
 
 export type FailedTurnState = { startedAt: number | null, completedAt: number, failure: TurnFailure, };
 
-export type HistoryFault = "queueFull" | "writeFailed" | "writerUnavailable" | "noProgress" | "checkpointFailed" | "blobFailed";
+export type HistoryFault = "writeFailed" | "writerUnavailable" | "noProgress" | "checkpointFailed" | "blobFailed";
 
 export type InteractionContent = { "kind": "userInput", "data": UserInputInteraction } | { "kind": "toolApproval", "data": ToolApprovalInteraction };
 
@@ -348,27 +348,11 @@ durableSequence?: number,
  */
 execution: ThreadStorageExecution,
 /**
- * 是否因存储压力暂停了新推理准入。
- */
-pressurePaused: boolean,
-/**
- * 是否必须由用户显式继续（`resume_thread_history`）才恢复新模型/工具准入。
- *
- * `pressure_paused` 是自动恢复的短暂背压；本字段是**硬故障**留下的显式闸门：即使重试保存后
- * 故障类别已清空、也不再有压力，`true` 仍表示准入被闩住，只有一次核验过的显式继续才解除。
- * `execution == Paused` 且 `resume_required == false` 且 `pressure_paused == false` 表示已恢复正常。
+ * 硬故障清除后，是否仍须显式继续才恢复推理和工具准入。
  */
 resumeRequired: boolean,
 /**
- * 现在显式继续是否真的会被后端接受。
- *
- * 与 `resume_required` 的区别是**就绪性**：`resume_required` 只说明硬故障闩住了准入；本字段还要
- * 求恢复已被核验（保存重试的目标水位已 durable、没有仍在报告的硬故障、没有未上交的批次、也没有
- * 字节阈值挡住）。只有一个计算点：core 安全点从自己的 typed 事实算出这份就绪性，后端命名代数时
- * 还要求该后端自己核验过同一代次（该核验经 `StoragePressure::recovered_generation` 进入 owner，
- * 不是并列的第二份状态）；投影直接采用它，writer 无从提供可被 OR 进来的第二份就绪位，否则旧代次
- * writer 的成功会在 core 仍有新故障时代替 owner 点亮继续入口。它不是错误文本推断，也不等同于
- * “没有故障”。UI 只能用本字段启用继续按钮；后端仍会重查以防竞态。
+ * SDK 已确认同代恢复且历史已落盘，界面才可启用继续按钮。
  */
 canResume: boolean,
 /**

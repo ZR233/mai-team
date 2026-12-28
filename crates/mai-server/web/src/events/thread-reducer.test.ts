@@ -209,7 +209,6 @@ function storageState(): ThreadStorageState {
     fault: "writeFailed",
     faultGeneration: 2,
     execution: "paused",
-    pressurePaused: false,
     resumeRequired: true,
     canResume: false,
     lastError: "disk full",

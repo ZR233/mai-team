@@ -6,7 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use any_agent::{context::content_hash, model::InferenceBillingRecord};
+use any_agent::context::content_hash;
+use pl_model_wire::completion::InferenceBillingRecord;
 use pl_model_wire::completion::legacy_billing::LegacyInferenceBillingRecordV1;
 use rusqlite::{Connection, params};
 use serde_json::value::{RawValue, to_raw_value};

@@ -316,18 +316,13 @@ fn acceptance_provider(config: &DriverConfig) -> ProviderConfig {
                 catalog: Some(CustomProviderCatalog {
                     models: vec![CustomModelDeclaration {
                         id: MODEL_SLUG.into(),
-                        metadata: BTreeMap::from([
+                        options: BTreeMap::from([
                             ("context_window".into(), json!(1_000_000)),
                             ("max_context_window".into(), json!(1_000_000)),
+                            ("protocol".into(), json!({"api":"responses"})),
+                            ("supported_connection_modes".into(), json!(["http"])),
+                            ("default_connection_mode".into(), json!("http")),
                         ]),
-                        options: BTreeMap::from([(
-                            "binding".into(),
-                            json!({ "transport": {
-                                "protocol": "responses",
-                                "supported_connection_modes": ["http"],
-                                "default_connection_mode": "http",
-                            }}),
-                        )]),
                     }],
                 }),
             },

@@ -110,11 +110,11 @@ impl AgentRuntime {
             .system_prompt(instructions)
             .build()
             .await
-            .map_err(|error| any_agent::model::PureError::LlmError(error.to_string()))?;
+            .map_err(|error| pl_model::PureError::LlmError(error.to_string()))?;
         let completed = agent.prompt(message).await;
         let closed = agent.close().await;
         let title = completed
-            .map_err(|error| any_agent::model::PureError::LlmError(error.to_string()))?
+            .map_err(|error| pl_model::PureError::LlmError(error.to_string()))?
             .text;
         closed?;
         let title = title.trim();

@@ -1,9 +1,9 @@
-use any_agent::model::{
-    AccountId, AgentModelConfig, AgentRoleId, ModelRouteAvailability, ModelRouteConfig,
-    ReasoningEffort, ResolvedModelRoute,
-};
 use mai_protocol::{
     AgentConfigRequest, AgentModelPreference, AgentRole, ResolvedAgentModelPreference,
+};
+use pl_model::config::{
+    AccountId, AgentModelConfig, AgentRoleId, ModelRouteAvailability, ModelRouteConfig,
+    ReasoningEffort, ResolvedModelRoute,
 };
 
 use crate::{Result, RuntimeError};
@@ -92,7 +92,7 @@ pub fn resolve_selection(
         RuntimeError::InvalidInput("SDK could not resolve the selected account route".into())
     })?;
     // 目录记录供应商能力，执行时不把它转换为本次生成的请求预算。
-    resolved.model.extra.max_output_tokens = None;
+    resolved.model.spec.max_output_tokens = None;
     Ok(resolved)
 }
 
@@ -125,19 +125,19 @@ pub fn resolved_model_preference(route: &ResolvedModelRoute) -> ResolvedAgentMod
         provider_id: route.account_id.to_string(),
         provider_name: route.endpoint.name.clone(),
         transport: transport_profile(&route.model),
-        model: route.model.base.slug.clone(),
-        model_name: if route.model.base.display_name.is_empty() {
-            route.model.base.slug.clone()
+        model: route.model.spec.metadata.model_id.clone(),
+        model_name: if route.model.spec.metadata.display_name.is_empty() {
+            route.model.spec.metadata.model_id.clone()
         } else {
-            route.model.base.display_name.clone()
+            route.model.spec.metadata.display_name.clone()
         },
         reasoning_effort: route
             .effort
             .as_ref()
             .map(|effort| effort.as_str().to_owned()),
         context_tokens: route.context.context_window,
-        max_context_tokens: route.model.base.max_context_window,
-        output_tokens: route.model.extra.max_output_tokens,
+        max_context_tokens: route.model.spec.metadata.max_context_window,
+        output_tokens: route.model.spec.max_output_tokens,
     }
 }
 
@@ -157,11 +157,11 @@ mod tests {
         let models = MaiConfig::default().models;
         let role = role_id(AgentRole::Reviewer);
         let route = models.resolve(&role).unwrap();
-        assert!(route.model.extra.max_output_tokens.is_some());
+        assert!(route.model.spec.max_output_tokens.is_some());
         let resolved = resolve_role(&models, AgentRole::Reviewer).unwrap();
         assert_eq!(
             (
-                resolved.model.extra.max_output_tokens,
+                resolved.model.spec.max_output_tokens,
                 resolved.context.context_window
             ),
             (None, route.context.context_window)

@@ -42,7 +42,7 @@ pub(crate) trait AgentCreateOps: Send + Sync {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> impl Future<Output = Result<any_agent::model::ResolvedModelRoute>> + Send;
+    ) -> impl Future<Output = Result<pl_model::config::ResolvedModelRoute>> + Send;
 
     /// 创建新的产品 Agent 行；ID 已存在或仍在退休流程里时必须显式失败。
     ///
@@ -99,7 +99,7 @@ pub(crate) async fn create_agent_record(
         docker_image,
         provider_id: provider_selection.account_id.to_string(),
         provider_name: provider_selection.endpoint.name.clone(),
-        model: provider_selection.model.base.slug.clone(),
+        model: provider_selection.model.spec.metadata.model_id.clone(),
         reasoning_effort,
         created_at,
         updated_at: created_at,

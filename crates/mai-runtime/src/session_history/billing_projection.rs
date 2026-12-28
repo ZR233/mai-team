@@ -1,7 +1,7 @@
 //! SDK 账本到现有产品账单的显式投影；实际费用不能冒充标准估算价。
-use any_agent::model::InferenceBillingRecord;
 use mai_protocol::{InferenceTiming, PricingOutcome, RuntimeCostAmount, UnpricedReason};
 use mai_sessions::SessionStoreError;
+use pl_model::completion::InferenceBillingRecord;
 use pl_model::model::{CostUnknownReason, CostValue, Decimal};
 
 type Result<T> = std::result::Result<T, SessionStoreError>;

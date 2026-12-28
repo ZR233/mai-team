@@ -379,7 +379,6 @@ export interface ProviderModel {
 
 export interface CustomProviderModel {
   id: string
-  metadata?: Record<string, unknown>
   options?: Record<string, unknown>
 }
 

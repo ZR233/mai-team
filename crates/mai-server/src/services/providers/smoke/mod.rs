@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
-use any_agent::model::ResolvedModelRoute;
 use any_agent::{Agent, ModelTarget, Turn};
 use axum::http::StatusCode;
 use mai_protocol::{ProviderTestRequest, ProviderTestResponse, ProviderTestUsage, preview};
+use pl_model::config::ResolvedModelRoute;
 
 pub(crate) struct ProviderTestResult {
     pub(crate) status: StatusCode,
@@ -81,7 +81,7 @@ pub(super) async fn run_provider_test(
         provider_id: selection.account_id.to_string(),
         provider_name: selection.endpoint.name.clone(),
         transport: mai_runtime::transport_profile(&selection.model),
-        model: selection.model.base.slug.clone(),
+        model: selection.model.spec.metadata.model_id.clone(),
         base_url: mai_runtime::public_endpoint(&selection.endpoint.base_url),
         latency_ms: 0,
         output_preview: String::new(),
@@ -160,7 +160,7 @@ fn response_secrets(route: &ResolvedModelRoute) -> Vec<String> {
         .http_headers
         .iter()
         .flatten()
-        .chain(&route.model.extra.binding.request.headers)
+        .chain(&route.model.spec.binding.request.headers)
     {
         secrets.push(name.clone());
         secrets.push(value.clone());

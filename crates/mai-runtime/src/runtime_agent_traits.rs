@@ -66,39 +66,34 @@ impl agents::AgentDeleteOps for AgentRuntime {
         self.close_thread(agent_id).await
     }
 
-    /// 撤销并移除环境租约，使残存句柄立即失效；容器删除留给运行资源清理。
-    async fn revoke_agent_environment_lease(&self, agent_id: AgentId) -> Result<()> {
-        let drain = self.references.leases.remove(agent_id).await;
-        if drain.is_err()
-            && let Some(binding) = self.deps.store.reference_binding(agent_id).await?
-        {
-            self.deps
-                .docker
-                .stop_container(&binding.container_id)
-                .await?;
-        }
-        drain?;
-        Ok(())
-    }
-
-    /// 关闭 MCP sidecar、按精确容器 ID 删除环境容器，然后回收该 Agent 自己的工作区。
-    ///
-    /// 容器必须先于工作区卷删除：卷还被环境容器挂载时无法回收。任何一步失败都要向上传播，
-    /// 让删除停在可重试状态，不假装删除成功；sidecar 在 `shutdown` 内部按 ID 删除失败时，
-    /// 下面的 `delete_agent_containers` 仍会覆盖同一批容器，失败不会被吞掉。
+    /// 删除是撤销代唯一的物理回收边界。等待已登记命令退出，再关闭 MCP 和删除该 Agent 的容器。
     async fn delete_agent_runtime_resources(&self, agent_id: AgentId) -> Result<()> {
         let agent = AgentRuntime::agent(self, agent_id).await?;
-        let mcp = agent.mcp.write().await.take();
-        if let Some(mcp) = mcp {
-            mcp.shutdown().await;
-        }
-        let preferred_container_id = match self.deps.store.reference_binding(agent_id).await? {
-            Some(binding) => Some(binding.container_id),
-            None => agent.summary.read().await.container_id.clone(),
-        };
-        self.deps
-            .docker
-            .delete_agent_containers(&agent_id.to_string(), preferred_container_id.as_deref())
+        self.references
+            .leases
+            .delete_environment(agent_id, |leased| async {
+                let binding = self.deps.store.reference_binding(agent_id).await?;
+                let preferred = match binding {
+                    Some(binding) => Some(binding.container_id),
+                    None => agent.summary.read().await.container_id.clone(),
+                };
+                if let (Some(current), Some(expected)) = (&leased, &preferred)
+                    && current != expected
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "删除时环境租约与容器绑定不一致".into(),
+                    ));
+                }
+                let mcp = agent.mcp.write().await.take();
+                if let Some(mcp) = mcp {
+                    mcp.shutdown().await;
+                }
+                self.deps
+                    .docker
+                    .delete_agent_containers(&agent_id.to_string(), leased.or(preferred).as_deref())
+                    .await?;
+                Ok(())
+            })
             .await?;
         *agent.container.write().await = None;
         AgentRuntime::cleanup_agent_workspace(self, agent_id).await
@@ -254,7 +249,7 @@ impl agents::AgentCreateOps for AgentRuntime {
         role: AgentRole,
         provider_id: Option<&str>,
         model: Option<&str>,
-    ) -> Result<any_agent::model::ResolvedModelRoute> {
+    ) -> Result<pl_model::config::ResolvedModelRoute> {
         self.resolve_role_provider_selection(role, provider_id, model)
             .await
     }

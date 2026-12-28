@@ -79,7 +79,7 @@ impl pl_tool_lua::ToolHost for Host {
         &self,
         name: String,
         arguments: String,
-    ) -> Result<Option<serde_json::Value>, pl_tool_lua::CallFailure> {
+    ) -> Result<Option<pl_tool_lua::HostValue>, pl_tool_lua::CallFailure> {
         let binding = self.bindings.get(&name).ok_or("unknown program tool")?;
         // 进程只有在 Program 正常交付句柄后才可跨调用保留输入管道。
         let interactive = if name == "exec" && matches!(binding.execution, ExecutionMode::Spawned) {
@@ -113,7 +113,9 @@ impl pl_tool_lua::ToolHost for Host {
                 if let Some(domain) = interactive {
                     resources.open_inputs.insert(receipt.id.clone(), domain);
                 }
-                return Ok(Some(serde_json::Value::String(receipt.id)));
+                return Ok(Some(pl_tool_lua::HostValue::Json(
+                    serde_json::Value::String(receipt.id),
+                )));
             }
             ExecutionMode::Awaited => {}
             ExecutionMode::Inline => {
@@ -136,7 +138,22 @@ impl pl_tool_lua::ToolHost for Host {
             if let Some(observed) = observed {
                 self.retain_resources(observed.content());
             }
-            return Ok(output);
+            return Ok(match output {
+                Some(value) => Some(pl_tool_lua::HostValue::Json(value)),
+                None if binding.kind == BindingKind::McpJson => {
+                    let text = observed
+                        .and_then(ToolOutput::details)
+                        .and_then(|details| details.get("content"))
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>();
+                    (!text.is_empty()).then(|| pl_tool_lua::HostValue::McpText(text.join("\n")))
+                }
+                None => None,
+            });
         };
         if matches!(
             outcome,

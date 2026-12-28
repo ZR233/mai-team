@@ -1,6 +1,6 @@
-//! Mai schema 10 到 SDK 账号配置的离线转换。
+//! Mai schema 10、11 到 SDK 账号配置的离线转换。
 
-use any_agent::model::ModelDefinition;
+mod catalog;
 use toml::{Table, Value};
 
 use crate::{Result, RuntimeError};
@@ -14,7 +14,7 @@ pub fn validate_config_document(source: &str) -> Result<()> {
     load_current(parse(source)?).map(|_| ())
 }
 
-/// 校验源并在内存中转换 schema 10。当前版本已通过校验时返回 `None`。
+/// 校验源并在内存中转换旧版配置。当前版本已通过校验时返回 `None`。
 /// 返回值可能含凭据，由调用方负责保护，并在整体迁移提交前写入工作副本。
 pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
     let mut document = parse(source)?;
@@ -33,8 +33,15 @@ pub fn migrate_config_document(source: &str) -> Result<Option<String>> {
                 Ok(None)
             }
         }
-        Some(PROVIDER_SCHEMA) => {
-            upgrade(&mut document)?;
+        Some(PROVIDER_SCHEMA | 11) => {
+            if version == Some(PROVIDER_SCHEMA) {
+                upgrade(&mut document)?;
+            }
+            catalog::upgrade(&mut document)?;
+            document.insert(
+                "schema_version".into(),
+                Value::Integer(MAI_CONFIG_SCHEMA_VERSION.into()),
+            );
             remove_global_review_limit(&mut document);
             migrate_retention(&mut document);
             migrate_billing(&mut document)?;
@@ -59,7 +66,7 @@ fn migrate_billing(document: &mut Table) -> Result<bool> {
         let kind = kind
             .try_into()
             .map_err(|_| invalid_legacy("invalid billing kind"))?;
-        let config: any_agent::model::AccountConfig = Value::Table(fields.clone())
+        let config: pl_model::config::AccountConfig = Value::Table(fields.clone())
             .try_into()
             .map_err(|_| invalid_legacy("invalid account for billing migration"))?;
         if let Some(policy) =
@@ -120,10 +127,12 @@ pub(super) fn parse(source: &str) -> Result<Table> {
 }
 
 pub(super) fn load_current(document: Table) -> Result<MaiConfig> {
-    if document.get("schema_version").and_then(Value::as_integer) == Some(PROVIDER_SCHEMA) {
-        return Err(RuntimeError::InvalidInput(
-            "Mai configuration schema 10 requires offline migration".into(),
-        ));
+    if let Some(version @ (PROVIDER_SCHEMA | 11)) =
+        document.get("schema_version").and_then(Value::as_integer)
+    {
+        return Err(RuntimeError::InvalidInput(format!(
+            "Mai configuration schema {version} requires offline migration"
+        )));
     }
     if document
         .get("models")
@@ -152,10 +161,6 @@ fn upgrade(document: &mut Table) -> Result<()> {
         rename_required(route, "provider", "account_id")?;
         rename_required(route, "model", "model_id")?;
     }
-    document.insert(
-        "schema_version".into(),
-        Value::Integer(MAI_CONFIG_SCHEMA_VERSION.into()),
-    );
     Ok(())
 }
 
@@ -253,33 +258,6 @@ fn upgrade_model(extra: &mut Table) -> Result<()> {
     {
         base.insert("supports_parallel_tool_calls".into(), parallel);
     }
-    if let Some(parameters) = extra.remove("parameters") {
-        let parameters = parameters
-            .try_into()
-            .map_err(|_| invalid_legacy("invalid model parameters"))?;
-        let definition = Table::from_iter([
-            ("base".into(), Value::Table(base.clone())),
-            ("extra".into(), Value::Table(extra.clone())),
-        ]);
-        let mut model: ModelDefinition = Value::Table(definition)
-            .try_into()
-            .map_err(|_| invalid_legacy("invalid model definition"))?;
-        model.set_parameters(parameters);
-        let reasoning = toml::Table::try_from(&model.base)
-            .map_err(|_| invalid_legacy("cannot encode model reasoning"))?;
-        let model_options = toml::Table::try_from(&model.extra)
-            .map_err(|_| invalid_legacy("cannot encode model parameters"))?;
-        for key in ["default_reasoning_level", "supported_reasoning_levels"] {
-            if let Some(value) = reasoning.get(key) {
-                base.insert(key.into(), value.clone());
-            }
-        }
-        for key in ["parameters", "effort_wire", "effort_label"] {
-            if let Some(value) = model_options.get(key) {
-                extra.insert(key.into(), value.clone());
-            }
-        }
-    }
     *extra = Table::from_iter([
         ("base".into(), Value::Table(base)),
         ("extra".into(), Value::Table(std::mem::take(extra))),
@@ -321,7 +299,7 @@ fn invalid_legacy(reason: &str) -> RuntimeError {
 
 #[cfg(test)]
 mod tests {
-    use any_agent::model::{AccountId, AgentRoleId};
+    use pl_model::config::{AccountId, AgentRoleId};
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -443,21 +421,16 @@ keep = { scope = "project", env_ref = "FIXTURE_EXTENSION" }
         );
         assert_eq!(
             (
-                resolved.model.extra.max_output_tokens,
+                resolved.model.spec.max_output_tokens,
                 resolved.context.auto_compact_limit,
-                resolved.model.base.supports_parallel_tool_calls
+                resolved.model.spec.metadata.supports_parallel_tool_calls
             ),
             (Some(4096), Some(23456), Some(true)),
         );
         assert_eq!(
             (
-                resolved
-                    .model
-                    .base
-                    .model_messages
-                    .instructions_template
-                    .as_str(),
-                resolved.model.extra.binding.request.headers["x-model-secret"].as_str()
+                resolved.model.spec.metadata.instructions.as_str(),
+                resolved.model.spec.binding.request.headers["x-model-secret"].as_str()
             ),
             ("fixture instructions", "fixture-model-header"),
         );
@@ -493,8 +466,49 @@ reviewer = { provider = "openai", model = "gpt-5.5" }
         assert_eq!(planner.model_id, "gpt-5.5");
         assert!(matches!(
             config.models.route_availability(planner).unwrap(),
-            any_agent::model::ModelRouteAvailability::ModelUnavailable { .. }
+            pl_model::config::ModelRouteAvailability::ModelUnavailable { .. }
         ));
+    }
+
+    #[test]
+    fn schema_11_moves_model_overrides_without_turning_bundled_models_into_manual_entries() {
+        use toml::{Table, Value};
+        let mut old = toml::Table::try_from(MaiConfig::default()).unwrap();
+        old["schema_version"] = 11.into();
+        let route = old["models"]["routes"]["reviewer"].clone();
+        let id = route["model_id"].as_str().unwrap();
+        let account = route["account_id"].as_str().unwrap();
+        let fields = old["models"]["accounts"][account].as_table_mut().unwrap();
+        let bundled = fields["catalog"]["bundled"].clone();
+        fields.insert(
+            "catalog".into(),
+            Value::Table(Table::from_iter([
+                ("source".into(), "bundled".into()),
+                ("catalog".into(), bundled),
+                (
+                    "auto_compact_overrides".into(),
+                    Value::Table(Table::from_iter([(id.to_owned(), 98765.into())])),
+                ),
+            ])),
+        );
+        let original = toml::to_string(&old).unwrap();
+        assert!(validate_config_document(&original).is_err());
+        let upgraded = migrate_config_document(&original).unwrap().unwrap();
+        let new = parse(&upgraded).unwrap();
+        assert_eq!(
+            (
+                &old["models"]["routes"],
+                &Value::Table(Table::from_iter([(
+                    "auto_compact_limit".into(),
+                    98765.into()
+                )]))
+            ),
+            (
+                &new["models"]["routes"],
+                &new["models"]["accounts"][account]["catalog"]["models"][id]
+            )
+        );
+        assert_eq!(None, migrate_config_document(&upgraded).unwrap());
     }
 
     #[test]

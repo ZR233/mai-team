@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use any_agent::model::AgentModelConfig;
 use mai_protocol::{McpServerConfig, McpServerDescriptor, McpServerTransport};
+use pl_model::config::AgentModelConfig;
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 

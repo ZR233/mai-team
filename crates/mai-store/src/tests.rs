@@ -4522,6 +4522,18 @@ async fn terminal_review_job_persists_idempotent_retryable_cleanup_tasks() {
             .await
             .expect("release is idempotent")
     );
+    // 执行租约已释放，资源仍归清理队列所有，孤儿扫描不能抢先删除。
+    let owned = store
+        .load_project_review_ownership_jobs(project_id, timestamp)
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![(job.id, Some(reviewer_id))],
+        owned
+            .iter()
+            .map(|row| (row.id, row.reviewer_agent_id))
+            .collect::<Vec<_>>()
+    );
     let claimed = store
         .claim_due_project_review_cleanup_task(
             owner.clone(),

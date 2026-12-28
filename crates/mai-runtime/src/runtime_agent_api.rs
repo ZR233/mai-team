@@ -363,7 +363,7 @@ impl AgentRuntime {
         self.ensure_thread(parent_agent_id).await?;
         let parent = self.agent(parent_agent_id).await?;
         let parent_summary = parent.summary.read().await.clone();
-        let role_id = any_agent::model::AgentRoleId::new(agent_role_label(role))?;
+        let role_id = pl_model::config::AgentRoleId::new(agent_role_label(role))?;
         let profile = self
             .mai_config
             .read()
@@ -384,7 +384,7 @@ impl AgentRuntime {
                 CreateAgentRequest {
                     name,
                     provider_id: Some(profile.account_id.to_string()),
-                    model: Some(profile.model.base.slug.clone()),
+                    model: Some(profile.model.spec.metadata.model_id.clone()),
                     reasoning_effort: profile.effort.map(|effort| effort.as_str().to_string()),
                     docker_image: Some(parent_summary.docker_image.clone()),
                     parent_id: Some(parent_agent_id),

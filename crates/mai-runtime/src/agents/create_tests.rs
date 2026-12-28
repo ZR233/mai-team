@@ -9,7 +9,7 @@ use crate::projects::review::{
     target::ResolvedProjectReviewTarget,
 };
 use crate::projects::workspace::ProjectRepositoryRevision;
-use any_agent::model::ResolvedModelRoute;
+use pl_model::config::ResolvedModelRoute;
 use pretty_assertions::assert_eq;
 use tokio::sync::Mutex;
 use uuid::Uuid;

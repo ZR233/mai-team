@@ -1,24 +1,28 @@
 //! 自动审查拥有自己的存储恢复决策。只通过 SDK 的写入收据和同代恢复命令继续执行。
-use any_agent::{
-    AgentHost,
-    thread::{ExecutionPhase, ThreadSnapshot, cold::PersistenceState},
+use any_agent::thread::{
+    ExecutionPhase, ThreadSnapshot,
+    cold::{PersistenceState, StorageFaultKind},
 };
 use tokio::time::{Duration, Instant};
 
-use crate::{Result, RuntimeError};
+use crate::{
+    Result, RuntimeError, agent_registry::ResidentAgent, session_history::flush_resident_history,
+};
 
 const STALL_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Progress {
     blocked: Option<(u64, Instant)>,
-    retried: Option<u64>,
+    retried_history: Option<u64>,
+    retried_output: Option<u64>,
     resumed: Option<u64>,
 }
 
 #[derive(Debug, PartialEq)]
 enum Action {
     Observe,
+    RetryHistory,
     RetryOutput,
     Resume(u64),
 }
@@ -27,7 +31,6 @@ impl Progress {
     fn observe(&mut self, snapshot: &ThreadSnapshot, now: Instant) -> Action {
         let state = &snapshot.persistence;
         let blocked = state.resume_required
-            || state.pressure_paused
             || snapshot.execution.as_ref().is_some_and(|exec| {
                 matches!(
                     exec.phase,
@@ -53,8 +56,14 @@ impl Progress {
             self.resumed = Some(generation);
             return Action::Resume(generation);
         }
-        if !state.output_obligations.is_empty() && self.retried != Some(generation) {
-            self.retried = Some(generation);
+        if state.fault == Some(StorageFaultKind::WriteFailed)
+            && self.retried_history != Some(generation)
+        {
+            self.retried_history = Some(generation);
+            return Action::RetryHistory;
+        }
+        if !state.output_obligations.is_empty() && self.retried_output != Some(generation) {
+            self.retried_output = Some(generation);
             return Action::RetryOutput;
         }
         Action::Observe
@@ -72,12 +81,23 @@ impl Progress {
     }
 }
 
-pub(super) async fn monitor(handle: AgentHost) -> Result<()> {
+pub(super) async fn monitor(resident: ResidentAgent) -> Result<()> {
+    let handle = &resident.handle;
     let mut snapshots = handle.subscribe();
     let mut progress = Progress::default();
     while let Some(snapshot) = progress.before_deadline(snapshots.next()).await? {
         let result = match progress.observe(&snapshot, Instant::now()) {
             Action::Observe => continue,
+            Action::RetryHistory => {
+                // 只有写端可以重新提交失败记录。等待 SDK 的同代就绪信号后再继续轮次。
+                if let Err(error) = progress
+                    .before_deadline(flush_resident_history(&resident))
+                    .await?
+                {
+                    tracing::warn!(%error,"审查历史重试失败，保留原始记录");
+                }
+                continue;
+            }
             Action::RetryOutput => {
                 progress
                     .before_deadline(handle.retry_output_storage())
@@ -101,6 +121,36 @@ pub(super) async fn monitor(handle: AgentHost) -> Result<()> {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn archive_retry_waits_for_the_matching_resume_signal() {
+        let mut progress = Progress::default();
+        let mut state = PersistenceState {
+            fault: Some(StorageFaultKind::WriteFailed),
+            fault_generation: 3,
+            resume_required: true,
+            ..Default::default()
+        };
+        let first = progress.recovery(&state);
+        let repeated = progress.recovery(&state);
+        state.fault = None;
+        let written = progress.recovery(&state);
+        state.resume_ready = true;
+        let resumed = progress.recovery(&state);
+        state.resume_ready = false;
+        state.fault_generation += 1;
+        state.fault = Some(StorageFaultKind::WriteFailed);
+        assert_eq!(
+            [
+                Action::RetryHistory,
+                Action::Observe,
+                Action::Observe,
+                Action::Resume(3),
+                Action::RetryHistory
+            ],
+            [first, repeated, written, resumed, progress.recovery(&state)]
+        );
+    }
 
     #[test]
     fn repeated_snapshot_cannot_extend_storage_deadline_or_repeat_resume() {

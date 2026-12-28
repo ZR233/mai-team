@@ -151,7 +151,6 @@ pub struct ThreadActivity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HistoryFault {
-    QueueFull,
     WriteFailed,
     WriterUnavailable,
     NoProgress,
@@ -202,25 +201,10 @@ pub struct ThreadStorageState {
     /// 存储安全间隙下的执行阶段。
     #[serde(default)]
     pub execution: ThreadStorageExecution,
-    /// 是否因存储压力暂停了新推理准入。
-    #[serde(default)]
-    pub pressure_paused: bool,
-    /// 是否必须由用户显式继续（`resume_thread_history`）才恢复新模型/工具准入。
-    ///
-    /// `pressure_paused` 是自动恢复的短暂背压；本字段是**硬故障**留下的显式闸门：即使重试保存后
-    /// 故障类别已清空、也不再有压力，`true` 仍表示准入被闩住，只有一次核验过的显式继续才解除。
-    /// `execution == Paused` 且 `resume_required == false` 且 `pressure_paused == false` 表示已恢复正常。
+    /// 硬故障清除后，是否仍须显式继续才恢复推理和工具准入。
     #[serde(default)]
     pub resume_required: bool,
-    /// 现在显式继续是否真的会被后端接受。
-    ///
-    /// 与 `resume_required` 的区别是**就绪性**：`resume_required` 只说明硬故障闩住了准入；本字段还要
-    /// 求恢复已被核验（保存重试的目标水位已 durable、没有仍在报告的硬故障、没有未上交的批次、也没有
-    /// 字节阈值挡住）。只有一个计算点：core 安全点从自己的 typed 事实算出这份就绪性，后端命名代数时
-    /// 还要求该后端自己核验过同一代次（该核验经 `StoragePressure::recovered_generation` 进入 owner，
-    /// 不是并列的第二份状态）；投影直接采用它，writer 无从提供可被 OR 进来的第二份就绪位，否则旧代次
-    /// writer 的成功会在 core 仍有新故障时代替 owner 点亮继续入口。它不是错误文本推断，也不等同于
-    /// “没有故障”。UI 只能用本字段启用继续按钮；后端仍会重查以防竞态。
+    /// SDK 已确认同代恢复且历史已落盘，界面才可启用继续按钮。
     #[serde(default)]
     pub can_resume: bool,
     /// core 提供的原始错误文本（若存在）。它**不是**故障类别的来源，仅用于诊断显示。

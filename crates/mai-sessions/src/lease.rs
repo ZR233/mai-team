@@ -5,12 +5,7 @@ use std::{
     sync::{Arc, Mutex as SyncMutex},
 };
 
-use any_agent::{
-    AgentHost, AgentState, ThreadError,
-    thread::{
-        ThreadLifecycle, current::ProcessObservationPersistence, history_sink::HistorySinkHandle,
-    },
-};
+use any_agent::{AgentHost, AgentState, ThreadError, thread::ThreadLifecycle};
 use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +14,7 @@ use crate::{
     current::CurrentWriter,
     directory::{PublishedWatermark, Slot},
     layout::Paths,
-    sink::{Budget, Drain, HistoryWriter, Sink, cold_error},
+    sink::HistoryWriter,
 };
 
 pub use crate::current::CurrentReceipt;
@@ -108,18 +103,7 @@ impl SessionLease {
             let binding = writer.binding.lock().await;
             let binding = binding.as_ref().ok_or(SessionStoreError::Inactive)?;
             let through = binding.host.snapshot().commit_sequence;
-            binding.history.drain(Drain::Retry).await?;
-            while !binding.owner_closed && binding.history.durable_sequence() < through {
-                let before = binding.history.durable_sequence();
-                binding.host.retry_history_admission().await?;
-                binding.history.drain(Drain::Retry).await?;
-                if binding.history.durable_sequence() == before {
-                    return Err(SessionStoreError::Invalid(format!(
-                        "SDK 历史只确认到 {before}，尚未覆盖已发布水位 {through}"
-                    )));
-                }
-            }
-            Ok(())
+            binding.history.flush(through).await
         })
         .await?
     }
@@ -150,7 +134,6 @@ pub(super) struct Writer {
     base: u64,
     published: Arc<PublishedWatermark>,
     lock: SyncMutex<Option<File>>,
-    budget: Arc<Budget>,
     binding: Mutex<Option<Binding>>,
 }
 
@@ -158,21 +141,15 @@ pub(super) struct Writer {
 struct Binding {
     host: Arc<AgentHost>,
     current: Arc<CurrentWriter>,
-    history: Arc<HistoryWriter>,
-    observation_installed: bool,
+    history: HistoryWriter,
     history_installed: bool,
     current_follow: Option<(CancellationToken, JoinHandle<()>)>,
-    history_follow: Option<JoinHandle<()>>,
     closing: bool,
     owner_closed: bool,
 }
 
 impl Writer {
-    pub async fn open(
-        paths: Paths,
-        budget: Arc<Budget>,
-        published: Arc<PublishedWatermark>,
-    ) -> Result<Self> {
+    pub async fn open(paths: Paths, published: Arc<PublishedWatermark>) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let lock = paths.writer()?;
             let base = archive::initialize(&paths)?;
@@ -181,7 +158,6 @@ impl Writer {
                 paths,
                 base,
                 lock: SyncMutex::new(Some(lock)),
-                budget,
                 published,
                 binding: Mutex::default(),
             })
@@ -205,11 +181,10 @@ impl Writer {
                         "写端只能安装到对应的 Agent".into(),
                     ));
                 }
-                let history = HistoryWriter::new(
+                let history = HistoryWriter::start(
                     self.paths.clone(),
                     self.base,
                     host.runtime_epoch(),
-                    Arc::clone(&self.budget),
                     Arc::clone(&self.published),
                 );
                 *binding = Some(Binding {
@@ -220,9 +195,7 @@ impl Writer {
                         stopped: CancellationToken::new(),
                         stop_retries: CancellationToken::new(),
                     }),
-                    history_follow: Some(history.follow()),
                     history,
-                    observation_installed: false,
                     history_installed: false,
                     current_follow: None,
                     closing: false,
@@ -231,32 +204,11 @@ impl Writer {
                 binding.as_mut().expect("已注册写端")
             }
         };
-        if !binding.observation_installed {
-            // 弱引用避免 SDK owner 经回调保活自身。宿主关闭任务负责写端生命周期。
-            let current = Arc::downgrade(&binding.current);
-            let source_ref = Arc::downgrade(&binding.host);
-            host.attach_process_observation_persistence(ProcessObservationPersistence::new(
-                move |save| {
-                    let current = current.upgrade();
-                    let source = source_ref.upgrade();
-                    async move {
-                        let current = current
-                            .ok_or_else(|| Arc::new(cold_error(SessionStoreError::Inactive)))?;
-                        let host = source
-                            .ok_or_else(|| Arc::new(cold_error(SessionStoreError::Inactive)))?;
-                        current.save_observation(host.as_ref().clone(), save).await
-                    }
-                },
-            ))
-            .await?;
-            binding.observation_installed = true;
-        }
         if binding.current_follow.is_none() {
             binding.current.save(host.clone(), None).await?;
         }
         if !binding.history_installed {
-            host.attach_history(HistorySinkHandle::new(Sink::new(&binding.history)))
-                .await?;
+            host.attach_history(binding.history.link.clone()).await?;
             binding.history_installed = true;
         }
         if binding.current_follow.is_none() {
@@ -277,7 +229,10 @@ impl Writer {
                     Err(ThreadError::Closed)
                         if state.host.snapshot().lifecycle == ThreadLifecycle::Closed => {}
                     Err(ThreadError::Storage(_)) => {
-                        state.history.drain(Drain::Retry).await?;
+                        state
+                            .history
+                            .flush(state.host.snapshot().commit_sequence)
+                            .await?;
                         state.host.close().await?;
                     }
                     Err(error) => return Err(error.into()),
@@ -290,19 +245,14 @@ impl Writer {
             }
             let (current, history) = tokio::join!(
                 state.current.save(state.host.as_ref().clone(), None),
-                state.history.drain(Drain::Retry)
+                state.history.flush(state.host.snapshot().commit_sequence)
             );
             current?;
             history?;
             state.current.stopped.cancel();
             // 等到受理的 Current 写入退出后才交还写端。
             let _saved = state.current.receipt.lock().await;
-            state.history.stopped.cancel();
-            if let Some(worker) = state.history_follow.take() {
-                worker.await?;
-            }
-            let _reads = state.history.reads.write().await;
-            state.history.close_archive().await?;
+            state.history.close().await?;
         }
         *binding = None;
         self.lock.lock().expect("会话写锁").take();

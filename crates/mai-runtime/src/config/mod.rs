@@ -9,7 +9,7 @@ mod settings;
 use std::collections::BTreeMap;
 
 use crate::runtime_tool_settings::WebSearchConfig;
-use any_agent::model::{
+use pl_model::config::{
     AccountConfig, AccountId, AgentModelConfig, ModelRouteAvailability, ModelRouteConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ pub use migration::{migrate_config_document, validate_config_document};
 pub use projection::{provider_catalog_snapshot, public_endpoint, transport_profile};
 pub use routes::{resolve_role, resolve_selection, resolved_model_preference, route_config};
 
-pub const MAI_CONFIG_SCHEMA_VERSION: u32 = 11;
+pub const MAI_CONFIG_SCHEMA_VERSION: u32 = 12;
 
 pub(crate) const BUILTIN_MCP_SERVER_IDS: [&str; 4] = [
     "zhipu_search",

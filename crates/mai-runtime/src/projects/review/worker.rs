@@ -17,7 +17,6 @@ use super::ProjectReviewCycleResult;
 use super::eligibility::EvaluatedProjectReviewPr;
 #[cfg(test)]
 use super::eligibility::SelectedProjectReviewPr;
-use super::ownership::repair_project_review_ownership;
 use super::project_review_retry_backoff;
 use super::runs::FinishReviewRun;
 #[cfg(test)]
@@ -239,8 +238,11 @@ pub(crate) async fn start_enabled_project_review_workers(ops: impl ProjectReview
             match recover_expired_project_review_lifecycles(&ops, project_id, Utc::now()).await {
                 Ok(recovery) => {
                     recovery.log();
-                    if let Err(error) = repair_project_review_ownership(&ops, project_id).await {
-                        tracing::warn!(%project_id, %error, "项目审查启动所有权修复失败");
+                    if let Err(error) = ops
+                        .refresh_project_review_projection(project_id, None)
+                        .await
+                    {
+                        tracing::warn!(%project_id, %error, "刷新项目审查状态失败");
                     }
                 }
                 Err(error) => tracing::warn!(%project_id, %error, "项目审查启动恢复失败"),
@@ -395,9 +397,12 @@ pub(crate) async fn stop_project_review_loop(
         project.relay_review_queue.lock().await.clear();
         project.relay_review_notify.notify_waiters();
     }
-    // 持久化停用已撤销所有活 Job，其他实例的租约保留到该实例排空。
-    if let Err(error) = repair_project_review_ownership(&ops, project_id).await {
-        tracing::warn!(%project_id, %error, "停用后修复审查所有权失败");
+    // 停用只排空消费者。资源清理由同一个后台任务核对执行租约后处理。
+    if let Err(error) = ops
+        .refresh_project_review_projection(project_id, None)
+        .await
+    {
+        tracing::warn!(%project_id,%error,"停用后刷新项目审查状态失败");
     }
 }
 
@@ -472,9 +477,6 @@ fn spawn_project_review_child(future: impl Future<Output = ()> + Send + 'static)
 async fn run_project_review_pool_worker(
     ops: ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
 ) -> Result<()> {
-    if !repair_project_review_worker_startup(&ops).await {
-        return Ok(());
-    }
     let mut workspace_backoff = project_review_retry_backoff();
     while !ops.cancellation_token.is_cancelled() {
         if !project_still_ready(&ops).await {
@@ -534,31 +536,6 @@ async fn run_project_review_pool_worker(
         }
     }
     super::consumer_pool::consume_reviews(ops).await
-}
-
-async fn repair_project_review_worker_startup(
-    ops: &ProjectReviewTaskContext<impl ProjectReviewWorkerOps>,
-) -> bool {
-    let mut backoff = project_review_retry_backoff();
-    loop {
-        if ops.cancellation_token.is_cancelled() {
-            return false;
-        }
-        match repair_project_review_ownership(&ops.ops, ops.project_id).await {
-            Ok(()) => return true,
-            Err(error) => {
-                let delay = backoff.next_delay();
-                tracing::warn!(
-                    project_id = %ops.project_id,
-                    retry_after_ms = delay.as_millis(),
-                    "failed to reconcile project reviewer ownership before starting worker: {error}"
-                );
-                if !wait_or_cancel(&ops.cancellation_token, delay).await {
-                    return false;
-                }
-            }
-        }
-    }
 }
 
 pub(super) async fn project_still_ready(
@@ -628,6 +605,7 @@ fn project_resources_ready_for_review(summary: &ProjectSummary) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ownership::reconcile_orphan_reviewers;
     use std::sync::Arc;
 
     use mai_protocol::{
@@ -650,7 +628,7 @@ mod tests {
 
     use super::{
         FinishReviewRun, ProjectReviewCycleResult, ProjectReviewTaskContext,
-        ProjectReviewWorkerOps, ReviewStateUpdate, repair_project_review_ownership,
+        ProjectReviewWorkerOps, ReviewStateUpdate,
     };
 
     mod heartbeat_budget;
@@ -1437,6 +1415,47 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_reviewer_deletion_does_not_block_an_independent_job() {
+        let project_id = Uuid::new_v4();
+        let mut ops = FakeWorkerOps::new(project_id);
+        let owner = ops.project.summary.read().await.maintainer_agent_id;
+        ops.set_auto_reviewers(vec![test_reviewer_agent(
+            project_id,
+            owner,
+            TestReviewerState::Deleting,
+        )])
+        .await;
+        let (gate, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        ops.attempt_gate = Some(gate);
+        ops.project
+            .review_pool
+            .lock()
+            .await
+            .enqueue_many([ProjectReviewSignalInput {
+                pr: 42,
+                head_sha: Some("head-42".into()),
+                delivery_id: None,
+                reason: "独立审查".into(),
+            }]);
+        // 删除动作永远无法取得此锁，领取和执行其它 PR 不应依赖它。
+        let blocked = ops.deleted_agents.lock().await;
+        let token = CancellationToken::new();
+        let worker = tokio::spawn(super::run_project_review_loop(
+            ops.clone(),
+            project_id,
+            token.clone(),
+        ));
+        let (pr, _owner) = tokio::time::timeout(std::time::Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("旧审查员清理阻塞了新任务")
+            .unwrap();
+        assert_eq!(pr, 42);
+        token.cancel();
+        drop(blocked);
+        worker.await.unwrap();
+    }
+
     #[tokio::test]
     async fn review_consumers_expand_while_a_job_is_running_and_drain_on_shutdown() {
         let project_id = Uuid::new_v4();
@@ -2121,7 +2140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_worker_releases_stale_reviewer_before_processing_next_job() {
+    async fn orphan_run_is_cancelled_by_cleanup_after_independent_job_starts() {
         let project_id = Uuid::new_v4();
         let ops = FakeWorkerOps::new(project_id);
         let maintainer_agent_id = ops.project.summary.read().await.maintainer_agent_id;
@@ -2164,6 +2183,8 @@ mod tests {
         }
 
         assert_eq!(vec![Some(42)], *ops.reviewed_prs.lock().await);
+        assert!(ops.deleted_agents.lock().await.is_empty());
+        reconcile_orphan_reviewers(&ops, project_id).await.unwrap();
         assert_eq!(
             vec![(reviewer_id, turn_id)],
             *ops.cancelled_turns.lock().await
@@ -2176,7 +2197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_worker_repairs_reviewer_that_becomes_stale_after_startup() {
+    async fn cleanup_repairs_reviewer_that_becomes_stale_after_worker_startup() {
         let project_id = Uuid::new_v4();
         let ops = FakeWorkerOps::new(project_id);
         let token = CancellationToken::new();
@@ -2212,6 +2233,8 @@ mod tests {
         }
 
         assert_eq!(vec![Some(42)], *ops.reviewed_prs.lock().await);
+        assert!(ops.deleted_agents.lock().await.is_empty());
+        reconcile_orphan_reviewers(&ops, project_id).await.unwrap();
         assert_eq!(vec![reviewer_id], *ops.deleted_agents.lock().await);
         token.cancel();
         worker_task.await.expect("worker task");
@@ -2265,7 +2288,7 @@ mod tests {
         job.active_run_id = Some(kept_run.id);
         ops.review_jobs.lock().await.push(job);
 
-        repair_project_review_ownership(&ops, project_id)
+        reconcile_orphan_reviewers(&ops, project_id)
             .await
             .expect("repair");
 
@@ -2329,7 +2352,7 @@ mod tests {
             .await
             .extend([queued.clone(), job.clone()]);
 
-        repair_project_review_ownership(&ops, project_id)
+        reconcile_orphan_reviewers(&ops, project_id)
             .await
             .expect("startup repair");
 
@@ -2356,7 +2379,7 @@ mod tests {
         let reviewer_id = reviewer.id;
         ops.set_auto_reviewers(vec![reviewer]).await;
 
-        repair_project_review_ownership(&ops, project_id)
+        reconcile_orphan_reviewers(&ops, project_id)
             .await
             .expect("startup repair");
 
@@ -2374,7 +2397,7 @@ mod tests {
         reviewer.runtime = None;
         ops.set_auto_reviewers(vec![reviewer]).await;
 
-        repair_project_review_ownership(&ops, project_id)
+        reconcile_orphan_reviewers(&ops, project_id)
             .await
             .expect("startup repair");
 
@@ -2385,7 +2408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_project_review_loop_deletes_active_reviewer_when_state_lost_reviewer_id() {
+    async fn cleanup_after_stop_deletes_orphan_when_state_lost_reviewer_id() {
         let project_id = Uuid::new_v4();
         let ops = FakeWorkerOps::new(project_id);
         let maintainer_agent_id = ops.project.summary.read().await.maintainer_agent_id;
@@ -2403,6 +2426,8 @@ mod tests {
         )])
         .await;
         super::stop_project_review_loop(ops.clone(), project_id).await;
+        assert!(ops.deleted_agents.lock().await.is_empty());
+        reconcile_orphan_reviewers(&ops, project_id).await.unwrap();
 
         assert_eq!(
             vec![(reviewer_id, turn_id)],
@@ -2412,7 +2437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_project_review_loop_preserves_reviewer_after_cleanup_failure() {
+    async fn cleanup_after_stop_preserves_reviewer_on_failure() {
         let project_id = Uuid::new_v4();
         let ops = FakeWorkerOps::new(project_id);
         let maintainer_agent_id = ops.project.summary.read().await.maintainer_agent_id;
@@ -2423,6 +2448,7 @@ mod tests {
         ops.push_delete_agent_error("docker rm -f failed").await;
 
         super::stop_project_review_loop(ops.clone(), project_id).await;
+        assert!(reconcile_orphan_reviewers(&ops, project_id).await.is_err());
 
         assert!(
             ops.deleted_agents.lock().await.is_empty(),

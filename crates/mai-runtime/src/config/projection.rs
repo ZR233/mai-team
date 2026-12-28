@@ -1,8 +1,5 @@
 //! 从 SDK 元数据显式投影公开字段。账号和模型请求配置始终留在运行边界。
 
-use any_agent::model::{
-    AccountAuthenticationMethod, AccountCatalogRegistry, AgentModelConfig, ModelDefinition,
-};
 use mai_protocol::{
     CredentialDescriptorDto, ModelCapabilitiesDto, ModelCatalogDescriptor, ModelDescriptor,
     ModelPriceTierDto, ModelPricingDto, ModelReasoningDescriptor, OutputTokenField,
@@ -11,18 +8,13 @@ use mai_protocol::{
     ProviderServiceCapabilitiesDescriptor, ProviderSummary, ProviderTransportProfile,
     ProvidersResponse, PublicProviderConfig,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use pl_model::config::{AccountAuthenticationMethod, AccountCatalogRegistry, AgentModelConfig};
+use pl_model::model::CatalogModel;
+use serde::Serialize;
 
 use crate::{Result, RuntimeError};
 
-// ModelType 由调用点推断，避免引用 SDK 的内部实现 crate。
-macro_rules! text_model_type {
-    () => {
-        serde_json::from_value(serde_json::json!("text")).expect("SDK 支持文本目录类型")
-    };
-}
-pub(super) use text_model_type;
+use pl_model::model::{MaxTokensField, ModelType, ProtocolModel, ResponsesMaxTokensField};
 
 pub fn provider_catalog_snapshot() -> Result<ProviderCatalogSnapshot> {
     let registry = AccountCatalogRegistry::builtin().map_err(|_| catalog_error())?;
@@ -68,7 +60,7 @@ pub fn provider_catalog_snapshot() -> Result<ProviderCatalogSnapshot> {
                 .zip(&upstream.models)
                 .map(|(model, facts)| {
                     let selectable = facts.type_support.iter().any(|support| {
-                        support.model_type == text_model_type!() && support.exclusions.is_empty()
+                        support.model_type == ModelType::Text && support.exclusions.is_empty()
                     });
                     describe_model(
                         model,
@@ -105,7 +97,7 @@ pub fn providers_response_from_models(models: &AgentModelConfig) -> Result<Provi
                 .map_err(|_| catalog_error())?
                 .iter()
                 .map(|entry| {
-                    let selectable = entry.type_support(text_model_type!()).exclusions.is_empty();
+                    let selectable = entry.type_support(ModelType::Text).exclusions.is_empty();
                     describe_model(
                         &entry.model,
                         ModelCatalogFacts {
@@ -117,17 +109,16 @@ pub fn providers_response_from_models(models: &AgentModelConfig) -> Result<Provi
                 })
                 .collect::<Result<_>>()?;
             let models_with_headers = account
-                .model_overrides()
+                .catalog
+                .models
                 .iter()
-                .filter(|model| {
+                .filter(|(_, model)| {
                     model
-                        .extra
-                        .get("binding")
-                        .and_then(|binding| binding.pointer("/request/headers"))
-                        .and_then(Value::as_object)
+                        .headers
+                        .as_ref()
                         .is_some_and(|headers| !headers.is_empty())
                 })
-                .map(|model| model.base.slug.clone())
+                .map(|(id, _)| id.clone())
                 .collect();
             let authentication = match account.authentication {
                 AccountAuthenticationMethod::ApiKey => ProviderAuthentication::ApiKey,
@@ -162,30 +153,34 @@ struct ModelCatalogFacts {
     context_window: Option<u64>,
 }
 
-fn describe_model(model: &ModelDefinition, facts: ModelCatalogFacts) -> Result<ModelDescriptor> {
-    // SDK 公开 ModelDefinition，但当前未导出其请求选项枚举；这里只读无密钥的协议选项。
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct WireOptions {
-        max_tokens_field: Option<OutputTokenField>,
-    }
-    let wire = serde_json::to_value(&model.extra.binding.request.protocol)
-        .and_then(serde_json::from_value::<WireOptions>)
-        .map_err(|_| catalog_error())?;
-    let caps = &model.extra.capabilities;
+fn describe_model(model: &CatalogModel, facts: ModelCatalogFacts) -> Result<ModelDescriptor> {
+    let output_field = match &model.spec.binding.request.protocol {
+        ProtocolModel::Responses(options) => Some(match options.max_tokens_field {
+            ResponsesMaxTokensField::Omit => OutputTokenField::Omit,
+            ResponsesMaxTokensField::MaxOutputTokens => OutputTokenField::MaxOutputTokens,
+            ResponsesMaxTokensField::MaxCompletionTokens => OutputTokenField::MaxCompletionTokens,
+            ResponsesMaxTokensField::MaxTokens => OutputTokenField::MaxTokens,
+        }),
+        ProtocolModel::ChatCompletions(options) => Some(match options.max_tokens_field {
+            MaxTokensField::MaxCompletionTokens => OutputTokenField::MaxCompletionTokens,
+            MaxTokensField::MaxTokens => OutputTokenField::MaxTokens,
+        }),
+        ProtocolModel::GeminiGenerateContent(_) => None,
+    };
+    let caps = &model.spec.capabilities;
     Ok(ModelDescriptor {
-        id: model.base.slug.clone(),
-        display_name: if model.base.display_name.is_empty() {
-            model.base.slug.clone()
+        id: model.spec.metadata.model_id.clone(),
+        display_name: if model.spec.metadata.display_name.is_empty() {
+            model.spec.metadata.model_id.clone()
         } else {
-            model.base.display_name.clone()
+            model.spec.metadata.display_name.clone()
         },
-        description: model.base.description.clone(),
+        description: model.spec.metadata.description.clone(),
         context_window: facts.context_window,
-        max_context_window: model.base.max_context_window,
-        max_output_tokens: model.extra.max_output_tokens,
+        max_context_window: model.spec.metadata.max_context_window,
+        max_output_tokens: model.spec.max_output_tokens,
         transport: transport_profile(model),
-        max_output_token_field: wire.max_tokens_field,
+        max_output_token_field: output_field,
         capabilities: ModelCapabilitiesDto {
             input: caps
                 .input
@@ -203,7 +198,11 @@ fn describe_model(model: &ModelDefinition, facts: ModelCatalogFacts) -> Result<M
             reasoning: caps.reasoning,
             web_search: caps.web_search,
             function_calling: caps.tools.function_calling,
-            parallel_tool_calls: model.base.supports_parallel_tool_calls.unwrap_or_default(),
+            parallel_tool_calls: model
+                .spec
+                .metadata
+                .supports_parallel_tool_calls
+                .unwrap_or_default(),
             custom_tools: caps.tools.custom_tools,
             freeform_tools: caps.tools.freeform_tools,
         },
@@ -211,16 +210,16 @@ fn describe_model(model: &ModelDefinition, facts: ModelCatalogFacts) -> Result<M
             .effort_parameter()
             .map(|parameter| ModelReasoningDescriptor {
                 default: model.default_effort(),
-                label: parameter.label,
-                candidates: parameter.candidates,
+                label: parameter.label.clone(),
+                candidates: parameter.candidates.clone(),
             }),
         enabled: facts.enabled,
         selectable_for_text: facts.enabled && facts.supports_text,
         pricing: model
-            .extra
+            .rates
             .account_pricing_source
             .as_ref()
-            .and_then(|source| model.extra.pricing.catalog_pricing(source).ok().flatten())
+            .and_then(|source| model.rates.pricing.catalog_pricing(source).ok().flatten())
             .and_then(|pricing| {
                 Some(ModelPricingDto {
                     currency: pricing.currency.to_string(),
@@ -255,8 +254,8 @@ fn wire_label(value: impl Serialize) -> Result<String> {
         .ok_or_else(catalog_error)
 }
 
-pub fn transport_profile(model: &ModelDefinition) -> ProviderTransportProfile {
-    let transport = &model.extra.binding.transport;
+pub fn transport_profile(model: &CatalogModel) -> ProviderTransportProfile {
+    let transport = &model.spec.binding.transport();
     ProviderTransportProfile {
         protocol: transport.protocol.label().into(),
         supported_connection_modes: transport

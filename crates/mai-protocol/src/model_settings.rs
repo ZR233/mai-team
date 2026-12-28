@@ -53,8 +53,6 @@ pub struct CustomProviderCatalog {
 pub struct CustomModelDeclaration {
     pub id: String,
     #[serde(default)]
-    pub metadata: BTreeMap<String, Value>,
-    #[serde(default)]
     pub options: BTreeMap<String, Value>,
 }
 

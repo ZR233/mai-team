@@ -387,6 +387,31 @@ impl ReferenceLeaseRegistry {
         Ok(Some(previous.generation()))
     }
 
+    /// 仅供退役 Agent 的完整物理删除使用。调用者必须已阻止新准入，按给定容器 ID
+    /// 和 Agent 归属删除全部环境与 sidecar，确认不存在后才可返回成功。
+    /// 排空错误仍阻止普通发布和移除。这里先等登记任务全部结束，再用实际删除结果
+    /// 确认资源已回收。删除失败或被取消时保留原撤销代，不允许新发布越过它。
+    pub async fn delete_environment<E, F>(
+        &self,
+        agent_id: AgentId,
+        delete: impl FnOnce(Option<String>) -> F,
+    ) -> std::result::Result<(), E>
+    where
+        F: Future<Output = std::result::Result<(), E>>,
+    {
+        let change = self.change_gate(agent_id).await;
+        let _change = change.lock().await;
+        let current = self.leases.read().await.get(&agent_id).cloned();
+        if let Some(lease) = &current
+            && let Err(error) = lease.revoke_and_drain().await
+        {
+            tracing::warn!(%agent_id,generation=%lease.generation(),%error,"环境清理未确认，等待整套容器删除结果");
+        }
+        delete(current.map(|lease| lease.container_id().to_owned())).await?;
+        self.leases.write().await.remove(&agent_id);
+        Ok(())
+    }
+
     /// 该 Agent 当前登记的 generation。
     pub async fn current_generation(&self, agent_id: AgentId) -> Option<Uuid> {
         let leases = self.leases.read().await;
@@ -799,6 +824,26 @@ mod tests {
             registry.current_generation(agent_id).await
         );
         assert!(first.is_revoked(), "失败代的租约保持撤销");
+
+        let failed = registry
+            .delete_environment(agent_id, |id| async move {
+                assert_eq!(Some("container-1"), id.as_deref());
+                Err("Docker 不可用")
+            })
+            .await;
+        assert_eq!(
+            (Err("Docker 不可用"), Some(generation)),
+            (failed, registry.current_generation(agent_id).await)
+        );
+        registry
+            .delete_environment(agent_id, |id| async move {
+                assert_eq!(Some("container-1"), id.as_deref());
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(None, registry.current_generation(agent_id).await);
+        assert!(first.is_revoked());
     }
 
     #[tokio::test]
