@@ -4,6 +4,7 @@ use serde_json::Value;
 
 pub(crate) const GITHUB_API_REQUEST_DESCRIPTION: &str = "通过托管 gh sidecar 调用当前 Mai 项目的 GitHub REST API。\
      可用于提交 PR Review、发送 Issue 评论、管理标签以及其他 GitHub 读写操作。\n\n\
+     GET 查询参数写在 `path` 中，不传 `query`。`fields` 只接受顶层字段名数组，不接受逗号分隔字符串、嵌套路径或 jq 表达式。例如：`{\"method\":\"GET\",\"path\":\"/repos/OWNER/REPO/pulls/PR/reviews?per_page=100\",\"fields\":[\"id\",\"state\",\"commit_id\"]}`。\n\n\
      返回的 `output` 是有界文本预览，不保证是完整 JSON。先检查 `outputArtifacts`：非空时，完整响应在附件中，禁止直接 `json.decode(output)` 或把预览当原始 JSON 交给脚本。优先用分页及 `fields` 缩小响应；需要完整 JSON 时，以附件回执的 `call_id` 调用 `read_tool_artifact`、使用 `range=bytes`，按 `nextStartByte` 读取并解码 base64，完整拼接后才解析 JSON。\n\n\
      审查代理的请求面向项目基线仓库 `OWNER/REPO`。审查代理调用 GET `/search/issues`、`/search/code` 或 `/search/commits` 时，不要在 `q` 中写 `repo:`，工具会自动注入项目仓库（例如 `/search/issues?q=is%3Apr+is%3Aopen`）；词项之间使用 `+` 或 `%20` 分隔，不同检索方案请分多次请求。\
      读取 CI 注解请访问 `/repos/OWNER/REPO/check-runs/CHECK_RUN_ID/annotations`（check run ID 可从 `/repos/OWNER/REPO/commits/HEAD_SHA/check-runs` 获取）。\
@@ -23,6 +24,19 @@ fn github_api_request_description_uses_the_project_repository() {
     assert!(description.contains("/repos/rcore-os/tgoskits/actions/jobs/JOB_ID/logs"));
     assert!(description.contains("`steps[].conclusion`"));
     assert!(description.contains("/search/issues?q=is%3Apr+is%3Aopen"));
+    let example = description
+        .split('`')
+        .find(|part| part.starts_with(r#"{"method":"GET""#))
+        .unwrap();
+    let request: GithubApiRequest = serde_json::from_str(example).unwrap();
+    pretty_assertions::assert_eq!(
+        (request.method, request.path.as_str(), request.fields),
+        (
+            GithubHttpMethod::Get,
+            "/repos/rcore-os/tgoskits/pulls/PR/reviews?per_page=100",
+            vec!["id".to_owned(), "state".to_owned(), "commit_id".to_owned()],
+        )
+    );
     assert!(description.contains("\"body\":{\"event\":\"COMMENT\",\"body\":"));
     assert!(description.contains("先检查 `outputArtifacts`"));
     assert!(description.contains("禁止直接 `json.decode(output)`"));

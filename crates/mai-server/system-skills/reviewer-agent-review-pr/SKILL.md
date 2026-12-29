@@ -123,7 +123,7 @@ Mai 的初始消息会明确指定目标 Pull Request，只审查该 PR。若未
 
 不要扫描其他 PR、不要替换目标 PR，也不要因为草稿状态、作者身份、已有审查或 CI 状态跳过目标 PR，这些信息仅作为审查上下文。
 
-实务提示：在 `run_code` 中使用已校验的 head 调用 `tools.github_api_request({method="GET", path="/repos/OWNER/REPO/commits/HEAD_SHA/check-runs"})`。许多 PR 即使已有 check runs，其 `mergeable_state` 仍可能是 `"unknown"`；不要把 `mergeable_state == "unknown"` 误判为 CI 通过，应以真实 check runs 为准。
+在 `run_code` 中用已校验的 head 查询 CI，例如 `tools.github_api_request({method="GET", path="/repos/OWNER/REPO/commits/HEAD_SHA/check-runs?per_page=100", fields={"total_count","check_runs"}})`。分页参数写入 `path`，不另传 `query`；`fields` 是顶层字段名数组，不是字符串或 jq 表达式。对照 `total_count` 按需翻页，不能把 `mergeable_state == "unknown"` 当成 CI 通过。
 
 做出决定前务必阅读历史审查评论与 PR 评论，逐一核查此前具有可操作性的意见在技术上是否合理、当前 PR 版本是否已修复，以及尚未解决的合理意见是否仍需阻塞或在审查正文中说明。
 
