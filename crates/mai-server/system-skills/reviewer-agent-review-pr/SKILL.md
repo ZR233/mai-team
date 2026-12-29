@@ -127,6 +127,10 @@ Mai 的初始消息会明确指定目标 Pull Request，只审查该 PR。若未
 
 在 `run_code` 中用已校验的 head 查询 CI，例如 `tools.github_api_request({method="GET", path="/repos/OWNER/REPO/commits/HEAD_SHA/check-runs?per_page=100", fields={"total_count","check_runs"}})`。分页参数写入 `path`，不另传 `query`；`fields` 是顶层字段名数组，不是字符串或 jq 表达式。对照 `total_count` 按需翻页，不能把 `mergeable_state == "unknown"` 当成 CI 通过。
 
+Lua 的 `{}` 是空对象，不是数组。不筛选字段时省略 `fields`，没有行内评论时省略 `body.comments`。
+
+同一次运行中已结束的同一任务、同一步骤日志只下载一次。若有附件，保留 `outputArtifacts` 中的回执 `receipt`，在本次审查中复用。优先在一次分页中同时核对失败特征、实际命令和通过标记，记录命中行号。用 `tools.read_tool_artifact{callId=receipt.call_id, range="lines", offset=1, limit=500}` 读取首页，后续 `offset` 使用 `nextStartLine`，末页没有该字段就停止。复查已知位置时直接从目标行读；新提交或重跑必须重新取证。
+
 做出决定前务必阅读历史审查评论与 PR 评论，逐一核查此前具有可操作性的意见在技术上是否合理、当前 PR 版本是否已修复，以及尚未解决的合理意见是否仍需阻塞或在审查正文中说明。
 
 提交前检查 CI 状态与 check runs。若 CI 失败，深入查看失败任务以判断该失败是否由本 PR 引起；由本 PR 导致的当前 CI 失败不得批准（APPROVE），而应请求修改（REQUEST_CHANGES）或在评论中说明失败上下文。

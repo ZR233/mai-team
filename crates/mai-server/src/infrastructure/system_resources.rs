@@ -233,6 +233,10 @@ mod tests {
         assert!(startup.contains("本文是 Mai 内置流程，不是项目审查入口"));
         assert!(startup.contains("用 `api` 查询 `skills_list` 和 `skill_view`"));
         assert!(!startup.contains("tools.github_api_request"));
+        assert!(contents.contains("没有行内评论时省略 `body.comments`"));
+        assert!(contents.contains("同一步骤日志只下载一次"));
+        assert!(contents.contains(r#"range="lines", offset=1, limit=500"#));
+        assert!(contents.contains("新提交或重跑必须重新取证"));
         assert!(contents.contains("遵循 Review 模式的必读入口和按需补读规则"));
         assert!(contents.contains("项目 Skill 只来自 `/project/repo`"));
         assert!(contents.contains("基线规则的来源、条款要点"));
