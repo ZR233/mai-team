@@ -55,8 +55,8 @@ pub(crate) fn build_instructions(system_prompt: Option<&str>, mcp_tools: &[McpTo
     instructions
 }
 
-pub(crate) fn container_skill_dir(skill: &mai_protocol::SkillMetadata) -> PathBuf {
-    let scope = match skill.scope {
+pub(crate) fn container_skill_dir(scope: SkillScope, name: &str) -> PathBuf {
+    let scope = match scope {
         SkillScope::System => "system",
         SkillScope::Project => "project",
         SkillScope::Repo => "repo",
@@ -64,7 +64,7 @@ pub(crate) fn container_skill_dir(skill: &mai_protocol::SkillMetadata) -> PathBu
     };
     PathBuf::from(CONTAINER_SKILLS_ROOT)
         .join(scope)
-        .join(safe_container_skill_segment(&skill.name))
+        .join(safe_container_skill_segment(name))
 }
 
 fn safe_container_skill_segment(value: &str) -> String {
@@ -85,7 +85,6 @@ fn safe_container_skill_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mai_protocol::SkillMetadata;
 
     #[test]
     fn base_instructions_only_describe_environment_neutral_workspace_tools() {
@@ -139,21 +138,8 @@ mod tests {
 
     #[test]
     fn container_skill_dir_uses_temp_root_outside_workspace() {
-        let skill = SkillMetadata {
-            name: "demo".to_string(),
-            description: "Demo skill".to_string(),
-            short_description: None,
-            path: PathBuf::from("/tmp/system/demo/SKILL.md"),
-            source_path: None,
-            scope: SkillScope::System,
-            enabled: true,
-            interface: None,
-            dependencies: None,
-            policy: None,
-        };
-
         assert_eq!(
-            container_skill_dir(&skill),
+            container_skill_dir(SkillScope::System, "demo"),
             PathBuf::from("/tmp/.mai-team/skills/system/demo")
         );
     }

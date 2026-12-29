@@ -3,13 +3,16 @@
 use std::sync::Arc;
 
 use any_agent::tool::opaque::Registration;
+use mai_protocol::{AgentRole, AgentSummary};
 use mai_references::AgentEnvironmentLease;
 use pl_model::config::ResolvedModelRoute;
+use pl_tool::skill::FrozenSkillCatalog;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MaiConfig;
 use crate::mcp::ContainerMcpRuntime;
-use crate::skills::FrozenSkillCatalog;
+use crate::projects;
+use crate::runtime_skills::review_run_skills_cache_dir;
 use crate::state::AgentRecord;
 use crate::tools::git::native_git_tool_runtime;
 use crate::turn::{product_tools::MaiProductTools, tool_sets::control_registrations};
@@ -79,10 +82,14 @@ pub(crate) async fn assemble_thread_tools(
     {
         registrations.extend(git.registrations(workspace.access(), &summary)?);
     }
-    let skill_catalog = skill_catalog(&runtime, &agent, lease.container_id(), &config).await?;
-    if let Some(catalog) = &skill_catalog {
-        registrations.extend(crate::skills::skill_registrations(catalog)?);
-    }
+    let skill_catalog = assemble_skills(
+        &runtime,
+        &summary,
+        lease.container_id(),
+        &config,
+        &mut registrations,
+    )
+    .await?;
     let mcp = tool_mcp::registrations(&runtime, &mcp).await?;
     registrations.extend(mcp.registrations);
     registrations.extend(
@@ -110,35 +117,57 @@ pub(crate) async fn assemble_thread_tools(
 
 /// 冻结本 Thread 唯一的 Skill 目录。
 ///
-/// Skill 目录按 Agent 的 project/review 来源选择，并在项目 skill 读锁内一次性冻结；
-/// `config.skills.enabled` 为 false 时不挂载 Skill 工具（这是配置决定，不是缺失能力）。
-async fn skill_catalog(
-    runtime: &Arc<AgentRuntime>,
-    agent: &Arc<AgentRecord>,
+/// Review 必须在工具发布前校验，包括全局关闭而没有执行目录的情况。
+async fn assemble_skills(
+    runtime: &AgentRuntime,
+    summary: &AgentSummary,
     container_id: &str,
     config: &MaiConfig,
+    registrations: &mut Vec<Registration>,
 ) -> Result<Option<Arc<FrozenSkillCatalog>>> {
+    let review_cache = summary
+        .review_run_id
+        .map(|run_id| review_run_skills_cache_dir(&runtime.cache_root, run_id));
     if !config.skills.enabled {
+        if let Some(cache) = review_cache.as_deref() {
+            projects::review::skill_policy::validate_catalog(cache, None)?;
+        }
         return Ok(None);
     }
-    if let Err(error) = runtime.refresh_project_skills_for_agent(agent).await {
-        tracing::warn!(error = %error, "failed to refresh project skills before Thread assembly");
-    }
+
+    let snapshot = match (review_cache.as_ref(), summary.project_id) {
+        (None, Some(project_id)) => {
+            if summary.role != Some(AgentRole::Reviewer)
+                && let Err(error) = runtime
+                    .refresh_project_skills_from_project_sidecar_if_ready(project_id)
+                    .await
+            {
+                tracing::warn!(%error, "failed to refresh project skills before Thread assembly");
+            }
+            Some(runtime.snapshot_project_skills(project_id).await?)
+        }
+        (None, None) | (Some(_), _) => None,
+    };
+    let roots = review_cache
+        .as_deref()
+        .or_else(|| snapshot.as_ref().map(tempfile::TempDir::path))
+        .map(projects::skills::roots)
+        .unwrap_or_default();
     let request = runtime.deps.store.load_skills_config().await?;
-    let service = runtime.skill_catalog_for_agent(agent).await?;
-    let guard = runtime.project_skill_read_guard(agent).await;
-    let catalog = service
+    let catalog = runtime
+        .deps
+        .skills
+        .clone_with_extra_roots(roots)
         .discover(&request, &config.skills, CancellationToken::new())
         .await?;
-    drop(guard);
-    let mut projected = service.project(&catalog, &request, &config.skills);
-    if let Some(project_id) = agent.summary.read().await.project_id {
-        runtime
-            .apply_project_skill_source_paths_for_agent(agent, project_id, &mut projected)
-            .await;
+    if let Some(cache) = review_cache.as_deref() {
+        projects::review::skill_policy::validate_catalog(cache, Some(catalog.as_ref()))?;
     }
-    runtime
-        .sync_agent_skills_to_container(container_id, &projected)
+    let mounts = runtime
+        .sync_agent_skills_to_container(container_id, &catalog)
         .await?;
+    registrations.extend(crate::skills::skill_registrations(
+        &catalog, mounts, snapshot,
+    )?);
     Ok(Some(catalog))
 }

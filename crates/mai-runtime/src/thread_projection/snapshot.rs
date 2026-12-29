@@ -3,7 +3,6 @@
 //! 所有输入都是 PL core 的 typed 事实；产品元数据（Mode、工作区、标题、角色）来自 mai。任何
 //! core 事实都无法投影时返回 [`ProjectionError`]，不填占位值，也不从错误文本推断类别。
 
-use any_agent::context::ContextSource;
 use any_agent::thread::{
     ThreadLifecycle, ThreadSnapshot as CoreThreadSnapshot, TurnState as CoreTurnState,
     UsageSummary,
@@ -22,6 +21,7 @@ use mai_protocol::{
     RuntimeUsageSnapshot, ThreadModeId, ThreadStorageExecution, ThreadStorageState,
     ThreadWorkspaceMode, UserQuestion,
 };
+use pl_tool::skill::{SKILL_VIEW_EXTENSION_FORMAT, saved_skill_document};
 
 use super::{ProjectionError, turns::project_active_turn};
 
@@ -91,7 +91,7 @@ pub(crate) fn project_snapshot(
             state,
             updated_at,
             metadata.active_mcp_servers,
-        )?),
+        )),
         activity,
         storage,
     })
@@ -256,49 +256,23 @@ pub(crate) fn storage_state(persistence: &PersistenceState) -> ThreadStorageStat
 /// attempts 重新聚合，热读、重连与冷读会互相不一致。产品模型路由（provider/model）属于 mai 配
 /// 置，见 [`AgentSummary`]，这里不复制成 PL route 快照、也不伪造 route revision，因此
 /// `model_route` 保持 `None`。
-pub(crate) fn project_runtime(
+pub(super) fn project_runtime(
     thread_id: &str,
     state: &CoreThreadSnapshot,
     updated_at: i64,
     active_mcp_servers: Option<&[String]>,
-) -> Result<ThreadRuntimeSnapshot, ProjectionError> {
+) -> ThreadRuntimeSnapshot {
     let summary: &UsageSummary = &state.usage_summary;
-    let mut active_skills = state
+    // 扩展提交才是活跃状态凭据。旧版或损坏的回执不得激活技能，也不阻断其他投影。
+    let active_skills = state
         .extensions
         .values()
-        .filter(|record| record.payload.format() == "pl.tool.skill-view")
-        .map(|record| {
-            crate::skills::saved_skill_name(&record.payload)
-                .map_err(|error| ProjectionError::Skill(error.to_string()))
-        })
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-    // 新的读取使用 SDK 持久化的工具结果，旧扩展仍用于恢复已有会话的状态。
-    active_skills.extend(state.context.records.iter().filter_map(|record| {
-        if matches!(&record.source, ContextSource::ToolResult { tool_id, .. } if tool_id == "skill_view") {
-            record.tool_data.as_value().and_then(crate::skills::viewed_skill_name).map(str::to_owned)
-        } else {
-            None
-        }
-    }));
-    // Lua `run_code` 内嵌调用的 `skill_view` 记录在已完成的 `state.tasks` 中，一并汇总。
-    active_skills.extend(state.tasks.values().filter_map(|task| {
-        if task.tool_id != "skill_view"
-            || task.status != any_agent::thread::task::TaskStatus::Succeeded
-        {
-            return None;
-        }
-        let args = task.invocation.as_ref()?.arguments.content();
-        let decoded = serde_json::from_str::<serde_json::Value>(args).ok()?;
-        decoded
-            .get("name")
-            .or_else(|| decoded.get("skill"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-    }));
+        .filter(|record| record.payload.format() == SKILL_VIEW_EXTENSION_FORMAT)
+        .filter_map(|record| saved_skill_document(&record.payload).ok().flatten())
+        .map(|skill| skill.name)
+        .collect::<std::collections::BTreeSet<_>>();
     let usage = project_usage_snapshot(summary, updated_at);
-    Ok(ThreadRuntimeSnapshot {
+    ThreadRuntimeSnapshot {
         live_usage: None,
         thread_id: thread_id.to_owned(),
         model_route: None,
@@ -339,7 +313,7 @@ pub(crate) fn project_runtime(
         mcp_health: None,
         workflow: None,
         updated_at,
-    })
+    }
 }
 
 /// 投影 Thread 当前仍未决、需要产品回答的 interaction。
@@ -481,7 +455,7 @@ struct LegacyPricingProjection {
 
 #[cfg(test)]
 mod tests {
-    use any_agent::context::OpaquePayload;
+    use any_agent::context::{ContextSource, OpaquePayload};
     use any_agent::thread::extensions::ExtensionRecord;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -546,42 +520,32 @@ mod tests {
     }
 
     #[test]
-    fn runtime_projects_active_skills_and_frozen_mcp_servers() {
+    fn runtime_does_not_promote_legacy_skill_history_to_current_activation() {
         let payload = OpaquePayload::new(
-            "pl.tool.skill-view",
+            SKILL_VIEW_EXTENSION_FORMAT,
             1,
             json!({
                 "success": true,
                 "skill": {
-                    "name": "rust-code-quality",
-                    "description": "Rust review rules",
-                    "category": null,
-                    "platforms": [],
+                    "name": "legacy-review",
+                    "description": "Legacy review receipt",
                     "source": "project",
-                    "providerId": "mai-filesystem-skills",
-                    "invocation": {
-                        "modelInvocable": true,
-                        "userInvocable": true
-                    },
-                    "resourceBase": {
-                        "kind": "directory",
-                        "path": "/project/repo/.agents/skills/rust-code-quality"
-                    }
+                    "providerId": "mai-filesystem-skills"
                 },
                 "filePath": "SKILL.md",
                 "resourceBase": {
                     "kind": "directory",
-                    "path": "/project/repo/.agents/skills/rust-code-quality"
+                    "path": "/tmp/.mai-team/skills/project/legacy-review"
                 },
-                "resourceHint": "Use filePath to read support resources on demand.",
-                "content": "Review Rust code."
+                "resourceHint": "Legacy model-facing location",
+                "content": "Legacy body"
             })
             .to_string(),
         )
-        .expect("valid typed Skill receipt");
+        .expect("旧版扩展仍可保存在 Thread 中");
         let mut state = CoreThreadSnapshot::default();
         state.extensions.insert(
-            "pl.tool.skill-view:rust-code-quality".to_owned(),
+            "pl.tool.skill-view:legacy-review".to_owned(),
             ExtensionRecord {
                 revision: 7,
                 payload,
@@ -610,13 +574,9 @@ mod tests {
             &state,
             1_700_000_000,
             Some(&["zhipu_search".to_string()]),
-        )
-        .expect("project runtime with current and saved Skill receipts");
-
-        assert_eq!(
-            runtime.active_skills,
-            vec!["project-review", "rust-code-quality"]
         );
+
+        assert!(runtime.active_skills.is_empty());
         assert_eq!(
             runtime.active_mcp_servers,
             Some(vec!["zhipu_search".into()])

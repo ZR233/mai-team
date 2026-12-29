@@ -26,6 +26,8 @@ pub(crate) struct ReviewManifestSnapshot {
     pub(crate) changed_files_hash: String,
     pub(crate) constraint_sources: Vec<ReviewConstraintSource>,
     pub(crate) skill_sources: Vec<String>,
+    #[serde(rename = "requiredSkills")]
+    pub(crate) required_skills: Vec<String>,
     pub(crate) github: ReviewGithubSummary,
 }
 
@@ -179,6 +181,18 @@ impl Drop for ProjectReviewContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_manifest_exposes_frozen_required_skills() {
+        let manifest = ReviewManifestSnapshot {
+            required_skills: vec!["project-review".into(), "checks".into()],
+            ..Default::default()
+        };
+        pretty_assertions::assert_eq!(
+            serde_json::to_value(manifest).unwrap()["requiredSkills"],
+            serde_json::json!(["project-review", "checks"])
+        );
+    }
 
     #[test]
     fn reviewer_context_owns_and_removes_its_snapshot_directory() {

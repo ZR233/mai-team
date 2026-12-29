@@ -208,11 +208,32 @@ Reviewer 是普通 project agent，但生命周期绑定 Job，而不是单次 R
 - Thread 丢失或损坏是永久失败，不以空 Thread 静默重审。
 - 只有 Job 进入 `Succeeded`、`Failed`、`Cancelled` 或 `Superseded` 后才删除 Reviewer、live Thread、上下文和工作区；终态清理也使用 marker 找回尚未写入 Job 的 Reviewer，timeline 只保留在 Run 的不可变 `ThreadTurnHistory` 归档中。
 
-Review 上下文中的项目 Skill 从同一只读仓库快照生成。Mai 一次导出
-`.claude/skills`、`.agents/skills` 和 `skills` 的仓库相对布局，再将仓库内相对
-symlink 实体化为普通目录和文件；绝对、越界、悬空或循环链接立即失败。交给 PL 的
-每个 Skill 根都不含 symlink，根顺序与同名 Skill 选择继续由 PL 的原生 catalog
-规则负责，Mai 不建立第二套名称注册或运行时过滤逻辑。
+### 项目审查入口与按需阅读
+
+Review 从本 Job 配置分支的只读基线 `/project/repo` 导出 `.agents/skills/`，包含入口声明、
+正文和参考资料。仓库内相对链接会实体化；绝对、越界、悬空或循环链接导致准备失败。
+`/workspace/repo` 中的 PR 修改只作为审查对象，不能改变本次规则。普通项目缓存刷新也不能改变本次来源。
+
+希望强制执行项目审查流程时，在基线提交 `.agents/skills/mai-review.json`：
+
+```json
+{"requiredSkills":["project-review"]}
+```
+
+将短入口放在 `.agents/skills/project-review/SKILL.md`，使用同名 `name`。在入口中描述必要证据、
+风险分级、允许的外部操作和补读条件。例如，只有调用链无法判断锁的释放责任时才要求
+`skill_view` 读取 `project-review` 的 `references/locking.md`。入口可以进一步限制操作，不能扩大产品授权。
+没有声明或数组为空时，没有额外的机器必读项，基线项目指令仍有效。不能从变更语言、技能简介或相邻技能推断必读项。
+
+Mai 选择可信来源、管理快照和容器挂载。普通线程与 Review 都使用 Anywork 的注册表、同名选择、
+调用权限、列表与查看工具。Review 将必读名称随冻结审查清单交付，按完整目录校验，不依赖列表首屏。
+声明错误、必读项缺失、歧义、禁用或无法调用时报告来源与原因，不让其他来源的同名技能代替。
+
+初始化发现台账后查看技能清单，先读必读入口，再检查补丁、调用链、CI 和已有证据，按缺口补读。
+只有本次审查线程成功读取可信项目主文档的记录才满足入口要求；列目录、读参考、直接读文件和模型自述均不算。
+参考文件按路径保留工具记录，不覆盖正文激活。GitHub 写入前再次核对，缺少凭据时先补读；
+恢复后不能确认也不得放行。必读内容无法取得时明确报告失败，不提交结论。技能激活不替代问题定位、
+影响举证、判级、台账对账、CI 核验或提交回执。
 
 PL v2 的 schema 31→32 升级是一次明确例外：部署窗口先正常取消并清理所有 Review Agent，完整
 v1 数据库离线归档，在线库不转换旧 Thread/Timeline。升级健康后按最新 PR head 为被取消目标建立

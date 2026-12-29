@@ -155,6 +155,19 @@ pub(crate) fn refresh_cache_dir(cache_dir: &Path, sources: &[ProjectSkillSourceD
     Ok(())
 }
 
+/// 普通项目刷新只覆盖共享缓存；持有读锁的调用方把当前版本复制到独占目录。
+pub(crate) fn snapshot_cache_dir(cache_dir: &Path, snapshot: &Path) -> Result<()> {
+    for (_, name) in PROJECT_SKILL_CANDIDATE_DIRS {
+        let source = cache_dir.join(name);
+        match fs::symlink_metadata(&source) {
+            Ok(_) => materialize_project_source(&source, &snapshot.join(name), cache_dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn materialize_project_source(source: &Path, target: &Path, repository_root: &Path) -> Result<()> {
     let repository_root = fs::canonicalize(repository_root).map_err(|error| {
         RuntimeError::InvalidInput(format!(

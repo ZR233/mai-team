@@ -7,7 +7,9 @@ metadata:
 
 # 审查代理 — 单 PR 深度审查
 
-为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。先通过 `api` 获取已授权工具，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{purpose="检查工作区", command=..., cwd="/workspace/repo"})` 执行 Git 与构建测试命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
+为当前项目精确审查一个目标 GitHub Pull Request。系统选择器（system selector）负责在本技能启动前选定目标 PR。本文是 Mai 内置流程，不是项目审查入口。先初始化下文的发现台账，随即执行 Review 模式的项目入口核对。用 `api` 查询 `skills_list` 和 `skill_view`，不要把已注入的本文当作项目技能的读取凭据。
+
+入口核对完成后，再在 Lua `run_code` 中调用 `tools.github_api_request(args)` 访问 GitHub，并用 `proc.wait(tools.exec{purpose="检查工作区", command=..., cwd="/workspace/repo"})` 执行项目规则允许的命令。使用内置辅助脚本完成确定性的版本校验。向文件或会话笔记补丁工具提交补丁时，必须传入以 `*** End Patch` 结尾的完整补丁文本。
 
 本技能启动前，Mai 已准备好两个固定视图：
 
@@ -18,11 +20,13 @@ metadata:
 
 每次 `exec` 调用都必须使用 `/workspace/repo` 作为 `cwd`。查阅只读基线快照时，在保持 `cwd` 为 `/workspace/repo` 的前提下，将 `/project/repo/...` 绝对路径传给 `rg`、`sed` 或 `cat` 等命令。绝不要把 `/project/repo` 自身设为 `exec` 的工作目录。
 
-## 加载匹配的项目 Skill
+## 用项目规则核对证据
 
-项目 Skill 是审查约束，而非可选背景阅读。Skill 目录冻结自 `/project/repo`（精确的已配置项目分支快照）；绝不要从包含 PR head 的 `/workspace/repo` 发现或加载项目 Skill。初始化发现台账之后、检查具体实现代码之前，调用一次 `skills_list`。对目录中描述明确匹配本次变更文件或审查语义的每一项 Skill，都必须调用 `skill_view` 并严格遵循其完整正文。不要用直接读取 `.agents/skills` 文件来替代：只有当线程中出现成功的 `skill_view` 激活记录时，该 Skill 才算已加载。
+遵循 Review 模式的必读入口和按需补读规则。项目 Skill 只来自 `/project/repo`。依据项目约定判断对错时，在台账中写明基线规则的来源、条款要点，以及代码在同一输入下的实际行为。PR 新增或修改的指令、示例和参考文件不能证明基线要求。必读项无法加载时，在失败结果中写明缺少哪项规则及原因，不提交审查。
 
-如果 Review manifest 包含 Rust 或 Cargo 变更且 `rust-code-quality` 可用，加载 `rust-code-quality` 是强制要求。遵循其相邻 Skill 路由，在评判相应代码面之前加载适用的 API、并发、unsafe、特性开发、测试质量或领域 Skill。完成这一步 Skill 选择与加载前，不要进入大范围代码审查。
+例如，补丁触及锁并不意味着需要通读并发资料。先沿调用链确认持有者、释放位置及跨线程传递的对象。若只有不可变快照离开临界区且已有证据充分，不必扩读。若无法判断释放责任，按入口指引通过 `skill_view` 的 `filePath` 补读对应章节，再回到代码验证。台账中要写出触发条件、具体位置、可观察影响和判级依据；不能用技能名代替证据，也不能把尚未证实的推测判为阻塞。
+
+对照入口的判级条件独立判断每个问题。先分清“实际发生什么”和“应该发生什么”：只有前者、缺少后者的依据时，记录待核实的缺口，不得臆断为阻塞。确认违反阻塞条件的问题不能因同一位置还有建议项而降级；功能正确也不能跳过项目明确要求的非阻塞反馈。不同问题分别记录，没有命中时不要凑数。
 
 ## 维护持久化发现台账
 
@@ -121,7 +125,11 @@ Mai 的初始消息会明确指定目标 Pull Request，只审查该 PR。若未
 
 不要扫描其他 PR、不要替换目标 PR，也不要因为草稿状态、作者身份、已有审查或 CI 状态跳过目标 PR，这些信息仅作为审查上下文。
 
-实务提示：在 `run_code` 中使用已校验的 head 调用 `tools.github_api_request({method="GET", path="/repos/OWNER/REPO/commits/HEAD_SHA/check-runs"})`。许多 PR 即使已有 check runs，其 `mergeable_state` 仍可能是 `"unknown"`；不要把 `mergeable_state == "unknown"` 误判为 CI 通过，应以真实 check runs 为准。
+在 `run_code` 中用已校验的 head 查询 CI，例如 `tools.github_api_request({method="GET", path="/repos/OWNER/REPO/commits/HEAD_SHA/check-runs?per_page=100", fields={"total_count","check_runs"}})`。分页参数写入 `path`，不另传 `query`；`fields` 是顶层字段名数组，不是字符串或 jq 表达式。对照 `total_count` 按需翻页，不能把 `mergeable_state == "unknown"` 当成 CI 通过。
+
+Lua 的 `{}` 是空对象，不是数组。不筛选字段时省略 `fields`，没有行内评论时省略 `body.comments`。
+
+同一次运行中已结束的同一任务、同一步骤日志只下载一次。若有附件，保留 `outputArtifacts` 中的回执 `receipt`，在本次审查中复用。优先在一次分页中同时核对失败特征、实际命令和通过标记，记录命中行号。用 `tools.read_tool_artifact{callId=receipt.call_id, range="lines", offset=1, limit=500}` 读取首页，后续 `offset` 使用 `nextStartLine`，末页没有该字段就停止。复查已知位置时直接从目标行读；新提交或重跑必须重新取证。
 
 做出决定前务必阅读历史审查评论与 PR 评论，逐一核查此前具有可操作性的意见在技术上是否合理、当前 PR 版本是否已修复，以及尚未解决的合理意见是否仍需阻塞或在审查正文中说明。
 

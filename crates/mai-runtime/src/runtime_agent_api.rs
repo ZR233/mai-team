@@ -114,7 +114,17 @@ impl AgentRuntime {
         let catalog = agent.skill_catalog.read().await.clone();
         match catalog {
             Some(catalog) => {
-                if let Some(instruction) = catalog.user_instruction(&message, &skill_mentions) {
+                // 此时 canonical Turn 尚未创建。仅把用户已选正文加入输入，不将接受前的
+                // 加载结果当作本 Thread 已提交的 Skill 激活。
+                let loaded = catalog
+                    .load_user_invocations_with_selections(
+                        &message,
+                        &skill_mentions,
+                        &input.id,
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await?;
+                if let Some(instruction) = loaded.instruction {
                     input
                         .context
                         .push(any_agent::context::ContextContent::Text {

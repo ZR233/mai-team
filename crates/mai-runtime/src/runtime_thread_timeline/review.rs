@@ -89,9 +89,8 @@ impl ReviewTimeline {
                 ReviewData::Unavailable,
             ),
             ReviewTimelineBinding::Live { signal_thread_id } => {
-                let identity =
-                    crate::projects::review::identity::ReviewTurnIdentity::from_run(run)
-                        .expect("绑定已检查");
+                let identity = crate::projects::review::identity::ReviewTurnIdentity::from_run(run)
+                    .expect("绑定已检查");
                 let digest = Sha256::digest(format!("{signal_thread_id}:{}", identity.key()));
                 (
                     signal_thread_id,
@@ -216,7 +215,11 @@ impl ReviewTimeline {
             ReviewData::Live { identity } => {
                 let reader = history.read(self.source.id).await?;
                 let events = reader
-                    .timeline_range(group_ref.cut, group_ref.from_sequence, group_ref.to_sequence)
+                    .timeline_range(
+                        group_ref.cut,
+                        group_ref.from_sequence,
+                        group_ref.to_sequence,
+                    )
                     .await?;
                 let turn = resolve_review_turn(&reader, &identity).await?;
                 Ok(effect_group(
@@ -464,6 +467,8 @@ fn archive_fragment(
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(meta.summary),
+                // 产品归档里的工具摘要没有原始 PL 回执，只作为展示信息。
+                loaded_skill: None,
                 turn_id: Some(item.turn_id.clone()),
                 identity_scope: None,
                 parent_call_id: call.parent_tool_call_id.clone(),

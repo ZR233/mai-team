@@ -15,6 +15,23 @@ use mai_protocol::{
     ThreadItemState, ThreadRawPayload, ThreadTextChannel, ThreadTextItem, ThreadToolFailure,
     ThreadToolFailureKind, ThreadToolOutput, ThreadToolState,
 };
+use pl_tool::skill::{SkillActivation, SkillActivationCause, saved_skill_activation};
+
+/// 成功交付的正文回执才进入历史；旧版回执和参考文件仍可展示为普通工具记录。
+pub(crate) fn delivered_skill(delivery: &ToolDelivery, turn_id: &str) -> Option<SkillActivation> {
+    if delivery.tool_id != "skill_view" || !matches!(delivery.outcome, ToolOutcome::Succeeded) {
+        return None;
+    }
+    saved_skill_activation(
+        delivery.output.data(),
+        turn_id.to_owned(),
+        SkillActivationCause::Tool {
+            tool_call_id: delivery.call_id.clone(),
+        },
+    )
+    .ok()
+    .flatten()
+}
 
 /// 从 canonical content 拼接可见正文；非文本内容不参与拼接。
 pub(super) fn context_text(content: &[ContextContent]) -> String {

@@ -29,7 +29,7 @@ pub(crate) mod tool_presentation;
 mod turns;
 
 pub(crate) use artifacts::{artifact_receipt, command_artifacts};
-pub(crate) use effect_items::delivery_text;
+pub(crate) use effect_items::{delivered_skill, delivery_text};
 pub(crate) use history::{
     project_active_turn_items_from_effects, project_completed_turn,
     project_turn_history_from_effects, turn_terminal_sequence,
@@ -67,9 +67,6 @@ pub(crate) enum ProjectionError {
     /// interaction 记录的请求身份与它的 map key 不一致。
     #[error("Thread interaction `{0}` request identity does not match its key")]
     InteractionIdentity(String),
-    /// PL Skill 扩展使用受支持的格式，但内容无法由其所有者解码。
-    #[error("Thread Skill activation cannot be decoded: {0}")]
-    Skill(String),
     /// 计数超出产品 DTO 的表示范围。
     #[error("count exceeds the product representation")]
     Count,
