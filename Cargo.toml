@@ -20,30 +20,34 @@ version = "0.1.11"
 edition = "2024"
 license = "MIT"
 
+# test 继承 dev。需要调试符号时设置 CARGO_PROFILE_DEV_DEBUG=2 或 CARGO_PROFILE_TEST_DEBUG=2。
+[profile.dev]
+debug = 0
+
 [workspace.dependencies]
-any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+any-agent = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-protocol = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-model = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-model-wire = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-model-runtime = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
 anyhow = "1"
 ctrlc = { version = "3", features = ["termination"] }
 fnv = "1"
 percent-encoding = "2"
 pretty_assertions = "1"
-pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-lua = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-command = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-filesystem = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
 mai-workspace-git = { path = "crates/mai-workspace-git" }
-pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-tool-mcp = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-search = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
 
-pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
-pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "feeb2646de17f09aba85a7a098aaffeaadecb3dd" }
+pl-agent-tool = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-output = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-patch = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-media-support = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
+pl-tool-session-note = { git = "https://github.com/ZR233/anywork.git", rev = "5ae98ddd66a26b09c932a3ac6f99e0e23f7554f2" }
 
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "14ebd2dd41cffcebb50b164baa2f4ae0ead8ad29", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"

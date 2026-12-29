@@ -431,11 +431,15 @@ async fn writes_require_current_thread_committed_main_receipts_and_accept_restor
         json!({"name":"project-review"}),
     )
     .await;
-    assert!(
-        native_skill_view_effect(reread.clone(), &restored)
-            .unwrap()
-            .extension_mutations()
-            .is_empty()
+    // 重读同一正文也要推进版本，避免并发压缩把新的读取凭据当成旧记录清掉。
+    let refreshed = native_skill_view_effect(reread.clone(), &restored).unwrap();
+    assert_eq!(
+        refreshed.extension_mutations(),
+        &[ExtensionMutation::Put {
+            id: id.clone(),
+            expected_revision: Some(2),
+            payload: payload.clone(),
+        }]
     );
     let empty = BTreeMap::new();
     let reread = native_skill_view_effect(reread, &empty).unwrap();
